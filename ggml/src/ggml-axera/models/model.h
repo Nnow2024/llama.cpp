@@ -71,6 +71,8 @@ std::shared_ptr<model> make_qwen4exp(const manifest & m);
 std::shared_ptr<model> make_minicpm5_moe(const manifest & m);
 std::shared_ptr<model> make_qwen35_whole(const manifest & m);  // Qwen3.5 dense (and MiniCPM-OCR's text decoder)
 std::shared_ptr<model> make_qwen35_moe_sgl(const manifest & m);  // Qwen3.5/3.6-35B-A3B with the sgl NVFP4 kernels
+std::shared_ptr<model> make_dflash(const manifest & m);        // DFlash non-causal block-diffusion draft
+bool dflash_graph(const ggml_cgraph * g);
 std::shared_ptr<model> make_moe_gqa(const manifest & m);  // the 48-layer GQA MoE models (hy_mt2, q3vl30): one prefill page and one decode row
 std::shared_ptr<model> make_lightnav(const manifest & m);  // LightNav-0 / Qwen3-VL-4B dense text tower: six NVFP4 groups over shared KV
 std::shared_ptr<model> make_qwen3vl4b(const manifest & m);  // Qwen3-VL-2B/4B/8B dense text tower: NVFP4 groups over shared KV

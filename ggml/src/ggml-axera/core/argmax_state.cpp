@@ -88,7 +88,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
+    v.R = 16;
     v.pubs.clear();
     v.suppress.clear();
     if (ids && n > 0) {
@@ -113,7 +113,7 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
+    v.R = 16;
     v.pubs.clear();
     v.suppress.clear();
 }

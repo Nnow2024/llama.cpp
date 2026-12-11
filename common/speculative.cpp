@@ -76,6 +76,14 @@ static const ggml_axera_argmax * spec_axera_api() {
     return api;
 }
 
+static const ggml_axera_dflash * spec_axera_dflash_api() {
+    static const ggml_axera_dflash * api = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        return reg ? (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash") : nullptr;
+    }();
+    return api;
+}
+
 // the fused draft head publishes its (id, logit) row for a sampler that cannot identify it by the host logits row
 static void spec_draft_scope(bool on) {
     const ggml_axera_argmax * api = spec_axera_api();
@@ -283,8 +291,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    // adaptive-gate helpers, implemented by the MTP drafter
+    // adaptive-gate helpers, implemented by the MTP / DFlash drafters
     virtual void set_observe(bool /*observe*/) {}
+    virtual void set_dflash_taps(bool /*enable*/) {}
     virtual bool flush_observed() { return true; }
     virtual bool probe(llama_seq_id /*seq_id*/, llama_token /*id_last*/, llama_pos /*pos0*/, int /*n*/,
                        llama_token * /*out*/) { return false; }
@@ -1155,6 +1164,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        if (n_seq == 1 && !is_lilicorr) {
+            if (const ggml_axera_dflash * df = spec_axera_dflash_api(); df && df->configure) {
+                df->configure(target_layer_ids, target_layer_ids_n, block_size);
+            }
+        }
+
         if (is_dspark && this->params.p_min > 0.0f) {
             char buf[16] = {};
             const bool has_conf =
@@ -1237,6 +1252,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    void set_dflash_taps(bool enable) override {
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            llama_set_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k], enable);
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1302,6 +1323,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            if (n_seq == 1 && !is_lilicorr) {
+                const ggml_axera_dflash * df = spec_axera_dflash_api();
+                if (df && df->zero_copy_taps && df->zero_copy_taps() && df->commit_context) {
+                    std::vector<int32_t> pos_v((size_t) n_rows);
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        pos_v[(size_t) i] = (int32_t) batch_in.tokens[i_batch_beg[seq_id] + i].pos[0];
+                    }
+                    if (df->commit_context(i_batch_beg[seq_id], n_rows, pos_v.data())) {
+                        // Advance ctx_dft's KV cache metadata cleanly without building/running batch_inject.
+                        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+                            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+                            batch_inject.clear();
+                            for (int32_t i = 0; i < n_chunk; ++i) {
+                                const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                                batch_inject.add(0, p, seq_id, false);
+                            }
+                            llama_set_process_meta_only(ctx_dft, true);
+                            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                            llama_set_process_meta_only(ctx_dft, false);
+                            if (rc != 0) {
+                                LOG_ERR("%s: meta-only llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                        __func__, rc, (int) n_chunk, (int) offset);
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -1397,8 +1448,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        const bool npu_greedy_draft = (n_seq == 1 && !is_dflash2 && !is_lilicorr && !is_dspark &&
+                                       params.p_min <= 0.0f && df && df->active && df->active() &&
+                                       df->set_greedy_draft && df->take_draft_ids);
+        if (npu_greedy_draft) {
+            df->set_greedy_draft(1);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (npu_greedy_draft) {
+            df->set_greedy_draft(0);
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1478,8 +1540,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back(id);
                 }
             } else {
+                bool took_npu_ids = false;
+                if (npu_greedy_draft && n_block_tokens > 1) {
+                    std::vector<int32_t> npu_ids((size_t) (n_block_tokens - 1));
+                    const int32_t got = df->take_draft_ids(npu_ids.data(), n_block_tokens - 1);
+                    if (got == n_block_tokens - 1) {
+                        for (int32_t i = 0; i < got; ++i) {
+                            const llama_token id = npu_ids[(size_t) i];
+                            common_sampler_accept(smpl, id, true);
+                            result.push_back(id);
+                        }
+                        took_npu_ids = true;
+                    }
+                }
                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                for (int32_t i = 1; !took_npu_ids && i < n_block_tokens; ++i) {
                     common_sampler_sample(smpl, ctx_dft, beg + i, true);
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -3261,6 +3336,15 @@ void common_speculative_set_observe(common_speculative * spec, bool observe) {
     }
     for (auto & impl : spec->impls) {
         impl->set_observe(observe);
+    }
+}
+
+void common_speculative_set_dflash_taps(common_speculative * spec, bool enable) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_dflash_taps(enable);
     }
 }
 

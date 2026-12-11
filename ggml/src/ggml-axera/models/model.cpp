@@ -48,7 +48,7 @@ bool llm_graph(const ggml_cgraph * g) {
 // the language model with its multimodal parts: each graph to the adapter of its kind (vision encoder, audio encoder,
 // the language model, else (Qwen3-TTS) a generation graph)
 struct composite final : model {
-    std::shared_ptr<model> llm, vit, audio, gen;
+    std::shared_ptr<model> llm, vit, audio, gen, dflash;
 
     // The graphs seen lately and their adapters. llama.cpp reuses a context's graph, and with MTP two contexts take
     // turns every round, so one remembered graph would scan every node's sources again on each call.
@@ -62,6 +62,9 @@ struct composite final : model {
     size_t next = 0;
 
     model * select(const ggml_cgraph * g) {
+        if (dflash && dflash_graph(g)) {
+            return dflash.get();
+        }
         if (vit && (vit_graph(g) || minicpm_ocr_vit_graph(g))) {
             return vit.get();
         }
@@ -151,10 +154,13 @@ constexpr adapter_row adapters[] = {
     // the Qwen3.5-0.8B design with the head merged into its kernels
     { "minicpm_ocr",    make_qwen35_whole,   make_minicpm_ocr_vit_full, false, false, false, false },
     { "qwen35_moe_sgl", make_qwen35_moe_sgl, make_qwen35_vit_full,      true,  true,  false, true  },
+    { "dflash",         make_dflash,         nullptr,                   true,  true,  false, true  },
     // the text tower is the published 35B-A3B NVFP4 stack
     { "minicpmv4_7",    make_qwen35_moe_sgl, make_minicpmv4_7_vit_full, true,  true,  false, false },
     { "hy_mt2",         make_moe_gqa,        nullptr,                   true,  true,  false, false },
     { "q3vl30",         make_moe_gqa,        make_q3vl30_vit_full,      true,  true,  false, false },
+    { "babelfish",      make_moe_gqa,        nullptr,                   true,  true,  false, false },
+    { "qwen3_omni_moe", make_moe_gqa,        nullptr,                   true,  true,  false, false },
     { "lightnav",       make_lightnav,      make_lightnav_vit_full,    true,  true,  false, false },
     { "qwen306b",       make_qwen3vl4b,     nullptr,                   true,  true,  false, false },
     { "qwen3vl2b",      make_qwen3vl4b,     make_qwen3vl4b_vit_full,   true,  true,  false, false },
@@ -183,23 +189,25 @@ static std::shared_ptr<model> make_model_of(const manifest & m) {
     const adapter_row &    row = adapter_of(m);
     std::shared_ptr<model> llm = row.llm(m);
     bool vision = false, vision1 = false, audio = false, gen = false;
+    const bool dflash = m.has("dflash.draft") && m.model != "dflash";
     for (const auto & [role, k] : m.kernels) {
         vision  = vision || role.rfind("vit.", 0) == 0;
         vision1 = vision1 || role == "vit";  // the whole vision encoder in one kernel
         audio  = audio || role.rfind("audio.", 0) == 0;
         gen    = gen || role.rfind("cp.", 0) == 0;
     }
-    if (!vision && !vision1 && !audio && !gen) {
+    if (!vision && !vision1 && !audio && !gen && !dflash) {
         return llm;
     }
     if (vision1 && !row.vit) {
         GGML_ABORT("axera: %s/manifest.json: model %s has no one-kernel vision encoder\n", m.dir.c_str(), row.name);
     }
-    auto c   = std::make_shared<composite>();
-    c->llm   = llm;
-    c->vit   = vision1 ? row.vit(m) : vision ? make_qwen35_vit(m) : nullptr;
-    c->audio = audio ? make_qwen3_asr(m) : nullptr;
-    c->gen   = gen ? make_qwen3_tts(m) : nullptr;
+    auto c    = std::make_shared<composite>();
+    c->llm    = llm;
+    c->vit    = vision1 ? row.vit(m) : vision ? make_qwen35_vit(m) : nullptr;
+    c->audio  = audio ? make_qwen3_asr(m) : nullptr;
+    c->gen    = gen ? make_qwen3_tts(m) : nullptr;
+    c->dflash = dflash ? make_dflash(m) : nullptr;
     return c;
 }
 
@@ -248,7 +256,7 @@ bool mmproj_host_weights(const manifest & m) {
 }
 
 bool scheduler_llm_graph(const ggml_cgraph * g) {
-    return llm_graph(g);
+    return llm_graph(g) || dflash_graph(g);
 }
 
 }  // namespace axera

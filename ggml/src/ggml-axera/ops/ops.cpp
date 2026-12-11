@@ -778,31 +778,34 @@ bool output_head::bind_combined4(const kernel & lm, const ggml_tensor * output_w
         lm.find_output("ids") < 0 || lm.find_output("top_logits") < 0) {
         return false;
     }
-    if (lm.in_bytes("x") != (uint32_t) (4 * K * sizeof(ggml_bf16_t)) ||
+    const int R = (int) (lm.out_bytes("ids") / sizeof(int32_t));
+    if (R < 1 || lm.in_bytes("x") != (uint32_t) ((size_t) R * K * sizeof(ggml_bf16_t)) ||
         lm.in_bytes("norm_w") != (uint32_t) (K * sizeof(float)) ||
         lm.in_bytes("w") != (uint32_t) (mx4 ? N * K / 2 : N * K) ||
         lm.in_bytes("s") != (uint32_t) (N * K / AXERA_MX_GROUP) || lm.in_bytes("m") != sizeof(int32_t) ||
-        lm.out_bytes("out") != (uint32_t) (4 * N * sizeof(float)) || lm.out_bytes("ids") != 4 * sizeof(int32_t) ||
-        lm.out_bytes("top_logits") != 4 * sizeof(float)) {
+        lm.out_bytes("out") != (uint32_t) ((size_t) R * N * sizeof(float)) ||
+        lm.out_bytes("ids") != (uint32_t) ((size_t) R * sizeof(int32_t)) ||
+        lm.out_bytes("top_logits") != (uint32_t) ((size_t) R * sizeof(float))) {
         return false;
     }
     if (c4k == &lm) {
         return true;
     }
     c4k   = &lm;
+    c4R   = R;
     c4norm = axera_cmm_alloc((size_t) K * sizeof(float));
-    c4x    = axera_cmm_alloc((size_t) 4 * K * sizeof(ggml_bf16_t));
+    c4x    = axera_cmm_alloc((size_t) R * K * sizeof(ggml_bf16_t));
     c4m    = axera_cmm_alloc(sizeof(int32_t));
-    c4ids  = axera_cmm_alloc(4 * sizeof(int32_t));
-    c4top  = axera_cmm_alloc(4 * sizeof(float));
+    c4ids  = axera_cmm_alloc((size_t) R * sizeof(int32_t));
+    c4top  = axera_cmm_alloc((size_t) R * sizeof(float));
     c4in.assign(c4k->info->nInputSize, AX_ENGINE_IO_BUFFER_T{});
     c4out.assign(c4k->info->nOutputSize, AX_ENGINE_IO_BUFFER_T{});
     c4in[c4k->input("norm_w")] = axera_io(c4norm, (size_t) K * sizeof(float));
     c4in[c4k->input("w")]      = axera_io(q, mx4 ? (size_t) N * K / 2 : (size_t) N * K);
     c4in[c4k->input("s")]      = axera_io(s, (size_t) N * K / AXERA_MX_GROUP);
     c4in[c4k->input("m")]      = axera_io(c4m, sizeof(int32_t));
-    c4out[c4k->output("ids")]  = axera_io(c4ids, 4 * sizeof(int32_t));
-    c4out[c4k->output("top_logits")] = axera_io(c4top, 4 * sizeof(float));
+    c4out[c4k->output("ids")]  = axera_io(c4ids, (size_t) R * sizeof(int32_t));
+    c4out[c4k->output("top_logits")] = axera_io(c4top, (size_t) R * sizeof(float));
     c4gw = nullptr;
     return true;
 }
@@ -1084,8 +1087,8 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
     ggml_tensor * const dst = head_dst(names, logits);
     const int64_t N = w->ne[1], K = w->ne[0];
     const int     n_out = (int) logits->ne[1];
-    if (c4k && n_out == 4 && T == 4 && logits->nb[1] == N * sizeof(float)) {
-        run_combined4(g, names, h, T, publish_argmax);
+    if (c4k && c4R > 0 && n_out >= 2 && T == n_out && logits->nb[1] == N * sizeof(float)) {
+        run_combined4(g, names, h, T, publish_argmax, xb);
         return;
     }
     ggml_tensor * hn = logits->src[1];
@@ -1169,10 +1172,10 @@ void output_head::run_combined(ggml_cgraph * g, const graph_names & names, const
 }
 
 void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
-                                bool publish_argmax) {
+                                bool publish_argmax, const axera_cmm * xb) {
     ggml_tensor * logits = graph_head(names);
     GGML_ASSERT(logits && logits->op == GGML_OP_MUL_MAT && logits->src[0] == w && logits->type == GGML_TYPE_F32 &&
-                logits->ne[1] == 4 && T == 4 && ggml_backend_buffer_is_axera(logits->buffer));
+                logits->ne[1] == T && T >= 1 && c4R > 0 && ggml_backend_buffer_is_axera(logits->buffer));
     const int64_t N = w->ne[1], K = w->ne[0];
     ggml_tensor * hn = logits->src[1];
     while (hn->op == GGML_OP_GET_ROWS || hn->op == GGML_OP_VIEW || hn->op == GGML_OP_RESHAPE) {
@@ -1180,39 +1183,84 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     float         eps;
     const float * gw = final_norm(hn, (int) K, &eps);
-    GGML_ASSERT(gw && eps == 1e-6f && h.size() >= (size_t) 4 * K);
+    const bool    direct_xb = xb != nullptr && T == c4R;
+    GGML_ASSERT(gw && eps == 1e-6f && (direct_xb || h.size() >= (size_t) T * K));
     if (gw != c4gw) {
         memcpy(c4norm->vir, gw, (size_t) K * sizeof(float));
         c4norm->flush(c4norm->vir, (size_t) K * sizeof(float));
         c4gw = gw;
     }
-    ggml_fp32_to_bf16_row(h.data(), (ggml_bf16_t *) c4x->vir, (int) (4 * K));
-    c4x->flush(c4x->vir, (size_t) 4 * K * sizeof(ggml_bf16_t));
-    *(int32_t *) c4m->vir = 4;
-    c4m->flush(c4m->vir, sizeof(int32_t));
-    c4in[c4k->input("x")] = axera_io(c4x, (size_t) 4 * K * sizeof(ggml_bf16_t));
     GGML_ASSERT(logits->nb[1] == N * sizeof(float));
     auto * dctx = (ggml_backend_axera_buffer_context *) logits->buffer->context;
-    c4out[c4k->output("out")] = axera_io(dctx, logits->data, (size_t) 4 * N * sizeof(float));
-    {
-        axera_timer tk("lm_head (combined m4)");
-        c4k->run(c4in, c4out, "output head (combined m4)");
-        tk.stop();
+    std::vector<int32_t> pids((size_t) T);
+    std::vector<float>   pvals((size_t) T);
+    for (int r0 = 0; r0 < T; r0 += c4R) {
+        const int r_live = std::min(c4R, T - r0);
+        *(int32_t *) c4m->vir = r_live;
+        c4m->flush(c4m->vir, sizeof(int32_t));
+        if (direct_xb && r0 == 0 && r_live == c4R) {
+            c4in[c4k->input("x")] = axera_io(*xb, (size_t) c4R * K * sizeof(ggml_bf16_t));
+        } else {
+            c4in[c4k->input("x")] = axera_io(c4x, (size_t) c4R * K * sizeof(ggml_bf16_t));
+            ggml_fp32_to_bf16_row(h.data() + (size_t) r0 * K, (ggml_bf16_t *) c4x->vir, (int) ((size_t) r_live * K));
+            if (r_live < c4R) {
+                memset((ggml_bf16_t *) c4x->vir + (size_t) r_live * K, 0,
+                       (size_t) (c4R - r_live) * K * sizeof(ggml_bf16_t));
+            }
+            c4x->flush(c4x->vir, (size_t) c4R * K * sizeof(ggml_bf16_t));
+        }
+        void * chunk_dst = (char *) logits->data + (size_t) r0 * logits->nb[1];
+        if (r_live == c4R) {
+            c4out[c4k->output("out")] = axera_io(dctx, chunk_dst, (size_t) c4R * N * sizeof(float));
+            {
+                axera_timer tk("lm_head (combined verify)");
+                c4k->run(c4in, c4out, "output head (combined verify)");
+                tk.stop();
+            }
+        } else {
+            if (!c4pad) {
+                c4pad = axera_cmm_alloc((size_t) c4R * N * sizeof(float));
+            }
+            c4out[c4k->output("out")] = axera_io(c4pad, (size_t) c4R * N * sizeof(float));
+            {
+                axera_timer tk("lm_head (combined verify pad)");
+                c4k->run(c4in, c4out, "output head (combined verify pad)");
+                tk.stop();
+            }
+            c4pad->invalidate(c4pad->vir, (size_t) r_live * N * sizeof(float));
+            memcpy(chunk_dst, c4pad->vir, (size_t) r_live * N * sizeof(float));
+        }
+        c4ids->invalidate(c4ids->vir, (size_t) r_live * sizeof(int32_t));
+        c4top->invalidate(c4top->vir, (size_t) r_live * sizeof(float));
+        memcpy(pids.data() + r0, c4ids->vir, (size_t) r_live * sizeof(int32_t));
+        memcpy(pvals.data() + r0, c4top->vir, (size_t) r_live * sizeof(float));
     }
-    // the host samples the verification rows from these full logits, so invalidate them whether or not the fused
-    // rows were also published (a published run skips the copy, not the host's read)
-    dctx->invalidate(logits->data, (size_t) 4 * N * sizeof(float));
-    c4ids->invalidate(c4ids->vir, 4 * sizeof(int32_t));
-    c4top->invalidate(c4top->vir, 4 * sizeof(float));
-    std::vector<int32_t> pids(4);
-    std::vector<float>   pvals(4);
-    memcpy(pids.data(), c4ids->vir, 4 * sizeof(int32_t));
-    memcpy(pvals.data(), c4top->vir, 4 * sizeof(float));
-    if (!publish_argmax || !axera::argmax_publish(pids.data(), pvals.data(), 4, logits->data,
-                                                  (size_t) logits->nb[1])) {
-        dctx->clean_p     = (float *) logits->data;
-        dctx->clean_n     = (size_t) 4 * N * sizeof(float);
-        dctx->clean_epoch = axera_graph_epoch;
+    const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
+                                                                   (size_t) logits->nb[1]);
+    const int full_rows = (T / c4R) * c4R;
+    if (published && axera::argmax_wanted()) {
+        // Greedy sampler only reads row[pids[r]] in argmax_take() to confirm freshness;
+        // invalidating just that 64-byte cache line per row avoids an 8 MB full-logits invalidate.
+        const uintptr_t base = (uintptr_t) dctx->vir;
+        const uintptr_t end  = base + dctx->size;
+        for (int r = 0; r < full_rows; ++r) {
+            const int32_t id = pids[(size_t) r];
+            if (id >= 0 && id < N) {
+                char *          cell = (char *) logits->data + (size_t) r * logits->nb[1] + (size_t) id * sizeof(float);
+                const uintptr_t line = std::max(base, (uintptr_t) cell & ~(uintptr_t) 63);
+                const size_t    inv  = std::min<size_t>(64, end - line);
+                dctx->invalidate((void *) line, inv);
+            }
+        }
+    } else {
+        if (full_rows > 0) {
+            dctx->invalidate(logits->data, (size_t) full_rows * N * sizeof(float));
+        }
+        if (!published) {
+            dctx->clean_p     = (float *) logits->data;
+            dctx->clean_n     = (size_t) T * N * sizeof(float);
+            dctx->clean_epoch = axera_graph_epoch;
+        }
     }
     after(g, names);
 }

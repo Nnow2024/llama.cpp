@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-axera.h"
 
 #include <map>
 #include <atomic>
@@ -2841,6 +2842,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    // When Axera NPU zero-copy DFlash tap handoff is active, Target writes the tapped hidden states
+    // directly into NPU CMM and Draft consumes them via NPU dflash.fc without copying FP32 to host.
+    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("Axera")) {
+        auto * df = (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash");
+        if (df && df->zero_copy_taps && df->zero_copy_taps()) {
+            return false;
+        }
+    }
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {

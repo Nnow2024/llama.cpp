@@ -174,7 +174,8 @@ struct output_head {
     bool bind_norm_gemm(const kernel & lm, const ggml_tensor * output_weight, float scale2);
     // the same combined head for an MTP verify's four rows (role lm_head.verify; input m = the valid rows)
     const kernel *                     c4k = nullptr;
-    axera_cmm                          c4norm, c4x, c4m, c4ids, c4top;
+    int                                c4R = 0;
+    axera_cmm                          c4norm, c4x, c4m, c4ids, c4top, c4pad;
     const float *                      c4gw = nullptr;
     std::vector<AX_ENGINE_IO_BUFFER_T> c4in, c4out;
 
@@ -196,8 +197,9 @@ struct output_head {
     bool topk_ready(ggml_cgraph * g, const graph_names & names, int T) const;
     void run_combined(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
                       const std::vector<int> * compact_rows, const axera_cmm * xb, bool publish_argmax = true);
+    int  combined4_rows() const { return c4k ? c4R : 0; }
     void run_combined4(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
-                       bool publish_argmax);
+                       bool publish_argmax, const axera_cmm * xb = nullptr);
     // ready for a one-row decode of this graph: the head's logits are the graph's and the graph's final-norm eps is
     // the one the kernel was built with
     bool fused_ready(ggml_cgraph * g, const graph_names & names) const;
