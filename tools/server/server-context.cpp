@@ -965,7 +965,7 @@ struct server_slot {
         }
 
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-        if (dflash_adaptive && spec_dflash && window_mode) {
+        if (dflash_adaptive && spec_dflash && window_mode && llama_n_seq_max(ctx_tgt) == 1) {
             if (!spec_gate_init) {
                 spec_gate_init = true;
                 spec_gate_on   = true;
@@ -1035,7 +1035,7 @@ struct server_slot {
             return;
         }
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
-        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0) {
+        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0 && llama_n_seq_max(ctx_tgt) == 1) {
             // Block-size-invariant tau (= 1 + accepted_per_round) gate: works identically for T=8 and T=16.
             // Break-even vs Plain T=1 is tau ~ 3.0-3.2; default 2.65 cleanly disables low-acceptance
             // open-ended chat (~2.0) while leaving doc/code/math (>=3.6) untouched.

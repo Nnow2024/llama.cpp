@@ -19,7 +19,8 @@ struct dflash_tap_cmm {
     int32_t  hidden      = 0;  // hidden dimension (e.g. 2048)
 };
 
-using dflash_commit_fn = std::function<bool(const dflash_tap_cmm * vtaps,
+using dflash_commit_fn = std::function<bool(int32_t                seq_id,
+                                            const dflash_tap_cmm * vtaps,
                                             const uint16_t *       staged_ctx_raw,
                                             int32_t                staged_rows,
                                             int32_t                hidden,
@@ -31,7 +32,7 @@ using dflash_project_chunk_fn = std::function<bool(const dflash_tap_cmm &  chunk
                                                    int32_t                 live_rows,
                                                    std::vector<uint16_t> & out_bf16)>;
 
-using dflash_seq_rm_fn = std::function<void(int32_t pos_from)>;
+using dflash_seq_rm_fn = std::function<void(int32_t seq_id, int32_t pos_from)>;
 
 void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
                                   dflash_project_chunk_fn project_chunk_cb,
@@ -54,12 +55,13 @@ bool dflash_bridge_zero_copy_taps();
 
 // Target-side lifecycle hooks (called by qwen35_moe_sgl).
 void dflash_bridge_begin_target_batch();
-void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps);
-bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows);
+void dflash_bridge_begin_slot(int32_t seq_id);
+void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id = 0);
+bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id = 0);
 
 // Speculative-runtime hooks (called via ggml_axera_dflash).
-bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos);
-void dflash_bridge_seq_rm(int32_t pos_from);
+bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos, int32_t seq_id = 0);
+void dflash_bridge_seq_rm(int32_t pos_from, int32_t seq_id = 0);
 
 // Greedy NPU draft-ID fast path.
 void    dflash_bridge_set_greedy_draft(bool enabled);

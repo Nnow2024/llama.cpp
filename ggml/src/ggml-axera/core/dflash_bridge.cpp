@@ -3,11 +3,21 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 
 namespace axera {
 
 namespace {
+
+struct slot_taps {
+    bool                  has_vtaps      = false;
+    dflash_tap_cmm        vtaps{};
+    bool                  has_staged_ctx = false;
+    int32_t               staged_rows    = 0;
+    int32_t               staged_hidden  = 0;
+    std::vector<uint16_t> staged_ctx_raw;
+};
 
 struct bridge_state {
     std::mutex mu;
@@ -23,13 +33,7 @@ struct bridge_state {
     std::vector<int32_t> target_layer_ids;
     int32_t              block_size = 0;
 
-    bool                  has_vtaps = false;
-    dflash_tap_cmm        vtaps{};
-
-    bool                  has_staged_ctx = false;
-    int32_t               staged_rows    = 0;
-    int32_t               staged_hidden  = 0;
-    std::vector<uint16_t> staged_ctx_raw;
+    std::map<int32_t, slot_taps> slots;
 
     bool                 greedy_draft = false;
     std::vector<int32_t> draft_ids;
@@ -93,10 +97,7 @@ void dflash_bridge_register_target(bool on) {
     std::lock_guard<std::mutex> lk(s.mu);
     s.target_registered = on;
     if (!on) {
-        s.has_vtaps      = false;
-        s.has_staged_ctx = false;
-        s.staged_rows    = 0;
-        s.staged_ctx_raw.clear();
+        s.slots.clear();
     }
 }
 
@@ -140,25 +141,27 @@ bool dflash_bridge_zero_copy_taps() {
 void dflash_bridge_begin_target_batch() {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.has_vtaps      = false;
-    s.vtaps          = {};
-    s.has_staged_ctx = false;
-    s.staged_rows    = 0;
-    s.staged_hidden  = 0;
-    s.staged_ctx_raw.clear();
+    s.slots.clear();
 }
 
-void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps) {
+void dflash_bridge_begin_slot(int32_t seq_id) {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.vtaps          = vtaps;
-    s.has_vtaps      = (vtaps.vir != nullptr && vtaps.valid_rows > 0 && vtaps.hidden > 0);
-    s.has_staged_ctx = false;
-    s.staged_rows    = 0;
-    s.staged_ctx_raw.clear();
+    s.slots.erase(seq_id);
 }
 
-bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows) {
+void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto & sl          = s.slots[seq_id];
+    sl.vtaps           = vtaps;
+    sl.has_vtaps       = (vtaps.vir != nullptr && vtaps.valid_rows > 0 && vtaps.hidden > 0);
+    sl.has_staged_ctx  = false;
+    sl.staged_rows     = 0;
+    sl.staged_ctx_raw.clear();
+}
+
+bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id) {
     if (live_rows <= 0 || !chunk_taps.vir || chunk_taps.hidden <= 0) {
         return false;
     }
@@ -166,85 +169,85 @@ bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_
     {
         auto & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.draft_registered || !s.draft_fc_ready || !s.project_chunk_cb) {
-            return false;
-        }
         fn = s.project_chunk_cb;
     }
-    std::vector<uint16_t> chunk_out;
-    if (!fn(chunk_taps, live_rows, chunk_out)) {
+    if (!fn) {
         return false;
     }
-    if ((int64_t) chunk_out.size() < (int64_t) live_rows * chunk_taps.hidden) {
+    std::vector<uint16_t> chunk_ctx;
+    if (!fn(chunk_taps, live_rows, chunk_ctx)) {
+        return false;
+    }
+    if ((int64_t) chunk_ctx.size() != (int64_t) live_rows * chunk_taps.hidden) {
         return false;
     }
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.has_staged_ctx) {
-        s.staged_hidden  = chunk_taps.hidden;
-        s.staged_rows    = 0;
-        s.staged_ctx_raw.clear();
-        s.has_staged_ctx = true;
+    auto & sl = s.slots[seq_id];
+    if (!sl.has_staged_ctx) {
+        sl.staged_hidden = chunk_taps.hidden;
+        sl.staged_rows   = 0;
+        sl.staged_ctx_raw.clear();
     }
-    if (s.staged_hidden != chunk_taps.hidden) {
-        return false;
-    }
-    const size_t n_elems = (size_t) live_rows * (size_t) chunk_taps.hidden;
-    s.staged_ctx_raw.insert(s.staged_ctx_raw.end(), chunk_out.begin(), chunk_out.begin() + n_elems);
-    s.staged_rows += live_rows;
+    sl.staged_ctx_raw.insert(sl.staged_ctx_raw.end(), chunk_ctx.begin(), chunk_ctx.end());
+    sl.staged_rows    += live_rows;
+    sl.has_staged_ctx  = true;
+    sl.has_vtaps       = false;
     return true;
 }
 
-bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos) {
+bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos, int32_t seq_id) {
     if (n_rows <= 0 || !pos) {
         return false;
     }
     dflash_commit_fn      fn;
-    bool                  use_vtaps = false;
+    bool                  use_vtaps  = false;
     dflash_tap_cmm        vtaps_copy{};
-    int32_t               st_rows   = 0;
-    int32_t               st_hidden = 0;
-    std::vector<uint16_t> st_copy;
+    bool                  use_staged = false;
+    int32_t               s_rows     = 0;
+    int32_t               s_hidden   = 0;
+    std::vector<uint16_t> staged_copy;
     {
         auto & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.draft_registered || !s.draft_fc_ready || !s.commit_cb) {
+        auto it = s.slots.find(seq_id);
+        if (!s.commit_cb || it == s.slots.end()) {
             return false;
         }
         fn = s.commit_cb;
-        if (s.has_vtaps) {
+        if (it->second.has_vtaps) {
             use_vtaps  = true;
-            vtaps_copy = s.vtaps;
-        } else if (s.has_staged_ctx && s.staged_rows > 0) {
-            st_rows   = s.staged_rows;
-            st_hidden = s.staged_hidden;
-            st_copy   = s.staged_ctx_raw;
+            vtaps_copy = it->second.vtaps;
+        } else if (it->second.has_staged_ctx) {
+            use_staged  = true;
+            s_rows      = it->second.staged_rows;
+            s_hidden    = it->second.staged_hidden;
+            staged_copy = it->second.staged_ctx_raw;
         } else {
             return false;
         }
     }
     if (use_vtaps) {
-        return fn(&vtaps_copy, nullptr, 0, vtaps_copy.hidden, row_beg, n_rows, pos);
+        return fn(seq_id, &vtaps_copy, nullptr, 0, vtaps_copy.hidden, row_beg, n_rows, pos);
     }
-    return fn(nullptr, st_copy.data(), st_rows, st_hidden, row_beg, n_rows, pos);
+    if (use_staged) {
+        return fn(seq_id, nullptr, staged_copy.data(), s_rows, s_hidden, row_beg, n_rows, pos);
+    }
+    return false;
 }
 
-void dflash_bridge_seq_rm(int32_t pos_from) {
+void dflash_bridge_seq_rm(int32_t pos_from, int32_t seq_id) {
     dflash_seq_rm_fn fn;
     {
         auto & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
         fn = s.seq_rm_cb;
         if (pos_from <= 0) {
-            s.has_vtaps      = false;
-            s.has_staged_ctx = false;
-            s.staged_rows    = 0;
-            s.staged_ctx_raw.clear();
-            s.draft_ids.clear();
+            s.slots.erase(seq_id);
         }
     }
     if (fn) {
-        fn(pos_from);
+        fn(seq_id, pos_from);
     }
 }
 
@@ -252,7 +255,7 @@ void dflash_bridge_set_greedy_draft(bool enabled) {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.greedy_draft = enabled;
-    if (enabled) {
+    if (!enabled) {
         s.draft_ids.clear();
     }
 }
@@ -275,13 +278,12 @@ void dflash_bridge_publish_draft_ids(const int32_t * ids, int32_t n) {
 int32_t dflash_bridge_take_draft_ids(int32_t * ids, int32_t max_n) {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
-    if (!ids || max_n <= 0 || s.draft_ids.empty()) {
-        return 0;
+    const int32_t n = std::min<int32_t>((int32_t) s.draft_ids.size(), max_n);
+    if (n > 0 && ids) {
+        std::memcpy(ids, s.draft_ids.data(), (size_t) n * sizeof(int32_t));
     }
-    const int32_t take = std::min<int32_t>(max_n, (int32_t) s.draft_ids.size());
-    std::memcpy(ids, s.draft_ids.data(), (size_t) take * sizeof(int32_t));
     s.draft_ids.clear();
-    return take;
+    return n;
 }
 
 void dflash_bridge_reset_for_test() {
@@ -294,13 +296,8 @@ void dflash_bridge_reset_for_test() {
     s.project_chunk_cb  = nullptr;
     s.seq_rm_cb         = nullptr;
     s.target_layer_ids.clear();
-    s.block_size     = 0;
-    s.has_vtaps      = false;
-    s.vtaps          = {};
-    s.has_staged_ctx = false;
-    s.staged_rows    = 0;
-    s.staged_hidden  = 0;
-    s.staged_ctx_raw.clear();
+    s.block_size = 0;
+    s.slots.clear();
     s.greedy_draft = false;
     s.draft_ids.clear();
 }

@@ -1183,7 +1183,7 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
     }
     float         eps;
     const float * gw = final_norm(hn, (int) K, &eps);
-    const bool    direct_xb = xb != nullptr && T == c4R;
+    const bool    direct_xb = xb != nullptr && T <= c4R;
     GGML_ASSERT(gw && eps == 1e-6f && (direct_xb || h.size() >= (size_t) T * K));
     if (gw != c4gw) {
         memcpy(c4norm->vir, gw, (size_t) K * sizeof(float));
@@ -1198,7 +1198,7 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
         const int r_live = std::min(c4R, T - r0);
         *(int32_t *) c4m->vir = r_live;
         c4m->flush(c4m->vir, sizeof(int32_t));
-        if (direct_xb && r0 == 0 && r_live == c4R) {
+        if (direct_xb && r0 == 0) {
             c4in[c4k->input("x")] = axera_io(*xb, (size_t) c4R * K * sizeof(ggml_bf16_t));
         } else {
             c4in[c4k->input("x")] = axera_io(c4x, (size_t) c4R * K * sizeof(ggml_bf16_t));

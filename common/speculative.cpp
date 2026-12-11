@@ -1164,7 +1164,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
-        if (n_seq == 1 && !is_lilicorr) {
+        if (!is_lilicorr) {
             if (const ggml_axera_dflash * df = spec_axera_dflash_api(); df && df->configure) {
                 df->configure(target_layer_ids, target_layer_ids_n, block_size);
             }
@@ -1325,14 +1325,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 continue;
             }
 
-            if (n_seq == 1 && !is_lilicorr) {
+            if (!is_lilicorr) {
                 const ggml_axera_dflash * df = spec_axera_dflash_api();
                 if (df && df->zero_copy_taps && df->zero_copy_taps() && df->commit_context) {
                     std::vector<int32_t> pos_v((size_t) n_rows);
                     for (int32_t i = 0; i < n_rows; ++i) {
                         pos_v[(size_t) i] = (int32_t) batch_in.tokens[i_batch_beg[seq_id] + i].pos[0];
                     }
-                    if (df->commit_context(i_batch_beg[seq_id], n_rows, pos_v.data())) {
+                    if (df->commit_context(seq_id, i_batch_beg[seq_id], n_rows, pos_v.data())) {
                         // Advance ctx_dft's KV cache metadata cleanly without building/running batch_inject.
                         for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                             const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);

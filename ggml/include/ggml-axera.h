@@ -76,9 +76,9 @@ typedef struct ggml_axera_dflash {
     int  (*zero_copy_taps)(void);
     // Commit n_rows accepted Target positions from the just-executed batch [row_beg, row_beg + n_rows) into
     // Draft context via NPU dflash.fc (+ dflash.ctx_prefill if > B). Returns 1 on success, 0 to fall back.
-    int  (*commit_context)(int32_t row_beg, int32_t n_rows, const int32_t * pos);
+    int  (*commit_context)(int32_t seq_id, int32_t row_beg, int32_t n_rows, const int32_t * pos);
     // Synchronize Draft KV cache reset/truncation when a sequence is cleared or rewound.
-    void (*seq_rm)(int32_t pos_from);
+    void (*seq_rm)(int32_t seq_id, int32_t pos_from);
     // Enable/disable greedy NPU draft-ID fast path (skips full draft_logits host copy + CPU sampling).
     void (*set_greedy_draft)(int enabled);
     // Take the B-1 greedy draft token IDs published by the immediately preceding dflash.draft NPU run.

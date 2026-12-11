@@ -441,6 +441,11 @@ llama_context::llama_context(
             fn(cparams.n_seq_max);
         }
 
+        auto * ctx_seq_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx_seq");
+        if (ctx_seq_fn) {
+            ctx_seq_fn(cparams.n_ctx_seq);
+        }
+
         auto * limit_fn = (uint32_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_n_seq_max_limit");
         if (limit_fn) {
             n_seq_max_limit = std::min(n_seq_max_limit, limit_fn());
@@ -1731,6 +1736,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const int64_t gp_t2 = gprof ? ggml_time_us() : 0;
+    if (ubatch.seq_id && ubatch.n_tokens > 0) {
+        std::vector<int32_t> sids(ubatch.n_tokens);
+        for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+            sids[t] = ubatch.seq_id[t][0];
+        }
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(const int32_t *, uint32_t))
+                ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_set_ubatch_seq_ids");
+            if (fn) {
+                fn(sids.data(), ubatch.n_tokens);
+            }
+        }
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     const int64_t gp_c1 = gprof ? ggml_time_us() : 0;
     static int64_t gp_dec_n = 0, gp_dec_in = 0, gp_dec_comp = 0;

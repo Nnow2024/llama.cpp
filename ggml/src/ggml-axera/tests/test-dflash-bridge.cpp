@@ -27,9 +27,10 @@ int main() {
     int    last_seq_rm = -999;
 
     dflash_bridge_register_draft(
-        [&](const dflash_tap_cmm * vtaps, const uint16_t * staged, int32_t staged_rows,
+        [&](int32_t seq_id, const dflash_tap_cmm * vtaps, const uint16_t * staged, int32_t staged_rows,
             int32_t hidden, int32_t row_beg, int32_t n_rows, const int32_t * pos) -> bool {
             ++commit_calls;
+            (void) seq_id;
             last_was_vtaps = (vtaps != nullptr);
             last_n_rows    = n_rows;
             last_row_beg   = row_beg;
@@ -52,7 +53,7 @@ int main() {
             }
             return true;
         },
-        [&](int32_t pos_from) {
+        [&](int32_t seq_id, int32_t pos_from) { (void) seq_id;
             ++seq_rm_calls;
             last_seq_rm = pos_from;
         });

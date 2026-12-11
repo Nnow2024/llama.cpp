@@ -79,6 +79,8 @@ struct axera_mapped_drop_guard {
 // the largest sequence count of any llama.cpp context made in this process (0: none told the backend): a padded
 // prefill chunk writes K / V into the cells after its batch's, which only one sequence leaves free
 uint32_t axera_n_seq_max();
+uint32_t axera_n_ctx_seq();
+const int32_t * axera_ubatch_seq_ids(int T);
 
 // a CMM range: a ggml buffer's (the model's tensors), or the backend's own (axera_cmm)
 // GGML_AXERA_MEM_TRACE=1: every CMM block allocated or freed, with the call stack (resolve with nm)
