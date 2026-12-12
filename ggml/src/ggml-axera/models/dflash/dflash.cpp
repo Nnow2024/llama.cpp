@@ -86,7 +86,7 @@ struct dflash_model final : model {
         axera_cmm COS_CTX, SIN_CTX, COS_NOISE, SIN_NOISE;
         axera_cmm OUT, IDS, TOPK_VALS, TOPK_IDS, HEAD_X;
     };
-    multi_draft_call draft2, draft4;
+    multi_draft_call draft2, draft4, draft8;
 
     // Runtime IO buffers for dflash.ctx_prefill (shares KV_POOL + hidden_norm_w + K/V banks).
     axera_cmm PRE_CTX_RAW, PRE_CTX_VALID, PRE_CTX_POS, PRE_CTX_LOC;
@@ -740,6 +740,7 @@ struct dflash_model final : model {
         };
         bind_multi("dflash.draft2", 2, draft2);
         bind_multi("dflash.draft4", 4, draft4);
+        bind_multi("dflash.draft8", 8, draft8);
         axera_bank_sum("dflash", banks);
     }
 
@@ -1091,9 +1092,13 @@ struct dflash_model final : model {
             *(int32_t *) PRE_CTX_VALID->vir = chunk;
             auto * lp = (int32_t *) PRE_CTX_LOC->vir;
             for (int i = 0; i < C_PRE; ++i) {
-                const int ii = i < chunk ? (off + i) : (off + chunk - 1);
-                lp[2 * i]     = loc2[2 * ii];
-                lp[2 * i + 1] = loc2[2 * ii + 1];
+                if (i < chunk) {
+                    lp[2 * i]     = loc2[2 * (off + i)];
+                    lp[2 * i + 1] = loc2[2 * (off + i) + 1];
+                } else {
+                    lp[2 * i]     = PAGES - 1;
+                    lp[2 * i + 1] = 0;
+                }
             }
             fill_rope_f32(pos + off, chunk, C_PRE, PRE_COS_CTX, PRE_SIN_CTX);
             PRE_CTX_RAW->flush();
@@ -1392,9 +1397,28 @@ struct dflash_model final : model {
 #endif
         };
 
-        auto run_multi_draft = [&](multi_draft_call & md, size_t ri0) {
+        auto project_sel_hidden_batch = [&](int M, const float * hx_all, float * grv_all) {
+            const int R = sel_rank;
+            axera_host_pool().run((R + 3) / 4, [&](int64_t bg) {
+                const int d0 = (int) (bg * 4);
+                const int d1 = std::min(R, d0 + 4);
+                const float * w0 = sel_hidden_f32.data() + (size_t) d0 * H;
+                const float * w1 = (d0 + 1 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 1) * H : w0;
+                const float * w2 = (d0 + 2 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 2) * H : w0;
+                const float * w3 = (d0 + 3 < d1) ? sel_hidden_f32.data() + (size_t) (d0 + 3) * H : w0;
+                for (int m = 0; m < M; ++m) {
+                    const float * hx = hx_all + (size_t) m * H;
+                    float * dst = grv_all + (size_t) m * R + d0;
+                    dst[0] = dot_f32_neon(w0, hx, H);
+                    if (d0 + 1 < d1) dst[1] = dot_f32_neon(w1, hx, H);
+                    if (d0 + 2 < d1) dst[2] = dot_f32_neon(w2, hx, H);
+                    if (d0 + 3 < d1) dst[3] = dot_f32_neon(w3, hx, H);
+                }
+            });
+        };
+
+        auto run_multi_draft = [&](multi_draft_call & md, size_t ri0, int n_active) {
             const int     S         = md.S;
-            const int     tot_rows  = S * B;
             const int     half      = ROT / 2;
             const int64_t pps       = slot_pages();
             const int64_t max_cells = pps * DF_PG;
@@ -1415,16 +1439,33 @@ struct dflash_model final : model {
             ip[0]           = 0;
             std::vector<float> tmp((size_t) H);
             for (int s = 0; s < S; ++s) {
+                ggml_bf16_t * nemb_s = nemb + (size_t) (s * B) * H;
+                ggml_bf16_t * craw_s = craw + (size_t) (s * B) * H;
+                int32_t *     cloc_s = cloc + (size_t) (s * B) * 2;
+                if (s >= n_active) {
+                    memset(nemb_s, 0, (size_t) B * H * sizeof(ggml_bf16_t));
+                    memset(craw_s, 0, (size_t) B * H * sizeof(ggml_bf16_t));
+                    cval[s] = 0;
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = PAGES - 1;
+                        cloc_s[2 * i + 1] = 0;
+                    }
+                    memset(cos_c + (size_t) (s * B) * half, 0, (size_t) B * half * sizeof(float));
+                    memset(sin_c + (size_t) (s * B) * half, 0, (size_t) B * half * sizeof(float));
+                    memset(cos_n + (size_t) (s * B) * half, 0, (size_t) B * half * sizeof(float));
+                    memset(sin_n + (size_t) (s * B) * half, 0, (size_t) B * half * sizeof(float));
+                    ip[s + 1] = page_cursor;
+                    vlen[s]   = 0;
+                    continue;
+                }
                 const auto &    run    = runs[ri0 + (size_t) s];
                 const int32_t   seq_id = run.seq_id;
                 const int       cnt    = run.cnt;
                 const int32_t * r_ids  = ids + run.beg;
                 const int32_t * r_pos  = noise_pos + run.beg;
 
-
-                ggml_bf16_t * nemb_s = nemb + (size_t) (s * B) * H;
                 for (int r = 0; r < cnt; ++r) {
-                    const void * src = (const char *) tok_embd->data + (size_t) r_ids[r] * tok_embd->nb[1];
+                    const void *  src = (const char *) tok_embd->data + (size_t) r_ids[r] * tok_embd->nb[1];
                     ggml_bf16_t * dst = nemb_s + (size_t) r * H;
                     if (tok_embd->type == GGML_TYPE_BF16) {
                         memcpy(dst, src, (size_t) H * sizeof(ggml_bf16_t));
@@ -1446,8 +1487,6 @@ struct dflash_model final : model {
                 auto & ploc = s_pend_loc(seq_id);
                 auto & kvl  = s_kv_len(seq_id);
                 cval[s]     = pn;
-                int32_t * cloc_s = cloc + (size_t) (s * B) * 2;
-                ggml_bf16_t * craw_s = craw + (size_t) (s * B) * H;
                 if (pn > 0) {
                     if (pcmm) {
                         CTX_RAW->invalidate(CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
@@ -1503,15 +1542,19 @@ struct dflash_model final : model {
                 (*b)->flush();
             }
             {
-                axera_timer tn(S == 4 ? "dflash: npu draft 4x8" : "dflash: npu draft 2x8");
-                md.call.k->run(md.call.in, md.call.out, S == 4 ? "dflash draft 4x8" : "dflash draft 2x8");
+                const char * tag = S == 8 ? "dflash: npu draft 8x8" : S == 4 ? "dflash: npu draft 4x8" : "dflash: npu draft 2x8";
+                axera_timer tn(tag);
+                md.call.k->run(md.call.in, md.call.out, tag);
             }
-            axera_timer   tsel(S == 4 ? "dflash2: fast selector 4x8 (cpu)" : "dflash2: fast selector 2x8 (cpu)");
-            constexpr int TOP_K = 16;
-            const int     R     = sel_rank;
-            md.HEAD_X->invalidate(md.HEAD_X->vir, (size_t) tot_rows * (size_t) H * sizeof(ggml_bf16_t));
-            md.TOPK_VALS->invalidate(md.TOPK_VALS->vir, (size_t) tot_rows * TOP_K * sizeof(float));
-            md.TOPK_IDS->invalidate(md.TOPK_IDS->vir, (size_t) tot_rows * TOP_K * sizeof(int32_t));
+            const char * sel_tag = S == 8 ? "dflash2: fast selector 8x8 (cpu)" :
+                                   S == 4 ? "dflash2: fast selector 4x8 (cpu)" : "dflash2: fast selector 2x8 (cpu)";
+            axera_timer   tsel(sel_tag);
+            constexpr int TOP_K       = 16;
+            const int     R           = sel_rank;
+            const int     active_rows = n_active * B;
+            md.HEAD_X->invalidate(md.HEAD_X->vir, (size_t) active_rows * (size_t) H * sizeof(ggml_bf16_t));
+            md.TOPK_VALS->invalidate(md.TOPK_VALS->vir, (size_t) active_rows * TOP_K * sizeof(float));
+            md.TOPK_IDS->invalidate(md.TOPK_IDS->vir, (size_t) active_rows * TOP_K * sizeof(int32_t));
             const auto * all_hx = (const ggml_bf16_t *) md.HEAD_X->vir;
             const auto * npu_tv = (const float *) md.TOPK_VALS->vir;
             const auto * npu_ti = (const int32_t *) md.TOPK_IDS->vir;
@@ -1526,12 +1569,22 @@ struct dflash_model final : model {
                     ggml_get_type_traits(cb->type)->to_float(src, dst, R);
                 }
             };
-            for (int s = 0; s < S; ++s) {
+            for (int s = 0; s < n_active; ++s) {
                 memset((char *) lattice->data + (size_t) runs[ri0 + (size_t) s].beg * lattice->nb[1], 0,
                        (size_t) H * sizeof(float));
             }
             const int n_pos_per_slot = B - 1;
-            axera_host_pool().run((int64_t) S * n_pos_per_slot, [&](int64_t gi) {
+            const int M              = n_active * n_pos_per_slot;
+            std::vector<float> hx_all((size_t) M * (size_t) H);
+            std::vector<float> grv_all((size_t) M * (size_t) R);
+            axera_host_pool().run(M, [&](int64_t gi) {
+                const int s  = (int) (gi / n_pos_per_slot);
+                const int r  = (int) (gi % n_pos_per_slot) + 1;
+                const int gr = s * B + r;
+                ggml_bf16_to_fp32_row(all_hx + (size_t) gr * (size_t) H, hx_all.data() + (size_t) gi * (size_t) H, H);
+            });
+            project_sel_hidden_batch(M, hx_all.data(), grv_all.data());
+            axera_host_pool().run(M, [&](int64_t gi) {
                 const int       s     = (int) (gi / n_pos_per_slot);
                 const int       r     = (int) (gi % n_pos_per_slot) + 1;
                 const auto &    run   = runs[ri0 + (size_t) s];
@@ -1539,17 +1592,12 @@ struct dflash_model final : model {
                 float *         dst   = (float *) ((char *) lattice->data + (size_t) (run.beg + r) * lattice->nb[1]);
                 const float *   ur    = npu_tv + (size_t) gr * TOP_K;
                 const int32_t * cr    = npu_ti + (size_t) gr * TOP_K;
+                const float *   grv   = grv_all.data() + (size_t) gi * (size_t) R;
 
-                thread_local std::vector<float> hx, grv, next_e, cond;
-                hx.resize((size_t) H);
-                grv.resize((size_t) R);
+                thread_local std::vector<float> next_e, cond;
                 next_e.resize((size_t) TOP_K * (size_t) R);
                 cond.resize((size_t) R);
 
-                ggml_bf16_to_fp32_row(all_hx + (size_t) gr * (size_t) H, hx.data(), H);
-                for (int d = 0; d < R; ++d) {
-                    grv[(size_t) d] = dot_f32_neon(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
-                }
                 for (int k = 0; k < TOP_K; ++k) {
                     dst[k] = (float) cr[k];
                     read_cb_row(sel_next_t, cr[k], next_e.data() + (size_t) k * (size_t) R);
@@ -1559,7 +1607,7 @@ struct dflash_model final : model {
                     const int32_t pid = (r == 1) ? ids[run.beg] : npu_ti[(size_t) (gr - 1) * TOP_K + p];
                     read_cb_row(sel_prev_t, pid, cond.data());
                     for (int d = 0; d < R; ++d) {
-                        cond[(size_t) d] *= grv[(size_t) d];
+                        cond[(size_t) d] *= grv[d];
                     }
                     float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
                     for (int k = 0; k < TOP_K; ++k) {
@@ -1577,20 +1625,30 @@ struct dflash_model final : model {
 
         size_t ri = 0;
         if (fast_dflash2) {
-            auto group_ready = [&](size_t idx0, int S) {
-                if (idx0 + (size_t) S > runs.size()) {
+            auto group_ready = [&](size_t idx0, int n) {
+                if (idx0 + (size_t) n > runs.size()) {
                     return false;
                 }
-                for (int s = 0; s < S; ++s) {
+                for (int s = 0; s < n; ++s) {
                     if (runs[idx0 + (size_t) s].cnt != B) {
                         return false;
                     }
                 }
                 return true;
             };
-            if (draft4.S == 4 && group_ready(ri, 4)) {
-                run_multi_draft(draft4, ri);
-                ri += 4;
+            while (ri < runs.size()) {
+                const int rem = (int) (runs.size() - ri);
+                if (draft8.S == 8 && rem >= 5 && group_ready(ri, std::min(rem, 8))) {
+                    const int take = std::min(rem, 8);
+                    run_multi_draft(draft8, ri, take);
+                    ri += (size_t) take;
+                } else if (draft4.S == 4 && rem >= 2 && group_ready(ri, std::min(rem, 4))) {
+                    const int take = std::min(rem, 4);
+                    run_multi_draft(draft4, ri, take);
+                    ri += (size_t) take;
+                } else {
+                    break;
+                }
             }
         }
         for (; ri < runs.size(); ++ri) {
