@@ -455,7 +455,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     const auto kv_head  = mctx_cur->get_head();
     const auto mem_size = mctx_cur->get_size();
 
-    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seqs = ubatch.equal_seqs() ? ubatch.n_seqs : 1;
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
     cb(conv_states, "conv_states", il);

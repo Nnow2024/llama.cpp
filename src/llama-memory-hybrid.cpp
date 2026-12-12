@@ -76,12 +76,29 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         std::vector<llama_ubatch> ubatches;
 
         const bool has_prompt = balloc.get_n_tokens() > balloc.get_n_outputs();
+        const bool unified    = (mem_attn->get_n_stream() == 1);
+        bool       multi_seq  = false;
+        if (has_prompt && !embd_all && unified) {
+            const llama_batch & b = balloc.get_batch();
+            if (b.n_tokens > 1 && b.seq_id) {
+                const llama_seq_id s0 = b.seq_id[0][0];
+                for (int32_t i = 1; i < b.n_tokens; ++i) {
+                    if (b.seq_id[i][0] != s0) {
+                        multi_seq = true;
+                        break;
+                    }
+                }
+            }
+        }
 
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all || has_prompt) {
-                // keep prompts unfragmented per sequence; pack 1-token decode waves together
+            if (multi_seq) {
+                // pack ragged multi-prompt and mixed prefill+decode batches into <=256-token ubatches
+                ubatch = balloc.split_simple(std::min<uint32_t>(n_ubatch, 256));
+            } else if (embd_all || has_prompt) {
+                // keep single-sequence long prompts unfragmented (hits 4K prefill kernels)
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)

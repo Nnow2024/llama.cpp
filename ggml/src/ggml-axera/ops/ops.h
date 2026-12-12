@@ -172,12 +172,17 @@ struct output_head {
     axera_cmm                                  na, nnorm, nbt, nbs, nbs2, nout;
     const float *                              ngw = nullptr;
     bool bind_norm_gemm(const kernel & lm, const ggml_tensor * output_weight, float scale2);
-    // the same combined head for an MTP verify's four rows (role lm_head.verify; input m = the valid rows)
-    const kernel *                     c4k = nullptr;
-    int                                c4R = 0;
-    axera_cmm                          c4norm, c4x, c4m, c4ids, c4top, c4pad;
-    const float *                      c4gw = nullptr;
-    std::vector<AX_ENGINE_IO_BUFFER_T> c4in, c4out;
+    // multi-row combined heads (lm_head.verify, lm_head.verify16; input m = valid rows)
+    struct combined_multi {
+        const kernel *                     k = nullptr;
+        int                                R = 0;
+        axera_cmm                          x, m, ids, top, pad;
+        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    };
+    std::vector<combined_multi> c4;
+    axera_cmm                   c4norm, c4ids, c4top;
+    const float *               c4gw = nullptr;
+    combined_multi *            pick_combined4(int T);
 
     void bind(const kernel & lm, const ggml_tensor * output_weight);
     void bind_topk(const kernel & lm);  // after bind, when the manifest has lm_head.topk
@@ -197,7 +202,15 @@ struct output_head {
     bool topk_ready(ggml_cgraph * g, const graph_names & names, int T) const;
     void run_combined(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
                       const std::vector<int> * compact_rows, const axera_cmm * xb, bool publish_argmax = true);
-    int  combined4_rows() const { return c4k ? c4R : 0; }
+    int  combined4_rows() const {
+        int r = 0;
+        for (const auto & e : c4) r = std::max(r, e.R);
+        return r;
+    }
+    bool combined4_has(int R) const {
+        for (const auto & e : c4) if (e.R == R) return true;
+        return false;
+    }
     void run_combined4(ggml_cgraph * g, const graph_names & names, const std::vector<float> & h, int T,
                        bool publish_argmax, const axera_cmm * xb = nullptr);
     // ready for a one-row decode of this graph: the head's logits are the graph's and the graph's final-norm eps is

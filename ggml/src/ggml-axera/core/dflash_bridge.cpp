@@ -196,6 +196,46 @@ bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_
     return true;
 }
 
+bool dflash_bridge_stage_prefill_mixed(const dflash_tap_cmm & chunk_taps, int32_t total_rows,
+                                       const int32_t * seq_ids, const int32_t * row_begs,
+                                       const int32_t * row_lens, int32_t n_reqs) {
+    if (total_rows <= 0 || n_reqs <= 0 || !chunk_taps.vir || chunk_taps.hidden <= 0) {
+        return false;
+    }
+    dflash_project_chunk_fn fn;
+    {
+        auto & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        fn = s.project_chunk_cb;
+    }
+    if (!fn) {
+        return false;
+    }
+    std::vector<uint16_t> chunk_ctx;
+    if (!fn(chunk_taps, total_rows, chunk_ctx) ||
+        (int64_t) chunk_ctx.size() != (int64_t) total_rows * chunk_taps.hidden) {
+        return false;
+    }
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    const int64_t H = chunk_taps.hidden;
+    for (int32_t i = 0; i < n_reqs; ++i) {
+        auto & sl = s.slots[seq_ids[i]];
+        if (!sl.has_staged_ctx) {
+            sl.staged_hidden = chunk_taps.hidden;
+            sl.staged_rows   = 0;
+            sl.staged_ctx_raw.clear();
+        }
+        const auto beg = chunk_ctx.begin() + (ptrdiff_t) row_begs[i] * H;
+        const auto end = beg + (ptrdiff_t) row_lens[i] * H;
+        sl.staged_ctx_raw.insert(sl.staged_ctx_raw.end(), beg, end);
+        sl.staged_rows    += row_lens[i];
+        sl.has_staged_ctx  = true;
+        sl.has_vtaps       = false;
+    }
+    return true;
+}
+
 bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos, int32_t seq_id) {
     if (n_rows <= 0 || !pos) {
         return false;

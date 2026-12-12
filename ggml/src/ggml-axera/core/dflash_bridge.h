@@ -58,6 +58,9 @@ void dflash_bridge_begin_target_batch();
 void dflash_bridge_begin_slot(int32_t seq_id);
 void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id = 0);
 bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id = 0);
+bool dflash_bridge_stage_prefill_mixed(const dflash_tap_cmm & chunk_taps, int32_t total_rows,
+                                       const int32_t * seq_ids, const int32_t * row_begs,
+                                       const int32_t * row_lens, int32_t n_reqs);
 
 // Speculative-runtime hooks (called via ggml_axera_dflash).
 bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos, int32_t seq_id = 0);

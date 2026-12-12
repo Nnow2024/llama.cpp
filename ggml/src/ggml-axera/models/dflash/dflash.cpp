@@ -24,6 +24,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -75,6 +78,16 @@ struct dflash_model final : model {
     bool      has_draft_topk   = false;
     int       TOPK_K           = 0;
 
+    struct multi_draft_call {
+        int       S = 0;
+        npu_call  call;
+        axera_cmm NOISE_EMB, CTX_RAW, CTX_VALID, CTX_POS, CTX_LOC;
+        axera_cmm NOISE_POS, INDPTR, INDICES, VALID_KV;
+        axera_cmm COS_CTX, SIN_CTX, COS_NOISE, SIN_NOISE;
+        axera_cmm OUT, IDS, TOPK_VALS, TOPK_IDS, HEAD_X;
+    };
+    multi_draft_call draft2, draft4;
+
     // Runtime IO buffers for dflash.ctx_prefill (shares KV_POOL + hidden_norm_w + K/V banks).
     axera_cmm PRE_CTX_RAW, PRE_CTX_VALID, PRE_CTX_POS, PRE_CTX_LOC;
     axera_cmm PRE_COS_CTX, PRE_SIN_CTX, PRE_DONE;
@@ -103,7 +116,6 @@ struct dflash_model final : model {
     int                  sel_rank    = 0;
 
     struct df_slot {
-        axera_cmm                kv_pool;
         int64_t                  kv_valid_len   = 0;
         int                      pending_n      = 0;
         bool                     pending_in_cmm = false;
@@ -112,32 +124,21 @@ struct dflash_model final : model {
         std::vector<int32_t>     pending_loc;
     };
     std::vector<df_slot> slots;
-    size_t               kv_pool_bytes = 0;
+
+    int64_t slot_pages() const { return std::max<int64_t>(1, (PAGES - 1) / std::max<int64_t>(1, (int64_t) axera_n_seq_max())); }
+    int64_t slot_pbase(int32_t seq_id) const { return (int64_t) seq_id * slot_pages(); }
 
     df_slot & slot_of(int32_t seq_id) {
         if ((int32_t) slots.size() <= seq_id) {
             slots.resize((size_t) seq_id + 1);
         }
         auto & sl = slots[(size_t) seq_id];
-        if (!sl.kv_pool) {
-            sl.kv_pool = axera_cmm_alloc(kv_pool_bytes);
-            memset(sl.kv_pool->vir, 0, sl.kv_pool->size);
-            sl.kv_pool->flush();
+        if (sl.pending_raw.empty()) {
             sl.pending_raw.resize((size_t) B * H);
             sl.pending_pos.resize((size_t) B, 0);
             sl.pending_loc.resize((size_t) B * 2, 0);
         }
         return sl;
-    }
-
-    void bind_slot_kv(int32_t seq_id) {
-        axera_cmm & kv = seq_id == 0 ? KV_POOL : slot_of(seq_id).kv_pool;
-        if (draft_call.k) {
-            draft_call.in[draft_call.k->input("kv_pool")] = axera_io(kv, kv_pool_bytes);
-        }
-        if (prefill_call.k) {
-            prefill_call.in[prefill_call.k->input("kv_pool")] = axera_io(kv, kv_pool_bytes);
-        }
     }
 
     // Slot 0 state (kept as direct members for zero overhead on single-slot path).
@@ -380,8 +381,7 @@ struct dflash_model final : model {
         ROT    = (int) sh_cos[1] * 2;
         GGML_ASSERT(B >= 4 && B <= 16 && L >= 1 && H > 0 && PAGES >= 1 && sh_kv[4] == DF_PG);
 
-        kv_pool_bytes = dk.in_bytes("kv_pool");
-        KV_POOL = axera_cmm_alloc(kv_pool_bytes);
+        KV_POOL = axera_cmm_alloc(dk.in_bytes("kv_pool"));
         memset(KV_POOL->vir, 0, KV_POOL->size);
         KV_POOL->flush();
 
@@ -424,10 +424,8 @@ struct dflash_model final : model {
         rope_ready = true;
     }
 
-    void fill_rope_f32(const int32_t * pos, int n_valid, int rows, axera_cmm & cos_b, axera_cmm & sin_b) const {
+    void fill_rope_f32_at(const int32_t * pos, int n_valid, int rows, float * c, float * s) const {
         const int half = ROT / 2;
-        auto *    c    = (float *) cos_b->vir;
-        auto *    s    = (float *) sin_b->vir;
         for (int r = 0; r < rows; ++r) {
             const float p = (float) pos[r < n_valid ? r : (n_valid > 0 ? n_valid - 1 : 0)] * freq_scale;
             for (int i = 0; i < half; ++i) {
@@ -436,6 +434,10 @@ struct dflash_model final : model {
                 s[(size_t) r * half + i] = sinf(th);
             }
         }
+    }
+
+    void fill_rope_f32(const int32_t * pos, int n_valid, int rows, axera_cmm & cos_b, axera_cmm & sin_b) const {
+        fill_rope_f32_at(pos, n_valid, rows, (float *) cos_b->vir, (float *) sin_b->vir);
         cos_b->flush();
         sin_b->flush();
     }
@@ -672,6 +674,72 @@ struct dflash_model final : model {
             GGML_ASSERT(d.name == "output");
             draft_call.out.push_back(axera_io(DRAFT_OUT, d.bytes));
         }
+        auto bind_multi = [&](const char * role, int S, multi_draft_call & md) {
+            if (!man.has(role)) {
+                return;
+            }
+            const kernel & mk = man.get(role);
+            md.S              = S;
+            md.NOISE_EMB      = axera_cmm_alloc(mk.in_bytes("noise_embedding"));
+            md.CTX_RAW        = axera_cmm_alloc(mk.in_bytes("ctx_raw"));
+            md.CTX_VALID      = axera_cmm_alloc(mk.in_bytes("ctx_valid"));
+            md.CTX_POS        = axera_cmm_alloc(mk.in_bytes("ctx_position_ids"));
+            md.CTX_LOC        = axera_cmm_alloc(mk.in_bytes("ctx_cache_location"));
+            md.NOISE_POS      = axera_cmm_alloc(mk.in_bytes("noise_position_ids"));
+            md.INDPTR         = axera_cmm_alloc(mk.in_bytes("indptr"));
+            md.INDICES        = axera_cmm_alloc(mk.in_bytes("indices"));
+            md.VALID_KV       = axera_cmm_alloc(mk.in_bytes("valid_kv_len"));
+            md.COS_CTX        = axera_cmm_alloc(mk.in_bytes("cos_ctx"));
+            md.SIN_CTX        = axera_cmm_alloc(mk.in_bytes("sin_ctx"));
+            md.COS_NOISE      = axera_cmm_alloc(mk.in_bytes("cos_noise"));
+            md.SIN_NOISE      = axera_cmm_alloc(mk.in_bytes("sin_noise"));
+            md.OUT            = axera_cmm_alloc(mk.out_bytes("output"));
+            md.IDS            = axera_cmm_alloc(mk.in_bytes("draft_ids"));
+            md.TOPK_VALS      = axera_cmm_alloc(mk.in_bytes("draft_topk_vals"));
+            md.TOPK_IDS       = axera_cmm_alloc(mk.in_bytes("draft_topk_ids"));
+            md.HEAD_X         = axera_cmm_alloc(mk.in_bytes("head_x"));
+            for (int i = 0; i < S * B; ++i) {
+                ((int32_t *) md.CTX_POS->vir)[i]   = i;
+                ((int32_t *) md.NOISE_POS->vir)[i] = i;
+            }
+            md.CTX_POS->flush();
+            md.NOISE_POS->flush();
+            md.call   = {};
+            md.call.k = &mk;
+            for (size_t ii = 0; ii < mk.desc->in.size(); ++ii) {
+                const auto &        d = mk.desc->in[ii];
+                const std::string & n = d.name;
+                if (n == "kv_pool") {
+                    GGML_ASSERT(d.bytes == KV_POOL->size || d.bytes == dk.in_bytes("kv_pool"));
+                    md.call.in.push_back(axera_io(KV_POOL, d.bytes));
+                    continue;
+                }
+                const axera_cmm * b =
+                    n == "noise_embedding" ? &md.NOISE_EMB : n == "ctx_raw" ? &md.CTX_RAW :
+                    n == "ctx_valid" ? &md.CTX_VALID : n == "ctx_position_ids" ? &md.CTX_POS :
+                    n == "ctx_cache_location" ? &md.CTX_LOC : n == "noise_position_ids" ? &md.NOISE_POS :
+                    n == "indptr" ? &md.INDPTR : n == "indices" ? &md.INDICES :
+                    n == "valid_kv_len" ? &md.VALID_KV : n == "cos_ctx" ? &md.COS_CTX :
+                    n == "sin_ctx" ? &md.SIN_CTX : n == "cos_noise" ? &md.COS_NOISE :
+                    n == "sin_noise" ? &md.SIN_NOISE : n == "draft_ids" ? &md.IDS :
+                    n == "draft_topk_vals" ? &md.TOPK_VALS : n == "draft_topk_ids" ? &md.TOPK_IDS :
+                    n == "head_x" ? &md.HEAD_X : nullptr;
+                if (b) {
+                    md.call.in.push_back(axera_io(*b, d.bytes));
+                } else if (banks.count(n)) {
+                    md.call.in.push_back(axera_io(banks[n], d.bytes));
+                } else {
+                    GGML_ABORT("axera dflash: %s: unexpected input %s\n", role, n.c_str());
+                }
+            }
+            for (const auto & d : mk.desc->out) {
+                GGML_ASSERT(d.name == "output");
+                md.call.out.push_back(axera_io(md.OUT, d.bytes));
+            }
+            GGML_LOG_INFO("axera dflash: bound multi-slot draft %s (S=%d, rows=%d)\n", role, S, S * B);
+        };
+        bind_multi("dflash.draft2", 2, draft2);
+        bind_multi("dflash.draft4", 4, draft4);
         axera_bank_sum("dflash", banks);
     }
 
@@ -898,7 +966,9 @@ struct dflash_model final : model {
         auto &               praw        = s_pend_raw(seq_id);
         auto &               ppos        = s_pend_pos(seq_id);
         auto &               ploc        = s_pend_loc(seq_id);
-        const int64_t        max_cells   = (int64_t) PAGES * DF_PG;
+        const int64_t        pps         = slot_pages();
+        const int64_t        pbase       = slot_pbase(seq_id);
+        const int64_t        max_cells   = pps * DF_PG;
         std::vector<int32_t> loc2((size_t) n_rows * 2);
         if (pos[0] == 0) {
             kvl  = 0;
@@ -908,7 +978,7 @@ struct dflash_model final : model {
         for (int i = 0; i < n_rows; ++i) {
             const int64_t raw_c = (int64_t) pos[i];
             const int64_t c     = ((raw_c % max_cells) + max_cells) % max_cells;
-            loc2[2 * i]         = (int32_t) (c / DF_PG);
+            loc2[2 * i]         = (int32_t) (pbase + c / DF_PG);
             loc2[2 * i + 1]     = (int32_t) (c % DF_PG);
             kvl                 = std::max<int64_t>(kvl, raw_c + 1);
         }
@@ -1009,8 +1079,7 @@ struct dflash_model final : model {
     }
 
     // Run dflash.ctx_prefill (or chunked fallback) to commit [n_rows] context features into slot seq_id's KV_POOL.
-    void commit_ctx_rows(const ggml_bf16_t * raw_bf16, const int32_t * pos, const int32_t * loc2, int n_rows, int32_t seq_id = 0) {
-        bind_slot_kv(seq_id);
+    void commit_ctx_rows(const ggml_bf16_t * raw_bf16, const int32_t * pos, const int32_t * loc2, int n_rows, int32_t /*seq_id*/ = 0) {
         if (n_rows <= 0) {
             return;
         }
@@ -1090,7 +1159,7 @@ struct dflash_model final : model {
         // Compute ctx_raw = inp_target @ fc.weight^T -> [n_tok, H] BF16 (NPU dflash.fc_prefill when available!).
         std::vector<float>       ctx_f32;
         std::vector<ggml_bf16_t> ctx_bf16((size_t) n_tok * H);
-        if (!need_f32_g && fc_pre_call.k && FC_TAPS > 0 && K_enc == (int64_t) FC_TAPS * H) {
+        if (fc_pre_call.k && FC_TAPS > 0 && K_enc == (int64_t) FC_TAPS * H) {
             axera_timer tfc("dflash: npu fc (ctx_inject)");
             fc_pre_call.in[fc_pre_call.k->input("dflash_taps")] =
                 axera_io(FC_PRE_TAPS, fc_pre_call.k->in_bytes("dflash_taps"));
@@ -1107,6 +1176,12 @@ struct dflash_model final : model {
                 fc_pre_call.k->run(fc_pre_call.in, fc_pre_call.out, "dflash fc prefill");
                 FC_OUT_T256->invalidate(FC_OUT_T256->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
                 memcpy(ctx_bf16.data() + (size_t) off * H, FC_OUT_T256->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
+            }
+            if (need_f32_g) {
+                ctx_f32.resize((size_t) n_tok * H);
+                axera_host_pool().run(n_tok, [&](int64_t tok) {
+                    ggml_bf16_to_fp32_row(ctx_bf16.data() + (size_t) tok * H, ctx_f32.data() + (size_t) tok * H, H);
+                });
             }
         } else {
             ctx_f32.resize((size_t) n_tok * H);
@@ -1157,13 +1232,14 @@ struct dflash_model final : model {
         }
 
         // Build per-token positions and paged [page, slot] locations (with ring-buffer wrap at PAGES*DF_PG).
-        const int64_t        max_cells = (int64_t) PAGES * DF_PG;
+        const int32_t *      sids      = axera_ubatch_seq_ids(n_tok);
+        const int32_t        seq_id    = sids ? sids[0] : 0;
+        const int64_t        pps       = slot_pages();
+        const int64_t        pbase     = slot_pbase(seq_id);
+        const int64_t        max_cells = pps * DF_PG;
         const int32_t *      pos_raw   = (const int32_t *) inp_pos->data;
         std::vector<int32_t> pos(n_tok);
         std::vector<int32_t> loc2((size_t) n_tok * 2);
-
-        const int32_t * sids   = axera_ubatch_seq_ids(n_tok);
-        const int32_t   seq_id = sids ? sids[0] : 0;
         auto &          kvl    = s_kv_len(seq_id);
         auto &          pn     = s_pend_n(seq_id);
         auto &          pcmm   = s_pend_cmm(seq_id);
@@ -1182,7 +1258,7 @@ struct dflash_model final : model {
             pos[i]              = pos_raw[i];
             const int64_t raw_c = (int64_t) pos[i];
             const int64_t c     = ((raw_c % max_cells) + max_cells) % max_cells;
-            loc2[2 * i]         = (int32_t) (c / DF_PG);
+            loc2[2 * i]         = (int32_t) (pbase + c / DF_PG);
             loc2[2 * i + 1]     = (int32_t) (c % DF_PG);
             if (!warmup_active()) {
                 kvl = std::max<int64_t>(kvl, raw_c + 1);
@@ -1294,14 +1370,237 @@ struct dflash_model final : model {
         const bool need_norm_out = !fast_dflash2 && norm_out && norm_out->type == GGML_TYPE_F32 &&
                                    ((norm_out->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || lattice != nullptr);
 
-        for (const auto & run : runs) {
+        auto dot_f32_neon = [](const float * a, const float * b, int n) -> float {
+#if defined(__ARM_NEON)
+            float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+            float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+            int i = 0;
+            for (; i + 16 <= n; i += 16) {
+                s0 = vfmaq_f32(s0, vld1q_f32(a + i),      vld1q_f32(b + i));
+                s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4));
+                s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8));
+                s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+            }
+            float32x4_t s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+            float acc = vaddvq_f32(s);
+            for (; i < n; ++i) acc += a[i] * b[i];
+            return acc;
+#else
+            float acc = 0.0f;
+            for (int i = 0; i < n; ++i) acc += a[i] * b[i];
+            return acc;
+#endif
+        };
+
+        auto run_multi_draft = [&](multi_draft_call & md, size_t ri0) {
+            const int     S         = md.S;
+            const int     tot_rows  = S * B;
+            const int     half      = ROT / 2;
+            const int64_t pps       = slot_pages();
+            const int64_t max_cells = pps * DF_PG;
+
+            auto * nemb   = (ggml_bf16_t *) md.NOISE_EMB->vir;
+            auto * craw   = (ggml_bf16_t *) md.CTX_RAW->vir;
+            auto * cval   = (int32_t *) md.CTX_VALID->vir;
+            auto * cloc   = (int32_t *) md.CTX_LOC->vir;
+            auto * ip     = (int32_t *) md.INDPTR->vir;
+            auto * idx    = (int32_t *) md.INDICES->vir;
+            auto * vlen   = (int32_t *) md.VALID_KV->vir;
+            auto * cos_c  = (float *) md.COS_CTX->vir;
+            auto * sin_c  = (float *) md.SIN_CTX->vir;
+            auto * cos_n  = (float *) md.COS_NOISE->vir;
+            auto * sin_n  = (float *) md.SIN_NOISE->vir;
+
+            int page_cursor = 0;
+            ip[0]           = 0;
+            std::vector<float> tmp((size_t) H);
+            for (int s = 0; s < S; ++s) {
+                const auto &    run    = runs[ri0 + (size_t) s];
+                const int32_t   seq_id = run.seq_id;
+                const int       cnt    = run.cnt;
+                const int32_t * r_ids  = ids + run.beg;
+                const int32_t * r_pos  = noise_pos + run.beg;
+
+
+                ggml_bf16_t * nemb_s = nemb + (size_t) (s * B) * H;
+                for (int r = 0; r < cnt; ++r) {
+                    const void * src = (const char *) tok_embd->data + (size_t) r_ids[r] * tok_embd->nb[1];
+                    ggml_bf16_t * dst = nemb_s + (size_t) r * H;
+                    if (tok_embd->type == GGML_TYPE_BF16) {
+                        memcpy(dst, src, (size_t) H * sizeof(ggml_bf16_t));
+                    } else if (tok_embd->type == GGML_TYPE_F32) {
+                        ggml_fp32_to_bf16_row((const float *) src, dst, H);
+                    } else {
+                        traits->to_float(src, tmp.data(), H);
+                        ggml_fp32_to_bf16_row(tmp.data(), dst, H);
+                    }
+                }
+                if (cnt < B) {
+                    memset(nemb_s + (size_t) cnt * H, 0, (size_t) (B - cnt) * H * sizeof(ggml_bf16_t));
+                }
+
+                auto & pn   = s_pend_n(seq_id);
+                auto & pcmm = s_pend_cmm(seq_id);
+                auto & praw = s_pend_raw(seq_id);
+                auto & ppos = s_pend_pos(seq_id);
+                auto & ploc = s_pend_loc(seq_id);
+                auto & kvl  = s_kv_len(seq_id);
+                cval[s]     = pn;
+                int32_t * cloc_s = cloc + (size_t) (s * B) * 2;
+                ggml_bf16_t * craw_s = craw + (size_t) (s * B) * H;
+                if (pn > 0) {
+                    if (pcmm) {
+                        CTX_RAW->invalidate(CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
+                        memcpy(craw_s, CTX_RAW->vir, (size_t) pn * H * sizeof(ggml_bf16_t));
+                    } else {
+                        memcpy(craw_s, praw.data(), (size_t) pn * H * sizeof(ggml_bf16_t));
+                    }
+                    if (pn < B) {
+                        memset(craw_s + (size_t) pn * H, 0, (size_t) (B - pn) * H * sizeof(ggml_bf16_t));
+                    }
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = i < pn ? ploc[(size_t) (2 * i)] : (PAGES - 1);
+                        cloc_s[2 * i + 1] = i < pn ? ploc[(size_t) (2 * i + 1)] : 0;
+                    }
+                    fill_rope_f32_at(ppos.data(), pn, B, cos_c + (size_t) (s * B) * half,
+                                     sin_c + (size_t) (s * B) * half);
+                } else {
+                    memset(craw_s, 0, (size_t) B * H * sizeof(ggml_bf16_t));
+                    for (int i = 0; i < B; ++i) {
+                        cloc_s[2 * i]     = PAGES - 1;
+                        cloc_s[2 * i + 1] = 0;
+                    }
+                }
+                fill_rope_f32_at(r_pos, cnt, B, cos_n + (size_t) (s * B) * half, sin_n + (size_t) (s * B) * half);
+
+                int64_t abs_len = std::max<int64_t>(0, std::min<int64_t>(kvl, (int64_t) r_pos[0]));
+                kvl = abs_len;
+                int64_t hist_pages = 0, hist_len = 0;
+                const int64_t pbase = slot_pbase(seq_id);
+                if (abs_len <= max_cells) {
+                    hist_len   = abs_len;
+                    hist_pages = (hist_len + DF_PG - 1) / DF_PG;
+                    for (int i = 0; i < hist_pages; ++i) {
+                        idx[page_cursor++] = (int32_t) (pbase + i);
+                    }
+                } else {
+                    const int64_t total_pages = (abs_len + DF_PG - 1) / DF_PG;
+                    const int64_t rem         = ((abs_len - 1) % DF_PG) + 1;
+                    const int64_t oldest_pg   = (total_pages - pps) % pps;
+                    hist_pages                = pps;
+                    hist_len                  = (pps - 1) * DF_PG + rem;
+                    for (int i = 0; i < pps; ++i) {
+                        idx[page_cursor++] = (int32_t) (pbase + (oldest_pg + i) % pps);
+                    }
+                }
+                ip[s + 1] = page_cursor;
+                vlen[s]   = (int32_t) hist_len;
+                pn        = 0;
+                pcmm      = false;
+            }
+            for (axera_cmm * b : { &md.NOISE_EMB, &md.CTX_RAW, &md.CTX_VALID, &md.CTX_LOC, &md.INDPTR,
+                                   &md.INDICES, &md.VALID_KV, &md.COS_CTX, &md.SIN_CTX, &md.COS_NOISE, &md.SIN_NOISE }) {
+                (*b)->flush();
+            }
+            {
+                axera_timer tn(S == 4 ? "dflash: npu draft 4x8" : "dflash: npu draft 2x8");
+                md.call.k->run(md.call.in, md.call.out, S == 4 ? "dflash draft 4x8" : "dflash draft 2x8");
+            }
+            axera_timer   tsel(S == 4 ? "dflash2: fast selector 4x8 (cpu)" : "dflash2: fast selector 2x8 (cpu)");
+            constexpr int TOP_K = 16;
+            const int     R     = sel_rank;
+            md.HEAD_X->invalidate(md.HEAD_X->vir, (size_t) tot_rows * (size_t) H * sizeof(ggml_bf16_t));
+            md.TOPK_VALS->invalidate(md.TOPK_VALS->vir, (size_t) tot_rows * TOP_K * sizeof(float));
+            md.TOPK_IDS->invalidate(md.TOPK_IDS->vir, (size_t) tot_rows * TOP_K * sizeof(int32_t));
+            const auto * all_hx = (const ggml_bf16_t *) md.HEAD_X->vir;
+            const auto * npu_tv = (const float *) md.TOPK_VALS->vir;
+            const auto * npu_ti = (const int32_t *) md.TOPK_IDS->vir;
+
+            auto read_cb_row = [&](const ggml_tensor * cb, int32_t tok, float * dst) {
+                const void * src = (const char *) cb->data + (size_t) tok * cb->nb[1];
+                if (cb->type == GGML_TYPE_BF16) {
+                    ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, R);
+                } else if (cb->type == GGML_TYPE_F32) {
+                    memcpy(dst, src, (size_t) R * sizeof(float));
+                } else {
+                    ggml_get_type_traits(cb->type)->to_float(src, dst, R);
+                }
+            };
+            for (int s = 0; s < S; ++s) {
+                memset((char *) lattice->data + (size_t) runs[ri0 + (size_t) s].beg * lattice->nb[1], 0,
+                       (size_t) H * sizeof(float));
+            }
+            const int n_pos_per_slot = B - 1;
+            axera_host_pool().run((int64_t) S * n_pos_per_slot, [&](int64_t gi) {
+                const int       s     = (int) (gi / n_pos_per_slot);
+                const int       r     = (int) (gi % n_pos_per_slot) + 1;
+                const auto &    run   = runs[ri0 + (size_t) s];
+                const int       gr    = s * B + r;
+                float *         dst   = (float *) ((char *) lattice->data + (size_t) (run.beg + r) * lattice->nb[1]);
+                const float *   ur    = npu_tv + (size_t) gr * TOP_K;
+                const int32_t * cr    = npu_ti + (size_t) gr * TOP_K;
+
+                thread_local std::vector<float> hx, grv, next_e, cond;
+                hx.resize((size_t) H);
+                grv.resize((size_t) R);
+                next_e.resize((size_t) TOP_K * (size_t) R);
+                cond.resize((size_t) R);
+
+                ggml_bf16_to_fp32_row(all_hx + (size_t) gr * (size_t) H, hx.data(), H);
+                for (int d = 0; d < R; ++d) {
+                    grv[(size_t) d] = dot_f32_neon(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
+                }
+                for (int k = 0; k < TOP_K; ++k) {
+                    dst[k] = (float) cr[k];
+                    read_cb_row(sel_next_t, cr[k], next_e.data() + (size_t) k * (size_t) R);
+                }
+                const int n_pred = (r == 1) ? 1 : TOP_K;
+                for (int p = 0; p < n_pred; ++p) {
+                    const int32_t pid = (r == 1) ? ids[run.beg] : npu_ti[(size_t) (gr - 1) * TOP_K + p];
+                    read_cb_row(sel_prev_t, pid, cond.data());
+                    for (int d = 0; d < R; ++d) {
+                        cond[(size_t) d] *= grv[(size_t) d];
+                    }
+                    float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
+                    for (int k = 0; k < TOP_K; ++k) {
+                        sc_row[k] = dot_f32_neon(cond.data(), next_e.data() + (size_t) k * (size_t) R, R) + ur[k];
+                    }
+                }
+                if (n_pred == 1) {
+                    for (int p = 1; p < TOP_K; ++p) {
+                        memcpy(dst + TOP_K + (size_t) p * TOP_K, dst + TOP_K, (size_t) TOP_K * sizeof(float));
+                    }
+                }
+                memset(dst + TOP_K + TOP_K * TOP_K, 0, (size_t) (H - TOP_K - TOP_K * TOP_K) * sizeof(float));
+            });
+        };
+
+        size_t ri = 0;
+        if (fast_dflash2) {
+            auto group_ready = [&](size_t idx0, int S) {
+                if (idx0 + (size_t) S > runs.size()) {
+                    return false;
+                }
+                for (int s = 0; s < S; ++s) {
+                    if (runs[idx0 + (size_t) s].cnt != B) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (draft4.S == 4 && group_ready(ri, 4)) {
+                run_multi_draft(draft4, ri);
+                ri += 4;
+            }
+        }
+        for (; ri < runs.size(); ++ri) {
+            const auto & run = runs[ri];
             const int32_t seq_id  = run.seq_id;
             const int     beg     = run.beg;
             const int     cnt     = run.cnt;
             const int32_t * r_ids = ids + beg;
             const int32_t * r_pos = noise_pos + beg;
 
-            bind_slot_kv(seq_id);
             memset(NOISE_EMB->vir, 0, NOISE_EMB->size);
             {
                 std::vector<float> tmp((size_t) H);
@@ -1348,30 +1647,29 @@ struct dflash_model final : model {
 
             fill_rope_f32(r_pos, cnt, B, COS_NOISE, SIN_NOISE);
 
-            const int64_t max_cells = (int64_t) PAGES * DF_PG;
+            const int64_t pps       = slot_pages();
+            const int64_t pbase     = slot_pbase(seq_id);
+            const int64_t max_cells = pps * DF_PG;
             auto &        kvl       = s_kv_len(seq_id);
-            int64_t       abs_len   = std::min<int64_t>(kvl, (int64_t) r_pos[0]);
-            if (abs_len < 0) {
-                abs_len = 0;
-            }
-            kvl = abs_len;
+            int64_t       abs_len   = std::max<int64_t>(0, std::min<int64_t>(kvl, (int64_t) r_pos[0]));
+            kvl                     = abs_len;
             int64_t hist_pages = 0;
             int64_t hist_len   = 0;
             auto *  idx_ptr    = (int32_t *) INDICES->vir;
             if (abs_len <= max_cells) {
                 hist_len   = abs_len;
                 hist_pages = (hist_len + DF_PG - 1) / DF_PG;
-                for (int i = 0; i < PAGES; ++i) {
-                    idx_ptr[i] = i;
+                for (int i = 0; i < hist_pages; ++i) {
+                    idx_ptr[i] = (int32_t) (pbase + i);
                 }
             } else {
                 const int64_t total_pages = (abs_len + DF_PG - 1) / DF_PG;
                 const int64_t rem         = ((abs_len - 1) % DF_PG) + 1;
-                const int64_t oldest_pg   = (total_pages - PAGES) % PAGES;
-                hist_pages                = PAGES;
-                hist_len                  = (int64_t) (PAGES - 1) * DF_PG + rem;
-                for (int i = 0; i < PAGES; ++i) {
-                    idx_ptr[i] = (int32_t) ((oldest_pg + i) % PAGES);
+                const int64_t oldest_pg   = (total_pages - pps) % pps;
+                hist_pages                = pps;
+                hist_len                  = (pps - 1) * DF_PG + rem;
+                for (int i = 0; i < pps; ++i) {
+                    idx_ptr[i] = (int32_t) (pbase + (oldest_pg + i) % pps);
                 }
             }
             ((int32_t *) INDPTR->vir)[0] = 0;
@@ -1425,20 +1723,46 @@ struct dflash_model final : model {
                 const int32_t *     npu_ti     = use_npu_topk ? (const int32_t *) DRAFT_TOPK_IDS->vir : nullptr;
                 const ggml_bf16_t * all_hx     = (const ggml_bf16_t *) HEAD_X->vir;
 
-                std::vector<int32_t> cand((size_t) cnt * TOP_K, 0);
-                std::vector<float>   unary((size_t) cnt * TOP_K, -1e30f);
-                std::vector<float>   gates((size_t) cnt * (size_t) R, 0.0f);
-
-                axera_host_pool().run(n_pos, [&](int64_t pi) {
-                    const int r = (int) pi + 1;
-                    if (use_npu_topk) {
-                        const float *   tv = npu_tv + (size_t) r * TOP_K;
-                        const int32_t * ti = npu_ti + (size_t) r * TOP_K;
-                        for (int a = 0; a < TOP_K; ++a) {
-                            cand[(size_t) r * TOP_K + a]  = ti[a];
-                            unary[(size_t) r * TOP_K + a] = tv[a];
-                        }
+                auto dot_f32 = [](const float * a, const float * b, int n) -> float {
+#if defined(__ARM_NEON)
+                    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = vdupq_n_f32(0.0f);
+                    float32x4_t s2 = vdupq_n_f32(0.0f), s3 = vdupq_n_f32(0.0f);
+                    int i = 0;
+                    for (; i + 16 <= n; i += 16) {
+                        s0 = vfmaq_f32(s0, vld1q_f32(a + i),      vld1q_f32(b + i));
+                        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4),  vld1q_f32(b + i + 4));
+                        s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8),  vld1q_f32(b + i + 8));
+                        s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+                    }
+                    float32x4_t s = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+                    float acc = vaddvq_f32(s);
+                    for (; i < n; ++i) acc += a[i] * b[i];
+                    return acc;
+#else
+                    float acc = 0.0f;
+                    for (int i = 0; i < n; ++i) acc += a[i] * b[i];
+                    return acc;
+#endif
+                };
+                auto read_cb_row = [&](const ggml_tensor * cb, int32_t tok, float * dst) {
+                    const void * src = (const char *) cb->data + (size_t) tok * cb->nb[1];
+                    if (cb->type == GGML_TYPE_BF16) {
+                        ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, R);
+                    } else if (cb->type == GGML_TYPE_F32) {
+                        memcpy(dst, src, (size_t) R * sizeof(float));
                     } else {
+                        ggml_get_type_traits(cb->type)->to_float(src, dst, R);
+                    }
+                };
+                std::vector<int32_t> cand_buf;
+                std::vector<float>   unary_buf;
+                const int32_t *      cand_ptr  = npu_ti;
+                const float *        unary_ptr = npu_tv;
+                if (!use_npu_topk) {
+                    cand_buf.assign((size_t) cnt * TOP_K, 0);
+                    unary_buf.assign((size_t) cnt * TOP_K, -1e30f);
+                    axera_host_pool().run(n_pos, [&](int64_t pi) {
+                        const int     r  = (int) pi + 1;
                         const float * lg = all_logits + (size_t) r * (size_t) V_KERN;
                         float         tv[TOP_K];
                         int32_t       ti[TOP_K];
@@ -1474,62 +1798,44 @@ struct dflash_model final : model {
                                 std::swap(tv[a], tv[best]);
                                 std::swap(ti[a], ti[best]);
                             }
-                            cand[(size_t) r * TOP_K + a]  = ti[a];
-                            unary[(size_t) r * TOP_K + a] = tv[a];
+                            cand_buf[(size_t) r * TOP_K + a]  = ti[a];
+                            unary_buf[(size_t) r * TOP_K + a] = tv[a];
                         }
-                    }
-                    std::vector<float> hx((size_t) H);
-                    ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
-                    float * gdst = gates.data() + (size_t) r * (size_t) R;
-                    for (int d = 0; d < R; ++d) {
-                        const float * wr  = sel_hidden_f32.data() + (size_t) d * (size_t) H;
-                        float         acc = 0.0f;
-                        for (int k = 0; k < H; ++k) {
-                            acc += wr[k] * hx[(size_t) k];
-                        }
-                        gdst[d] = acc;
-                    }
-                });
-
-                auto read_cb_row = [&](const ggml_tensor * cb, int32_t tok, float * dst) {
-                    const void * src = (const char *) cb->data + (size_t) tok * cb->nb[1];
-                    if (cb->type == GGML_TYPE_BF16) {
-                        ggml_bf16_to_fp32_row((const ggml_bf16_t *) src, dst, R);
-                    } else if (cb->type == GGML_TYPE_F32) {
-                        memcpy(dst, src, (size_t) R * sizeof(float));
-                    } else {
-                        ggml_get_type_traits(cb->type)->to_float(src, dst, R);
-                    }
-                };
+                    });
+                    cand_ptr  = cand_buf.data();
+                    unary_ptr = unary_buf.data();
+                }
                 memset((char *) lattice->data + (size_t) beg * lattice->nb[1], 0, (size_t) H * sizeof(float));
                 axera_host_pool().run(n_pos, [&](int64_t pi) {
                     const int       r   = (int) pi + 1;
                     float *         dst = (float *) ((char *) lattice->data + (size_t) (beg + r) * lattice->nb[1]);
-                    const float *   gr  = gates.data() + (size_t) r * (size_t) R;
-                    const float *   ur  = unary.data() + (size_t) r * TOP_K;
-                    const int32_t * cr  = cand.data() + (size_t) r * TOP_K;
+                    const float *   ur  = unary_ptr + (size_t) r * TOP_K;
+                    const int32_t * cr  = cand_ptr + (size_t) r * TOP_K;
 
-                    std::vector<float> next_e((size_t) TOP_K * (size_t) R);
+                    thread_local std::vector<float> hx, gr, next_e, cond;
+                    hx.resize((size_t) H);
+                    gr.resize((size_t) R);
+                    next_e.resize((size_t) TOP_K * (size_t) R);
+                    cond.resize((size_t) R);
+
+                    ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
+                    for (int d = 0; d < R; ++d) {
+                        gr[(size_t) d] = dot_f32(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
+                    }
                     for (int s = 0; s < TOP_K; ++s) {
                         dst[s] = (float) cr[s];
                         read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
                     }
-                    const int          n_pred = (r == 1) ? 1 : TOP_K;
-                    std::vector<float> cond((size_t) R);
+                    const int n_pred = (r == 1) ? 1 : TOP_K;
                     for (int p = 0; p < n_pred; ++p) {
-                        const int32_t pid = (r == 1) ? r_ids[0] : cand[(size_t) (r - 1) * TOP_K + p];
+                        const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
                         read_cb_row(sel_prev_t, pid, cond.data());
                         for (int d = 0; d < R; ++d) {
-                            cond[(size_t) d] *= gr[d];
+                            cond[(size_t) d] *= gr[(size_t) d];
                         }
                         float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
                         for (int s = 0; s < TOP_K; ++s) {
-                            const float * ne  = next_e.data() + (size_t) s * (size_t) R;
-                            float         dot = 0.0f;
-                            for (int d = 0; d < R; ++d) {
-                                dot += cond[(size_t) d] * ne[d];
-                            }
-                            sc_row[s] = dot + ur[s];
+                            sc_row[s] = dot_f32(cond.data(), next_e.data() + (size_t) s * (size_t) R, R) + ur[s];
                         }
                     }
                     if (n_pred == 1) {
