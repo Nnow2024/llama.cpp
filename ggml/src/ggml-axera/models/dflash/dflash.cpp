@@ -125,7 +125,18 @@ struct dflash_model final : model {
     };
     std::vector<df_slot> slots;
 
-    int64_t slot_pages() const { return std::max<int64_t>(1, (PAGES - 1) / std::max<int64_t>(1, (int64_t) axera_n_seq_max())); }
+    int64_t slot_pages() const {
+        const int64_t base = std::max<int64_t>(1, (PAGES - 1) / std::max<int64_t>(1, (int64_t) axera_n_seq_max()));
+        static const int64_t cap = []() -> int64_t {
+            const char * v = std::getenv("GGML_AXERA_DFLASH_CTX_PAGES");
+            if (v && v[0]) {
+                const int64_t x = std::atoll(v);
+                return x > 0 ? x : 0;
+            }
+            return 2;
+        }();
+        return cap > 0 ? std::min<int64_t>(base, cap) : base;
+    }
     int64_t slot_pbase(int32_t seq_id) const { return (int64_t) seq_id * slot_pages(); }
 
     df_slot & slot_of(int32_t seq_id) {
@@ -396,8 +407,10 @@ struct dflash_model final : model {
             GGML_ASSERT(pk.in_bytes("kv_pool") == dk.in_bytes("kv_pool"));
             C_PRE = (int) sh_c[0];
         }
-        GGML_LOG_INFO("axera dflash: L=%d H=%d B=%d C_pre=%d PAGES=%d (%d tokens) V_kern=%d HD=%d KV=%.1f MiB\n",
-                      L, H, B, C_PRE, PAGES, PAGES * DF_PG, V_KERN, HD, KV_POOL->size / 1048576.0);
+        const int32_t ctx_win = (int32_t) (slot_pages() * DF_PG);
+        dflash_bridge_set_max_ctx_rows(ctx_win);
+        GGML_LOG_INFO("axera dflash: L=%d H=%d B=%d C_pre=%d PAGES=%d (%d tokens, ctx_win=%d/slot) V_kern=%d HD=%d KV=%.1f MiB\n",
+                      L, H, B, C_PRE, PAGES, PAGES * DF_PG, ctx_win, V_KERN, HD, KV_POOL->size / 1048576.0);
     }
 
     void ensure_rope(const ggml_cgraph * g, const ggml_tensor * inp_pos, int n_tok) {
@@ -1064,23 +1077,26 @@ struct dflash_model final : model {
         }
 
         // Fast path B: Staged BF16 ctx_raw from Target prefill chunks -> pending or dflash.ctx_prefill.
-        const int32_t staged_off = 0;
-        if (staged_ctx_raw != nullptr && staged_off + n_rows <= staged_rows) {
-            const auto * src_bf16 = (const ggml_bf16_t *) staged_ctx_raw + (size_t) staged_off * H;
+        if (staged_ctx_raw != nullptr && staged_rows > 0) {
+            const int32_t   m_rows   = std::min(n_rows, staged_rows);
+            const int32_t   skip     = n_rows - m_rows;
+            const auto *    src_bf16 = (const ggml_bf16_t *) staged_ctx_raw;
+            const int32_t * p_tail   = pos + skip;
+            const int32_t * l_tail   = loc2.data() + (size_t) skip * 2;
             if (pcmm) {
                 flush_pending_ctx(seq_id);
             }
-            if (n_rows <= B && pn + n_rows <= B) {
-                memcpy(praw.data() + (size_t) pn * H, src_bf16, (size_t) n_rows * H * sizeof(ggml_bf16_t));
-                for (int i = 0; i < n_rows; ++i) {
-                    ppos[(size_t) (pn + i)]         = pos[i];
-                    ploc[(size_t) (pn + i) * 2]     = loc2[2 * i];
-                    ploc[(size_t) (pn + i) * 2 + 1] = loc2[2 * i + 1];
+            if (m_rows <= B && pn + m_rows <= B) {
+                memcpy(praw.data() + (size_t) pn * H, src_bf16, (size_t) m_rows * H * sizeof(ggml_bf16_t));
+                for (int i = 0; i < m_rows; ++i) {
+                    ppos[(size_t) (pn + i)]         = p_tail[i];
+                    ploc[(size_t) (pn + i) * 2]     = l_tail[2 * i];
+                    ploc[(size_t) (pn + i) * 2 + 1] = l_tail[2 * i + 1];
                 }
-                pn += n_rows;
+                pn += m_rows;
             } else {
                 flush_pending_ctx(seq_id);
-                commit_ctx_rows(src_bf16, pos, loc2.data(), n_rows, seq_id);
+                commit_ctx_rows(src_bf16, p_tail, l_tail, m_rows, seq_id);
             }
             return true;
         }

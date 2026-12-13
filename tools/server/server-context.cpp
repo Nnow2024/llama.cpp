@@ -5372,8 +5372,21 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // Keep long prompts (> 512 rem) page-aligned (256-tok boundary) when batching alongside other slots.
+                    const int n_rem = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    const int room  = n_batch - batch.size();
+                    int       b_lim = n_batch;
+                    if (batch.size() > 0 && n_rem > 512) {
+                        if (room < std::min(n_rem, 512)) {
+                            return;
+                        }
+                        if (n_rem > room && (slot.prompt.n_tokens() % 256) == 0) {
+                            b_lim = batch.size() + (room & ~255);
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < b_lim) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {

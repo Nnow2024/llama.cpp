@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <algorithm>
+#include <unordered_map>
+
 //
 // llama_memory_hybrid
 //
@@ -86,6 +89,16 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
                     if (b.seq_id[i][0] != s0) {
                         multi_seq = true;
                         break;
+                    }
+                }
+                if (multi_seq) {
+                    std::unordered_map<llama_seq_id, int32_t> seq_cnt;
+                    int32_t max_cnt = 0;
+                    for (int32_t i = 0; i < b.n_tokens; ++i) {
+                        max_cnt = std::max(max_cnt, ++seq_cnt[b.seq_id[i][0]]);
+                    }
+                    if (max_cnt > 512) {
+                        multi_seq = false;
                     }
                 }
             }

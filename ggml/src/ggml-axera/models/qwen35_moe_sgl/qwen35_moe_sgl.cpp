@@ -2662,7 +2662,9 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
     kv_touch((size_t) (prefill_page_base + c0 / PG),
              (size_t) (prefill_page_base + (c0 + n + PG - 1) / PG) + KVD_MARGIN);
     GGML_ASSERT((x != nullptr) + (xf != nullptr) + (toks != nullptr) == 1);
-    const size_t xr = (size_t) H * sizeof(ggml_bf16_t);
+    const size_t xr           = (size_t) H * sizeof(ggml_bf16_t);
+    const int    max_ctx_rows = dflash_bridge_max_ctx_rows();
+    const int    tap_start    = (max_ctx_rows > 0) ? std::max(tap_replay_prefix, n - max_ctx_rows) : tap_replay_prefix;
     for (int r0 = 0; r0 < n; r0 += WN) {
         const int     live = std::min(WN, n - r0);
         const int64_t cell = c0 + r0;
@@ -2793,7 +2795,7 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
             call & mo = moev_run ? pre_moev[il] : pre_moe[il];
             mo.k->run(mo.in, mo.out, moev_run ? "prefill moev" : "prefill moe");
             if (dflash_zero_copy && !dflash_zc_layers.empty()) {
-                const int first_r = std::max(0, tap_replay_prefix - r0);
+                const int first_r = std::max(0, tap_start - r0);
                 const int n_keep  = live - first_r;
                 if (n_keep > 0) {
                     const int p_stride = std::max(n_keep, 256);
@@ -2816,11 +2818,11 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
                     for (int k = 0; k < (int) dflash_zc_layers.size() && k < 8; ++k) {
                         const int target_il = dflash_zc_layers[(size_t) k];
                         if (il == 0 && target_il == -1) {
-                            XB->invalidate(XB->vir, (size_t) live * xr);
+                            XB->invalidate((char *) XB->vir + (size_t) first_r * xr, (size_t) n_keep * xr);
                             ggml_bf16_t * dst_slot = (ggml_bf16_t *) PTAPS->vir + (size_t) k * (size_t) p_stride * H;
                             par_copy_rows(dst_slot, (const ggml_bf16_t *) XB->vir + (size_t) first_r * H, n_keep);
                         } else if (target_il == il) {
-                            PX->invalidate(PX->vir, (size_t) live * xr);
+                            PX->invalidate((char *) PX->vir + (size_t) first_r * xr, (size_t) n_keep * xr);
                             ggml_bf16_t * dst_slot = (ggml_bf16_t *) PTAPS->vir + (size_t) k * (size_t) p_stride * H;
                             par_copy_rows(dst_slot, (const ggml_bf16_t *) PX->vir + (size_t) first_r * H, n_keep);
                         }
@@ -2851,16 +2853,17 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
             }
         }
         if (dflash_zero_copy && !dflash_zc_layers.empty() && PTAPS) {
-            const int first_r = std::max(0, tap_replay_prefix - r0);
+            const int first_r = std::max(0, tap_start - r0);
             const int n_keep  = live - first_r;
             if (n_keep > 0) {
-                const int p_stride = std::max(n_keep, 256);
-                PTAPS->flush();
+                const int    p_stride  = std::max(n_keep, 256);
+                const size_t pt_bytes  = (size_t) 9 * (size_t) p_stride * xr;
+                PTAPS->flush(PTAPS->vir, pt_bytes);
                 dflash_tap_cmm desc{};
                 desc.cmm_ctx     = PTAPS.get();
                 desc.vir         = PTAPS->vir;
                 desc.phy         = PTAPS->phy_of(PTAPS->vir);
-                desc.bytes       = (uint32_t) PTAPS->size;
+                desc.bytes       = (uint32_t) pt_bytes;
                 desc.tap_slots   = 9;
                 desc.rows_stride = p_stride;
                 desc.valid_rows  = n_keep;
@@ -2872,15 +2875,19 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
         if (chunk_trans & 1) {
             states_swap();
         }
-        PX->invalidate(PX->vir, (size_t) live * xr);
         axera_timer tconv("prefill: output rows");
         std::vector<int> want;
+        int min_lr = live, max_lr = -1;
         for (size_t i = 0; i < out_rows.size(); ++i) {
             if (out_rows[i] >= r0 && out_rows[i] < r0 + live) {
+                const int lr = out_rows[i] - r0;
+                min_lr = std::min(min_lr, lr);
+                max_lr = std::max(max_lr, lr);
                 want.push_back((int) i);
             }
         }
         if (!want.empty()) {
+            PX->invalidate((char *) PX->vir + (size_t) min_lr * xr, (size_t) (max_lr - min_lr + 1) * xr);
             axera_host_pool().run((int64_t) want.size(), [&](int64_t i) {
                 const int slot = want[(size_t) i];
                 ggml_bf16_to_fp32_row((const ggml_bf16_t *) PX->vir + (size_t) (out_rows[slot] - r0) * H,

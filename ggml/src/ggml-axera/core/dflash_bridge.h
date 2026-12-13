@@ -49,6 +49,8 @@ bool dflash_bridge_target_registered();
 void dflash_bridge_configure(const int32_t * target_layer_ids, uint32_t n_layers, int32_t block_size);
 std::vector<int32_t> dflash_bridge_target_layer_ids();
 int32_t dflash_bridge_block_size();
+void    dflash_bridge_set_max_ctx_rows(int32_t max_rows);
+int32_t dflash_bridge_max_ctx_rows();
 
 // True when Target -> Draft zero-copy CMM handoff is active and ready.
 bool dflash_bridge_zero_copy_taps();
