@@ -1252,14 +1252,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    bool dflash_taps_enabled = true;
+
     void set_dflash_taps(bool enable) override {
+        dflash_taps_enabled = enable;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k], enable);
         }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (!dflash_taps_enabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
@@ -1277,7 +1280,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
-        if (batch_in.size() <= 0) {
+        if (!dflash_taps_enabled || batch_in.size() <= 0) {
             return true;
         }
 

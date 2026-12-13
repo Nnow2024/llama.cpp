@@ -928,6 +928,14 @@ struct dflash_model final : model {
             for (int off = 0; off < live_rows; off += FC_PRE_ROWS) {
                 const int sub = std::min(FC_PRE_ROWS, live_rows - off);
                 const size_t sub_bytes = (size_t) sub * H * sizeof(ggml_bf16_t);
+                auto * src_cmm = (const ggml_backend_axera_buffer_context *) chunk_taps.cmm_ctx;
+                if (src_cmm) {
+                    for (int tap = 0; tap < FC_TAPS; ++tap) {
+                        const auto * src = (const ggml_bf16_t *) chunk_taps.vir +
+                                           ((size_t) tap * (size_t) chunk_taps.rows_stride + (size_t) off) * H;
+                        src_cmm->invalidate(const_cast<ggml_bf16_t *>(src), sub_bytes);
+                    }
+                }
                 axera_host_pool().run(FC_TAPS, [&](int64_t tap) {
                     const auto * src = (const ggml_bf16_t *) chunk_taps.vir +
                                        ((size_t) tap * (size_t) chunk_taps.rows_stride + (size_t) off) * H;

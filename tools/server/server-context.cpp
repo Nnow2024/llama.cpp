@@ -4682,6 +4682,19 @@ private:
                         }
                     }
                 }
+                if (n_busy > 0) {
+                    int n_active_df = 0;
+                    for (const auto & sl : slots) {
+                        if (sl.spec_dflash && !sl.spec_gate_locked &&
+                            (sl.state == SLOT_STATE_GENERATING || sl.state == SLOT_STATE_PROCESSING_PROMPT)) ++n_active_df;
+                    }
+                    static bool global_df_taps = true;
+                    const bool want_taps = n_active_df > 0;
+                    if (want_taps != global_df_taps) {
+                        common_speculative_set_dflash_taps(spec.get(), want_taps);
+                        global_df_taps = want_taps;
+                    }
+                }
             }
         }
 
