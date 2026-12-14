@@ -58,11 +58,14 @@ struct moe_family {
     const char * magic;
     uint32_t     version;
     int          small_batch;  // a prefill batch below this replays rows through decode (0: never)
+    float        rope_base;    // IMROPE freq_base when rope_table == false
 };
 
 constexpr moe_family families[] = {
-    { "hy_mt2", "HYMT2S1", 4, 64 },
-    { "q3vl30", "Q3VL30S", 2, 0 },
+    { "hy_mt2",         "HYMT2S1", 4, 64, 5000000.0f },
+    { "q3vl30",         "Q3VL30S", 2,  0, 5000000.0f },
+    { "babelfish",      "BBLFSH1", 1,  0, 1000000.0f },
+    { "qwen3_omni_moe", "BBLFSH1", 1,  0, 1000000.0f },
 };
 
 using call = npu_call;
@@ -707,8 +710,8 @@ void moe_gqa::bind_calls(std::vector<call> & calls, const kernel & k, bool prefi
 }
 
 // llama.cpp's GGML_ROPE_TYPE_IMROPE cache for one token: 64 pairs, sections [24,20,20,0]
-static void mrope_cache(float * cs, float * sn, const int32_t * p) {
-    const float scale = std::pow(5000000.0f, -2.0f / (float) HD);
+static void mrope_cache(float * cs, float * sn, const int32_t * p, float rope_base) {
+    const float scale = std::pow(rope_base, -2.0f / (float) HD);
     float tt = (float) p[0], th = (float) p[1], tw = (float) p[2], te = (float) p[3];
     for (int i0 = 0; i0 < HD; i0 += 2) {
         const int sector = (i0 / 2) % 64;
@@ -763,7 +766,7 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
         float * cs = (float *) io.at("cos")->vir;
         float * sn = (float *) io.at("sin")->vir;
         axera_host_pool().run(wp, [&](int64_t r) {
-            mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4);
+            mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4, fam->rope_base);
         });
         io.at("cos")->flush();
         io.at("sin")->flush();
@@ -850,7 +853,7 @@ void moe_gqa::run_decode_row(int64_t cell, const uint16_t * x, const int32_t * p
     put("position_ids", &p, sizeof(p));
     if (!rope_table) {
         float cs[HD / 2], sn[HD / 2];
-        mrope_cache(cs, sn, p4);
+        mrope_cache(cs, sn, p4, fam->rope_base);
         put("cos", cs, sizeof(cs));
         put("sin", sn, sizeof(sn));
     }
