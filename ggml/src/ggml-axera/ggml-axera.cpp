@@ -484,13 +484,27 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     const axera::manifest * m = axera::kernels();
     if (m && m->has("decode.batch")) {
-        for (const auto & d : m->kernels.at("decode.batch").in) {
+        const auto & ins = m->kernels.at("decode.batch").in;
+        for (const auto & d : ins) {
             if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
                 return (uint32_t) (d.shape[0] / 30);
             }
         }
+        for (const auto & d : ins) {
+            if (d.name == "valid_kv_len" && !d.shape.empty() && d.shape[0] > 1) {
+                return (uint32_t) d.shape[0];
+            }
+            if (d.name == "indptr" && !d.shape.empty() && d.shape[0] > 2) {
+                return (uint32_t) (d.shape[0] - 1);
+            }
+        }
     }
     return 1;
+}
+
+static bool ggml_backend_axera_supports_ragged_hybrid() {
+    const axera::manifest * m = axera::kernels();
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128") || m->has("mixed.step.t512"));
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
@@ -764,6 +778,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;
+    }
+    if (strcmp(name, "ggml_backend_supports_ragged_hybrid") == 0) {
+        return (void *) ggml_backend_axera_supports_ragged_hybrid;
     }
     if (strcmp(name, "ggml_backend_axera_argmax") == 0) {
         return (void *) &g_axera_argmax;

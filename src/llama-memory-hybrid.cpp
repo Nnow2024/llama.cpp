@@ -67,6 +67,17 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_recr
     )) {}
 
+static bool backend_supports_ragged_hybrid() {
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * fn = (bool (*)()) ggml_backend_reg_get_proc_address(
+            ggml_backend_reg_get(i), "ggml_backend_supports_ragged_hybrid");
+        if (fn && fn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     static const bool mprof = getenv("LLAMA_GRAPH_PROF") != nullptr;
     struct macc { int64_t n = 0, split = 0, recr = 0, attn = 0, make = 0; };
@@ -81,7 +92,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         const bool has_prompt = balloc.get_n_tokens() > balloc.get_n_outputs();
         const bool unified    = (mem_attn->get_n_stream() == 1);
         bool       multi_seq  = false;
-        if (has_prompt && !embd_all && unified) {
+        if (has_prompt && !embd_all && unified && backend_supports_ragged_hybrid()) {
             const llama_batch & b = balloc.get_batch();
             if (b.n_tokens > 1 && b.seq_id) {
                 const llama_seq_id s0 = b.seq_id[0][0];
