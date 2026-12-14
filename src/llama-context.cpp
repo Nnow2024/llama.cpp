@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-axera.h"
 
 #include <map>
 #include <atomic>
@@ -456,6 +457,11 @@ llama_context::llama_context(
         auto * fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_seq_max");
         if (fn) {
             fn(cparams.n_seq_max);
+        }
+
+        auto * ctx_seq_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx_seq");
+        if (ctx_seq_fn) {
+            ctx_seq_fn(cparams.n_ctx_seq);
         }
 
         // The Qwen4 adapter sizes its paged QSA state from this value.  Pass
@@ -1781,6 +1787,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const int64_t gp_t2 = gprof ? ggml_time_us() : 0;
+    if (ubatch.seq_id && ubatch.n_tokens > 0) {
+        std::vector<int32_t> sids(ubatch.n_tokens);
+        for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+            sids[t] = ubatch.seq_id[t][0];
+        }
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(const int32_t *, uint32_t))
+                ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_set_ubatch_seq_ids");
+            if (fn) {
+                fn(sids.data(), ubatch.n_tokens);
+            }
+        }
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     const int64_t gp_c1 = gprof ? ggml_time_us() : 0;
     static int64_t gp_dec_n = 0, gp_dec_in = 0, gp_dec_comp = 0;
@@ -2899,6 +2918,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    // When Axera NPU zero-copy DFlash tap handoff is active, Target writes the tapped hidden states
+    // directly into NPU CMM and Draft consumes them via NPU dflash.fc without copying FP32 to host.
+    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("Axera")) {
+        auto * df = (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash");
+        if (df && df->zero_copy_taps && df->zero_copy_taps()) {
+            return false;
+        }
+    }
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {

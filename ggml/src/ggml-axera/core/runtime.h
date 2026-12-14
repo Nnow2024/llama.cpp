@@ -82,6 +82,8 @@ struct axera_mapped_drop_guard {
 // the largest sequence count of any llama.cpp context made in this process (0: none told the backend): a padded
 // prefill chunk writes K / V into the cells after its batch's, which only one sequence leaves free
 uint32_t axera_n_seq_max();
+uint32_t axera_n_ctx_seq();
+const int32_t * axera_ubatch_seq_ids(int T);
 
 // The context length told by the most recently created llama.cpp context (0:
 // no context told the backend).  The qwen4exp adapter uses this to allocate

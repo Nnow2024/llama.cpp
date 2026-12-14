@@ -428,7 +428,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= s_copy->ne[0] == mctx->get_n_rs();
 
-    res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= s_copy_main->ne[0] == (params.ubatch.equal_seqs() ? params.ubatch.n_seqs : 1);
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
@@ -705,25 +705,25 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        if (self_v_idxs) {
+        if (self_v_idxs && self_v_idxs->buffer && cparams.v_idxs_used) {
             mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
         }
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    if (self_kq_mask && self_kq_mask->buffer) {
+    if (self_kq_mask && self_kq_mask->buffer && cparams.kq_mask_used) {
         mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        if (self_v_idxs_swa) {
+        if (self_v_idxs_swa && self_v_idxs_swa->buffer && cparams.v_idxs_used) {
             mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
         }
     }
 
-    if (self_kq_mask_swa && self_kq_mask_swa->buffer) {
+    if (self_kq_mask_swa && self_kq_mask_swa->buffer && cparams.kq_mask_used) {
         mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
     }
 
@@ -1239,7 +1239,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == (params.ubatch.equal_seqs() ? params.ubatch.n_seqs : 1);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1283,7 +1283,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == (params.ubatch.equal_seqs() ? params.ubatch.n_seqs : 1);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -1374,7 +1374,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
-    res &= inp_rs->s_copy_main->ne[0] == params.ubatch.n_seqs;
+    res &= inp_rs->s_copy_main->ne[0] == (params.ubatch.equal_seqs() ? params.ubatch.n_seqs : 1);
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
@@ -3924,7 +3924,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
     const int64_t n_rs   = mctx_cur->get_n_rs();
-    const int64_t n_seqs = ubatch.n_seqs;
+    const int64_t n_seqs = ubatch.equal_seqs() ? ubatch.n_seqs : 1;
 
     inp->s_copy = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
     ggml_set_input(inp->s_copy);

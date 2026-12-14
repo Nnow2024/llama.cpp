@@ -17,6 +17,7 @@ ggml_add_backend_library(ggml-axera
                          core/params.cpp
                          core/npu_sampling.cpp
                          core/argmax_state.cpp
+                         core/dflash_bridge.cpp
                          core/seqstate.cpp
                          core/kv_state.cpp
                          core/patch_embed.cpp
@@ -36,6 +37,7 @@ ggml_add_backend_library(ggml-axera
                          models/minicpm_ocr/minicpm_ocr_vit_full.cpp
                          models/minicpmv4_7/minicpmv4_7_vit.cpp
                          models/qwen35_moe_sgl/qwen35_moe_sgl.cpp
+                         models/dflash/dflash.cpp
                          models/moe_gqa/moe_gqa.cpp
                          models/qwen3/qwen3.cpp
                          models/llama_dense/llama_dense.cpp

@@ -1,0 +1,80 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+namespace axera {
+
+// Zero-copy CMM descriptor for Target dflash_taps ([tap_slots, rows_stride, hidden] BF16).
+struct dflash_tap_cmm {
+    const void * cmm_ctx = nullptr;  // opaque ggml_backend_axera_buffer_context*
+    void *   vir         = nullptr;
+    uint64_t phy         = 0;
+    uint32_t bytes       = 0;
+    int32_t  tap_slots   = 0;  // e.g. 9 (slots 0..7 + sentinel 8)
+    int32_t  rows_stride = 0;  // row pitch per tap slot (e.g. 8 for verify, 256 for prefill)
+    int32_t  valid_rows  = 0;  // live rows in this batch
+    int32_t  row0        = 0;  // starting row index in llama batch_in
+    int32_t  hidden      = 0;  // hidden dimension (e.g. 2048)
+};
+
+using dflash_commit_fn = std::function<bool(int32_t                seq_id,
+                                            const dflash_tap_cmm * vtaps,
+                                            const uint16_t *       staged_ctx_raw,
+                                            int32_t                staged_rows,
+                                            int32_t                hidden,
+                                            int32_t                row_beg,
+                                            int32_t                n_rows,
+                                            const int32_t *        pos)>;
+
+using dflash_project_chunk_fn = std::function<bool(const dflash_tap_cmm &  chunk_taps,
+                                                   int32_t                 live_rows,
+                                                   std::vector<uint16_t> & out_bf16)>;
+
+using dflash_seq_rm_fn = std::function<void(int32_t seq_id, int32_t pos_from)>;
+
+void dflash_bridge_register_draft(dflash_commit_fn        commit_cb,
+                                  dflash_project_chunk_fn project_chunk_cb,
+                                  dflash_seq_rm_fn        seq_rm_cb);
+void dflash_bridge_unregister_draft();
+bool dflash_bridge_draft_registered();
+
+void dflash_bridge_set_fc_ready(bool ready);
+bool dflash_bridge_fc_ready();
+
+void dflash_bridge_register_target(bool on);
+bool dflash_bridge_target_registered();
+
+void dflash_bridge_configure(const int32_t * target_layer_ids, uint32_t n_layers, int32_t block_size);
+std::vector<int32_t> dflash_bridge_target_layer_ids();
+int32_t dflash_bridge_block_size();
+void    dflash_bridge_set_max_ctx_rows(int32_t max_rows);
+int32_t dflash_bridge_max_ctx_rows();
+
+// True when Target -> Draft zero-copy CMM handoff is active and ready.
+bool dflash_bridge_zero_copy_taps();
+
+// Target-side lifecycle hooks (called by qwen35_moe_sgl).
+void dflash_bridge_begin_target_batch();
+void dflash_bridge_begin_slot(int32_t seq_id);
+void dflash_bridge_publish_vtaps(const dflash_tap_cmm & vtaps, int32_t seq_id = 0);
+bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_t live_rows, int32_t seq_id = 0);
+bool dflash_bridge_stage_prefill_mixed(const dflash_tap_cmm & chunk_taps, int32_t total_rows,
+                                       const int32_t * seq_ids, const int32_t * row_begs,
+                                       const int32_t * row_lens, int32_t n_reqs);
+
+// Speculative-runtime hooks (called via ggml_axera_dflash).
+bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t * pos, int32_t seq_id = 0);
+void dflash_bridge_seq_rm(int32_t pos_from, int32_t seq_id = 0);
+
+// Greedy NPU draft-ID fast path.
+void    dflash_bridge_set_greedy_draft(bool enabled);
+bool    dflash_bridge_greedy_draft();
+void    dflash_bridge_publish_draft_ids(const int32_t * ids, int32_t n);
+int32_t dflash_bridge_take_draft_ids(int32_t * ids, int32_t max_n);
+
+// Reset all bridge state (for unit tests).
+void dflash_bridge_reset_for_test();
+
+}  // namespace axera

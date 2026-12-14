@@ -5,6 +5,7 @@
 #include "core/npu_sampling.h"
 #include "models/model.h"
 #include "core/argmax_state.h"
+#include "core/dflash_bridge.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -474,6 +475,8 @@ static int ggml_backend_axera_last_state_status(ggml_backend_t backend) {
 
 // llama.cpp tells each context's sequence count: the largest is kept (a padded prefill chunk needs one sequence)
 static std::atomic<uint32_t> g_axera_n_seq_max{ 0 };
+static std::atomic<uint32_t> g_axera_n_ctx_seq{ 0 };
+static thread_local std::vector<int32_t> g_axera_ubatch_sids;
 
 static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     uint32_t cur = g_axera_n_seq_max.load();
@@ -481,10 +484,38 @@ static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     }
 }
 
-// the adapter owns one private KV sequence and one recurrent-state bank: a context with several llama.cpp sequences
-// would make every graph fail in the model adapter. Report the limit so llama.cpp can reject it before the first token.
+static void ggml_backend_axera_set_n_ctx_seq(uint32_t n) {
+    g_axera_n_ctx_seq.store(n);
+}
+
+static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t n) {
+    g_axera_ubatch_sids.assign(ids, ids + n);
+}
+
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
+    const axera::manifest * m = axera::kernels();
+    if (m && m->has("decode.batch")) {
+        const auto & ins = m->kernels.at("decode.batch").in;
+        for (const auto & d : ins) {
+            if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
+                return (uint32_t) (d.shape[0] / 30);
+            }
+        }
+        for (const auto & d : ins) {
+            if (d.name == "valid_kv_len" && !d.shape.empty() && d.shape[0] > 1) {
+                return (uint32_t) d.shape[0];
+            }
+            if (d.name == "indptr" && !d.shape.empty() && d.shape[0] > 2) {
+                return (uint32_t) (d.shape[0] - 1);
+            }
+        }
+    }
     return 1;
+}
+
+static bool ggml_backend_axera_supports_ragged_hybrid() {
+    const axera::manifest * m = axera::kernels();
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128"));
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
@@ -541,8 +572,58 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_max_n = */ argmax_chain_max_n_c,
 };
 
+static int dflash_active_c() {
+    if (axera::dflash_bridge_draft_registered()) {
+        return 1;
+    }
+    const axera::manifest * m = axera::kernels();
+    return (m && m->has("dflash.draft")) ? 1 : 0;
+}
+
+static void dflash_configure_c(const int32_t * target_layer_ids, uint32_t n_layers, int32_t block_size) {
+    axera::dflash_bridge_configure(target_layer_ids, n_layers, block_size);
+}
+
+static int dflash_zero_copy_taps_c() {
+    return axera::dflash_bridge_zero_copy_taps() ? 1 : 0;
+}
+
+static int dflash_commit_context_c(int32_t seq_id, int32_t row_beg, int32_t n_rows, const int32_t * pos) {
+    return axera::dflash_bridge_commit_context(row_beg, n_rows, pos, seq_id) ? 1 : 0;
+}
+
+static void dflash_seq_rm_c(int32_t seq_id, int32_t pos_from) {
+    axera::dflash_bridge_seq_rm(pos_from, seq_id);
+}
+
+static void dflash_set_greedy_draft_c(int enabled) {
+    axera::dflash_bridge_set_greedy_draft(enabled != 0);
+}
+
+static int dflash_take_draft_ids_c(int32_t * ids, int32_t max_n) {
+    return axera::dflash_bridge_take_draft_ids(ids, max_n);
+}
+
+static const ggml_axera_dflash g_axera_dflash = {
+    /* .active           = */ dflash_active_c,
+    /* .configure        = */ dflash_configure_c,
+    /* .zero_copy_taps   = */ dflash_zero_copy_taps_c,
+    /* .commit_context   = */ dflash_commit_context_c,
+    /* .seq_rm           = */ dflash_seq_rm_c,
+    /* .set_greedy_draft = */ dflash_set_greedy_draft_c,
+    /* .take_draft_ids   = */ dflash_take_draft_ids_c,
+};
+
 uint32_t axera_n_seq_max() {
     return g_axera_n_seq_max.load();
+}
+
+uint32_t axera_n_ctx_seq() {
+    return g_axera_n_ctx_seq.load();
+}
+
+const int32_t * axera_ubatch_seq_ids(int T) {
+    return (int) g_axera_ubatch_sids.size() == T ? g_axera_ubatch_sids.data() : nullptr;
 }
 
 // llama.cpp tells the backend each context's n_ctx once it has been padded to
@@ -737,8 +818,17 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_set_n_seq_max") == 0) {
         return (void *) ggml_backend_axera_set_n_seq_max;
     }
+    if (strcmp(name, "ggml_backend_set_n_ctx_seq") == 0) {
+        return (void *) ggml_backend_axera_set_n_ctx_seq;
+    }
+    if (strcmp(name, "ggml_backend_set_ubatch_seq_ids") == 0) {
+        return (void *) ggml_backend_axera_set_ubatch_seq_ids;
+    }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;
+    }
+    if (strcmp(name, "ggml_backend_supports_ragged_hybrid") == 0) {
+        return (void *) ggml_backend_axera_supports_ragged_hybrid;
     }
     if (strcmp(name, "ggml_backend_set_n_ctx") == 0) {
         return (void *) ggml_backend_axera_set_n_ctx;
@@ -748,6 +838,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_argmax") == 0) {
         return (void *) &g_axera_argmax;
+    }
+    if (strcmp(name, "ggml_backend_axera_dflash") == 0) {
+        return (void *) &g_axera_dflash;
     }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;

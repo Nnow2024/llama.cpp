@@ -93,6 +93,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // mode the target rows are queued instead of being decoded by the draft context; a single flush then catches the
 // draft KV up over the whole queue.  Only feed single-token decode batches in this mode.
 void common_speculative_set_observe(common_speculative * spec, bool observe);
+void common_speculative_set_dflash_taps(common_speculative * spec, bool enable);
+void common_speculative_set_dflash_taps(common_speculative * spec, bool enable);
 
 // run the batched catch-up queued by observe mode
 bool common_speculative_flush(common_speculative * spec);

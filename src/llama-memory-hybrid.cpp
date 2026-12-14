@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <algorithm>
+#include <unordered_map>
+
 //
 // llama_memory_hybrid
 //
@@ -64,6 +67,17 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_recr
     )) {}
 
+static bool backend_supports_ragged_hybrid() {
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * fn = (bool (*)()) ggml_backend_reg_get_proc_address(
+            ggml_backend_reg_get(i), "ggml_backend_supports_ragged_hybrid");
+        if (fn && fn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     static const bool mprof = getenv("LLAMA_GRAPH_PROF") != nullptr;
     struct macc { int64_t n = 0, split = 0, recr = 0, attn = 0, make = 0; };
@@ -75,11 +89,40 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        const bool has_prompt = balloc.get_n_tokens() > balloc.get_n_outputs();
+        const bool unified    = (mem_attn->get_n_stream() == 1);
+        bool       multi_seq  = false;
+        if (has_prompt && !embd_all && unified && backend_supports_ragged_hybrid()) {
+            const llama_batch & b = balloc.get_batch();
+            if (b.n_tokens > 1 && b.seq_id) {
+                const llama_seq_id s0 = b.seq_id[0][0];
+                for (int32_t i = 1; i < b.n_tokens; ++i) {
+                    if (b.seq_id[i][0] != s0) {
+                        multi_seq = true;
+                        break;
+                    }
+                }
+                if (multi_seq) {
+                    std::unordered_map<llama_seq_id, int32_t> seq_cnt;
+                    int32_t max_cnt = 0;
+                    for (int32_t i = 0; i < b.n_tokens; ++i) {
+                        max_cnt = std::max(max_cnt, ++seq_cnt[b.seq_id[i][0]]);
+                    }
+                    if (max_cnt > 512) {
+                        multi_seq = false;
+                    }
+                }
+            }
+        }
+
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
+            if (multi_seq) {
+                // pack ragged multi-prompt and mixed prefill+decode batches into <=256-token ubatches
+                ubatch = balloc.split_simple(std::min<uint32_t>(n_ubatch, 256));
+            } else if (embd_all || has_prompt) {
+                // keep single-sequence long prompts unfragmented (hits 4K prefill kernels)
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
