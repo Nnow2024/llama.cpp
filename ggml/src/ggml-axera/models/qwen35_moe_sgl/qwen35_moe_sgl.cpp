@@ -174,14 +174,14 @@ class qwen35_moe_sgl final : public model, public seq_model {
     ver_group_t                      ver1, ver2, ver4;
     axera_cmm                        V2STAGE;
     struct mstep_t {
-        call              c, c2;
+        call              c;
         axera_cmm         X, OUT, PIDS, QO, REQ, SLOTS, INDPTR, VLEN, LOC, TAPS, BLK;
         const axera_cmm * out     = nullptr;
         int               rows    = 0;
         int               cap     = 0;
         bool              is_1blk = false;
     };
-    std::deque<mstep_t>              msteps;  // sorted ascending by rows (128, 256, 512)
+    std::deque<mstep_t>              msteps;  // sorted ascending by rows (128, 256)
     call                             ver;  // role decode.verify: 2..16 rows, one rank-1 delta per row (+ optional DFlash taps)
     call                             app;  // role gdn.apply: advance the recurrent state by accepted deltas
     axera_cmm                        VX, VOUT, VPOSN, VPIDS, VINDPTR, VLOC, VNT, VNPREV, VST0, VROUTE;
@@ -370,13 +370,11 @@ class qwen35_moe_sgl final : public model, public seq_model {
                          const int32_t * p4, float * h, const std::vector<int> & out_rows);
     void         decode(int64_t c, const ggml_bf16_t * x, const int32_t * p4, float * h);
     void         slot_copy_state(int slot, bool to_single);
-    void         slot_zero_slot(int slot);
     struct mstep_req {
         int                 slot;
         int64_t             c0;
         int                 r0;
         int                 len;
-        bool                first_chunk;
     };
     void         mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req> & reqs, int64_t pages_per_slot,
                                   const ggml_bf16_t * batch_rows, const float * batch_f32, size_t batch_f32_nb1,
@@ -1453,27 +1451,25 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
         }
         init_ver_group(ver2, "decode.verify.batch", 2);
         init_ver_group(ver4, "decode.verify.batch4", 4);
-        for (const char * role : { "mixed.step.t128", "mixed.step", "mixed.step.t512" }) {
+        for (const char * role : { "mixed.step.t128", "mixed.step" }) {
             if (!man.has(role)) {
                 continue;
             }
             const kernel & mk = man.get(role);
             msteps.emplace_back();
             mstep_t & ms = msteps.back();
+            ms.c.k       = &mk;
             ms.rows      = (int) (mk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
             ms.cap       = (int) (mk.in_bytes("mamba_slots") / sizeof(int32_t));
             ms.X         = axera_cmm_alloc(mk.in_bytes("x"));
             ms.OUT       = axera_cmm_alloc(mk.out_bytes("output"));
-            const std::string h1_role = std::string(role) + ".h1";
-            const kernel *    mk2     = man.has(h1_role) ? &man.get(h1_role) : nullptr;
-            const kernel &    mk_meta = mk2 ? *mk2 : mk;
-            ms.PIDS      = axera_cmm_alloc(mk_meta.in_bytes("position_ids"));
+            ms.PIDS      = axera_cmm_alloc(mk.in_bytes("position_ids"));
             ms.QO        = axera_cmm_alloc(mk.in_bytes("qo_indptr"));
             ms.REQ       = axera_cmm_alloc(mk.in_bytes("request_count"));
             ms.SLOTS     = axera_cmm_alloc(mk.in_bytes("mamba_slots"));
-            ms.INDPTR    = axera_cmm_alloc(mk_meta.in_bytes("indptr"));
-            ms.VLEN      = axera_cmm_alloc(mk_meta.in_bytes("valid_kv_len"));
-            ms.LOC       = axera_cmm_alloc(mk_meta.in_bytes("cache_location"));
+            ms.INDPTR    = axera_cmm_alloc(mk.in_bytes("indptr"));
+            ms.VLEN      = axera_cmm_alloc(mk.in_bytes("valid_kv_len"));
+            ms.LOC       = axera_cmm_alloc(mk.in_bytes("cache_location"));
             ms.TAPS      = axera_cmm_alloc(mk.in_bytes("dflash_taps"));
             ms.is_1blk   = mk.find_input("block_index") >= 0;
             if (ms.is_1blk) {
@@ -1482,41 +1478,33 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
             if (!VTAP_SLOT) {
                 VTAP_SLOT = axera_cmm_alloc(mk.in_bytes("dflash_tap_slot"));
             }
-            auto bind_ms = [&](call & dst, const kernel & k) {
-                dst.k = &k;
-                for (const auto & d : k.desc->in) {
-                    const std::string & n  = d.name;
-                    const int           st = state_kind(n);
-                    if (st >= 0) {
-                        dst.in.push_back(axera_io(SLOT_ST[st], d.bytes));
-                    } else if (split && n.rfind("b3_kv", 0) == 0) {
-                        dst.in.push_back(kv_io(std::stoi(n.substr(5)), d.bytes));
-                    } else if (n == "paged_kv_cache") {
-                        dst.in.push_back(kv_io(0, d.bytes));
-                    } else {
-                        const axera_cmm * b = n == "x" ? &ms.X : n == "output" ? &ms.OUT :
-                                              n == "position_ids" ? &ms.PIDS : n == "qo_indptr" ? &ms.QO :
-                                              n == "request_count" ? &ms.REQ : n == "mamba_slots" ? &ms.SLOTS :
-                                              n == "indptr" ? &ms.INDPTR : n == "indices" ? &BINDICES :
-                                              n == "valid_kv_len" ? &ms.VLEN : n == "cache_location" ? &ms.LOC :
-                                              n == "dflash_tap_slot" ? &VTAP_SLOT : n == "dflash_taps" ? &ms.TAPS :
-                                              n == "block_index" ? &ms.BLK : nullptr;
-                        dst.in.push_back(axera_io(b ? *b : B(n), d.bytes));
-                    }
+            for (const auto & d : mk.desc->in) {
+                const std::string & n  = d.name;
+                const int           st = state_kind(n);
+                if (st >= 0) {
+                    ms.c.in.push_back(axera_io(SLOT_ST[st], d.bytes));
+                } else if (split && n.rfind("b3_kv", 0) == 0) {
+                    ms.c.in.push_back(kv_io(std::stoi(n.substr(5)), d.bytes));
+                } else if (n == "paged_kv_cache") {
+                    ms.c.in.push_back(kv_io(0, d.bytes));
+                } else {
+                    const axera_cmm * b = n == "x" ? &ms.X : n == "output" ? &ms.OUT :
+                                          n == "position_ids" ? &ms.PIDS : n == "qo_indptr" ? &ms.QO :
+                                          n == "request_count" ? &ms.REQ : n == "mamba_slots" ? &ms.SLOTS :
+                                          n == "indptr" ? &ms.INDPTR : n == "indices" ? &BINDICES :
+                                          n == "valid_kv_len" ? &ms.VLEN : n == "cache_location" ? &ms.LOC :
+                                          n == "dflash_tap_slot" ? &VTAP_SLOT : n == "dflash_taps" ? &ms.TAPS :
+                                          n == "block_index" ? &ms.BLK : nullptr;
+                    ms.c.in.push_back(axera_io(b ? *b : B(n), d.bytes));
                 }
-                for (const auto & d : k.desc->out) {
-                    const axera_cmm * b = d.name == "x" ? &ms.X : &ms.OUT;
-                    dst.out.push_back(axera_io(*b, d.bytes));
-                    ms.out = b;
-                }
-            };
-            ms.out = &ms.OUT;
-            bind_ms(ms.c, mk);
-            if (mk2) {
-                bind_ms(ms.c2, *mk2);
             }
-            GGML_LOG_INFO("axera qwen35_moe_sgl: ragged %s rows=%d cap=%d%s enabled\n",
-                          role, ms.rows, ms.cap, mk2 ? " (2-half)" : "");
+            ms.out = &ms.OUT;
+            for (const auto & d : mk.desc->out) {
+                const axera_cmm * b = d.name == "x" ? &ms.X : &ms.OUT;
+                ms.c.out.push_back(axera_io(*b, d.bytes));
+                ms.out = b;
+            }
+            GGML_LOG_INFO("axera qwen35_moe_sgl: ragged %s rows=%d cap=%d enabled\n", role, ms.rows, ms.cap);
         }
     }
     seq_config cfg = seq_config_env(1, env_int("GGML_AXERA_VERIFY_CHAIN", 32));
@@ -2995,36 +2983,13 @@ void qwen35_moe_sgl::slot_copy_state(int slot, bool to_single) {
     }
 }
 
-void qwen35_moe_sgl::slot_zero_slot(int slot) {
-    axera_timer tz("slot zero");
-    const size_t b0 = logical(STATE_BANK[0]);
-    const int    nc = 8;
-    const size_t ch = ((b0 + nc - 1) / nc + 4095) & ~size_t(4095);
-    axera_host_pool().run(nc + 3, [&](int64_t t) {
-        if (t < nc) {
-            const size_t off = (size_t) t * ch;
-            if (off < b0) {
-                memset((char *) SLOT_ST[0]->vir + (size_t) slot * b0 + off, 0, std::min(ch, b0 - off));
-            }
-        } else {
-            const int    k     = (int) (t - nc) + 1;
-            const size_t bytes = logical(STATE_BANK[k]);
-            memset((char *) SLOT_ST[k]->vir + (size_t) slot * bytes, 0, bytes);
-        }
-    });
-    for (int k = 0; k < 4; ++k) {
-        const size_t bytes = logical(STATE_BANK[k]);
-        SLOT_ST[k]->flush((char *) SLOT_ST[k]->vir + (size_t) slot * bytes, bytes);
-    }
-}
-
 void qwen35_moe_sgl::mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req> & reqs, int64_t pages_per_slot,
                                       const ggml_bf16_t * batch_rows, const float * batch_f32, size_t batch_f32_nb1,
                                       const int32_t * batch_tokens, const int32_t * pb,
                                       const std::vector<int> & hfrow, float * hf) {
     const int n_req = (int) reqs.size();
     const int rows  = ms.rows;
-    const int axes  = (int) ((ms.c2.k ? ms.c2.k : ms.c.k)->in_bytes("position_ids") / ((size_t) rows * sizeof(int32_t)));
+    const int axes  = (int) (ms.c.k->in_bytes("position_ids") / ((size_t) rows * sizeof(int32_t)));
 
     auto * mx   = (ggml_bf16_t *) ms.X->vir;
     auto * pid  = (int32_t *) ms.PIDS->vir;
@@ -3159,27 +3124,18 @@ void qwen35_moe_sgl::mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req>
         (*b)->flush();
     }
     {
-        const char * tag = rows == 128 ? "layers (mixed step t128)" :
-                           rows == 512 ? "layers (mixed step t512)" : "layers (mixed step t256)";
+        const char * tag = rows == 128 ? "layers (mixed step t128)" : "layers (mixed step t256)";
         axera_timer tm(tag);
         if (ms.is_1blk) {
-            const int    kv_i1 = ms.c.k->find_input("paged_kv_cache");
-            const size_t kv_b1 = kv_i1 >= 0 ? ms.c.k->in_bytes("paged_kv_cache") : 0;
-            const int    kv_i2 = ms.c2.k ? ms.c2.k->find_input("paged_kv_cache") : -1;
-            const size_t kv_b2 = kv_i2 >= 0 ? ms.c2.k->in_bytes("paged_kv_cache") : 0;
+            const int    kv_i = ms.c.k->find_input("paged_kv_cache");
+            const size_t kv_b = kv_i >= 0 ? ms.c.k->in_bytes("paged_kv_cache") : 0;
             for (int b = 0; b < NB; ++b) {
                 *(int32_t *) ms.BLK->vir = b;
                 ms.BLK->flush();
-                if (kv_i1 >= 0) {
-                    ms.c.in[kv_i1] = kv_io(b, kv_b1);
+                if (kv_i >= 0) {
+                    ms.c.in[kv_i] = kv_io(b, kv_b);
                 }
                 ms.c.k->run(ms.c.in, ms.c.out, tag);
-                if (ms.c2.k) {
-                    if (kv_i2 >= 0) {
-                        ms.c2.in[kv_i2] = kv_io(b, kv_b2);
-                    }
-                    ms.c2.k->run(ms.c2.in, ms.c2.out, tag);
-                }
             }
         } else {
             ms.c.k->run(ms.c.in, ms.c.out, tag);
@@ -4291,7 +4247,7 @@ ggml_status qwen35_moe_sgl::compute(ggml_cgraph * g) {
                             continue;
                         }
                         const int take = std::min(rem, ms->rows - tot);
-                        chunk.push_back({ r.slot, r.c0 + done[i], r.r0 + done[i], take, done[i] == 0 });
+                        chunk.push_back({ r.slot, r.c0 + done[i], r.r0 + done[i], take });
                         done[i] += take;
                         tot     += take;
                     }

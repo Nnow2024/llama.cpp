@@ -86,7 +86,7 @@ struct dflash_model final : model {
         axera_cmm COS_CTX, SIN_CTX, COS_NOISE, SIN_NOISE;
         axera_cmm OUT, IDS, TOPK_VALS, TOPK_IDS, HEAD_X;
     };
-    multi_draft_call draft2, draft4, draft8;
+    multi_draft_call draft4, draft8;
 
     // Runtime IO buffers for dflash.ctx_prefill (shares KV_POOL + hidden_norm_w + K/V banks).
     axera_cmm PRE_CTX_RAW, PRE_CTX_VALID, PRE_CTX_POS, PRE_CTX_LOC;
@@ -751,7 +751,6 @@ struct dflash_model final : model {
             }
             GGML_LOG_INFO("axera dflash: bound multi-slot draft %s (S=%d, rows=%d)\n", role, S, S * B);
         };
-        bind_multi("dflash.draft2", 2, draft2);
         bind_multi("dflash.draft4", 4, draft4);
         bind_multi("dflash.draft8", 8, draft8);
         axera_bank_sum("dflash", banks);
@@ -1566,12 +1565,11 @@ struct dflash_model final : model {
                 (*b)->flush();
             }
             {
-                const char * tag = S == 8 ? "dflash: npu draft 8x8" : S == 4 ? "dflash: npu draft 4x8" : "dflash: npu draft 2x8";
+                const char * tag = S == 8 ? "dflash: npu draft 8x8" : "dflash: npu draft 4x8";
                 axera_timer tn(tag);
                 md.call.k->run(md.call.in, md.call.out, tag);
             }
-            const char * sel_tag = S == 8 ? "dflash2: fast selector 8x8 (cpu)" :
-                                   S == 4 ? "dflash2: fast selector 4x8 (cpu)" : "dflash2: fast selector 2x8 (cpu)";
+            const char * sel_tag = S == 8 ? "dflash2: fast selector 8x8 (cpu)" : "dflash2: fast selector 4x8 (cpu)";
             axera_timer   tsel(sel_tag);
             constexpr int TOP_K       = 16;
             const int     R           = sel_rank;
