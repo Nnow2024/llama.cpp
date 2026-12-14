@@ -83,6 +83,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    int32_t get_output_row(int32_t i) const;
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -123,6 +124,10 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
+    void set_dummy_batch(bool value);
+    void set_prebuild_decode(bool value);
+    void arm_prebuild_verify(uint32_t n_tokens);
+    void set_process_meta_only(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -163,6 +168,7 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    void state_flush_backends();  // llama_state_seq_flush
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -260,6 +266,10 @@ public:
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
+    // build and allocate the next single-token decode graph and let the backend prewarm it, after a prompt ubatch's
+    // graph was computed and before its generated token: the graph's topology is fixed, so the first decode reuses it
+    bool graph_prebuild_decode(const llama_memory_context_i * mctx, uint32_t n_tokens = 1);
+
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
@@ -293,6 +303,11 @@ private:
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
+    // opaque per-backend state (a backend whose adapter keeps its caches outside the llama.cpp tensors), appended to
+    // the memory-module state so checkpoints restore it too
+    void state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags);
+    void state_read_backends (llama_io_read_i  & io, llama_state_seq_flags flags);
+
     //
     // members
     //
@@ -311,6 +326,8 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+    // logits' host buffer: logits.data points into a graph's arena when the backend exposes the output there
+    float * logits_host = nullptr;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -427,6 +444,12 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+    // prebuild the next single-token decode graph after a multi-token batch (set off while speculative decoding owns
+    // the target context: its next batch is another verification, not a decode)
+    bool prebuild_decode = true;
+    bool prebuild_decode_pending = true;
+    uint32_t prebuild_verify_n = 0;
+    bool process_meta_only = false;
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;

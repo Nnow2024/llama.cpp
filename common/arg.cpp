@@ -914,7 +914,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
         // model is required (except for server)
         // TODO @ngxson : maybe show a list of available models in CLI in this case
-        bool can_skip_model = params.usage || params.completion || !params.server_base.empty();
+        bool can_skip_model = params.usage || params.completion || !params.server_base.empty() ||
+                              (ctx_arg.ex == LLAMA_EXAMPLE_TTS && !params.voxcpm2_base_lm.empty() &&
+                               !params.voxcpm2_acoustic.empty());
         if (!can_skip_model && params.model.path.empty()) {
             throw std::invalid_argument("error: --model is required\n");
         }
@@ -1724,6 +1726,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--cache-disk"}, "N",
+        string_format("set the maximum on-disk prompt cache size in MiB (default: %d with --slot-save-path, -1 - no limit, 0 - disable)", params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -2652,6 +2661,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.image_max_tokens = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_IMAGE_MAX_TOKENS"));
+    add_opt(common_arg(
+        {"--mmproj-linear-pos"},
+        "use sequential (1-D) decoder positions for vision chunks instead of mRoPE (for models whose reference uses plain RoPE)",
+        [](common_params & params) {
+            params.mmproj_linear_pos = true;
+        }
+    ).set_examples(mmproj_examples));
     add_opt(common_arg(
         {"--mtmd-batch-max-tokens"}, "N",
         string_format("maximum number of image tokens per batch when encoding images (default: %d)", params.mtmd_batch_max_tokens),
@@ -4476,14 +4492,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.tts_lang = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--tts-speaker"}, "NAME",
+        "built-in speaker for CustomVoice models (for example vivian or dylan)",
+        [](common_params & params, const std::string & value) {
+            params.tts_speaker = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--tts-instruct"}, "TEXT",
+        "style instruction for CustomVoice, or voice description for VoiceDesign",
+        [](common_params & params, const std::string & value) {
+            params.tts_instruct = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--tts-speaker-file"}, "FNAME",
         "speaker file path for audio generation",
         [](common_params & params, const std::string & value) {
             params.tts_speaker_file = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_TTS}));
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--tts-ref-text"}, "TEXT",
+        "transcript of --tts-speaker-file, enables in-context (ICL) voice cloning",
+        [](common_params & params, const std::string & value) {
+            params.tts_ref_text = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--voxcpm2-base-lm"}, "FNAME",
+        "VoxCPM2 BaseLM GGUF (enables the VoxCPM2 TTS path)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm2_base_lm = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--voxcpm2-acoustic"}, "FNAME",
+        "VoxCPM2 acoustic GGUF (ResidualLM/LocEnc/LocDiT/AudioVAE)",
+        [](common_params & params, const std::string & value) {
+            params.voxcpm2_acoustic = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_TTS, LLAMA_EXAMPLE_SERVER}));
 
     //
     // diffusion params

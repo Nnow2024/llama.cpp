@@ -17,6 +17,15 @@
 // llama_memory_recurrent
 //
 
+// the buffer type a backend wants its KV / state caches in (the Axera NPU backend keeps an adapter's state in its own
+// device pools and puts the llama.cpp caches, which nothing reads, in lazily-backed host memory)
+static ggml_backend_buffer_type_t llama_cache_buft(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * fn = reg ? (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_kv_buffer_type") : nullptr;
+    return fn ? fn() : buft;
+}
+
 llama_memory_recurrent::llama_memory_recurrent(
         const llama_model & model,
                 ggml_type   type_r,
@@ -116,7 +125,9 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        ggml_backend_buffer_type_t cache_buft = llama_cache_buft(buft);
+        data_external = data_external || cache_buft != buft;
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), cache_buft);
         if (!buf) {
             throw std::runtime_error("failed to allocate buffer for rs cache");
         }
@@ -918,10 +929,14 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
 
 void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
     const uint32_t s_trans = 0;
-    const uint32_t n_layer = hparams.n_layer();
+    // no layers when the backend holds the state: the tensors are unused memory (zeros), tens of MiB per checkpoint
+    const uint32_t n_layer = data_external ? 0 : hparams.n_layer();
 
     io.write(&s_trans, sizeof(s_trans));
     io.write(&n_layer, sizeof(n_layer));
+    if (data_external) {
+        return;
+    }
 
     // Iterate and write all the R tensors first, each row is a cell
     // Get whole range at a time
@@ -1117,6 +1132,14 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
     uint32_t n_layer;
     io.read(&s_trans, sizeof(s_trans));
     io.read(&n_layer, sizeof(n_layer));
+
+    if (data_external && n_layer == 0) {  // a state saved without rows (see state_write_data): nothing to read
+        if (cell_count > size) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, size);
+            return false;
+        }
+        return true;
+    }
 
     if (n_layer != hparams.n_layer()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, hparams.n_layer());

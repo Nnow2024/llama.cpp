@@ -62,6 +62,15 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+// the buffer type a backend wants its KV / state caches in (the Axera NPU backend keeps an adapter's state in its own
+// device pools and puts the llama.cpp caches, which nothing reads, in lazily-backed host memory)
+static ggml_backend_buffer_type_t llama_cache_buft(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * fn = reg ? (ggml_backend_buffer_type_t (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_kv_buffer_type") : nullptr;
+    return fn ? fn() : buft;
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
         const llama_hparams & hparams,
@@ -282,7 +291,9 @@ llama_kv_cache::llama_kv_cache(
                 t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
             }
         } else {
-            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
+            ggml_backend_buffer_type_t cache_buft = llama_cache_buft(buft);
+            data_external = data_external || cache_buft != buft;
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), cache_buft); // real buffer
         }
         if (!buf) {
             throw std::runtime_error("failed to allocate buffer for kv cache");
@@ -769,7 +780,20 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    static const bool kprof = getenv("LLAMA_GRAPH_PROF") != nullptr;
+    static int64_t k_find = 0, k_apply = 0, k_n = 0;
     llama_kv_cache::slot_info_vec_t res;
+
+    // A single ubatch needs no simulated placement: the caller's apply() applies it once. The save/restore below only
+    // exists so that the slots of the next ubatch are found against the cells the previous ones placed.
+    if (ubatches.size() == 1) {
+        auto sinfo = find_slot(ubatches[0], false);
+        if (sinfo.empty()) {
+            return {};
+        }
+        res.push_back(std::move(sinfo));
+        return res;
+    }
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
@@ -784,9 +808,12 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     bool success = true;
 
+    int64_t k_find_t = 0, k_state_t = 0, k_apply_t = 0;
     for (const auto & ubatch : ubatches) {
+        const int64_t kf0 = kprof ? ggml_time_us() : 0;
         // only find a suitable slot for the ubatch. don't modify the cells yet
         const auto sinfo_new = find_slot(ubatch, false);
+        if (kprof) k_find_t += ggml_time_us() - kf0;
         if (sinfo_new.empty()) {
             success = false;
             break;
@@ -808,8 +835,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             states.push_back(std::move(state));
         }
 
+        const int64_t ka0 = kprof ? ggml_time_us() : 0;
         // now emplace the ubatch
         apply_ubatch(sinfo_new, ubatch);
+        if (kprof) k_apply_t += ggml_time_us() - ka0;
     }
 
     GGML_ASSERT(!states.empty() || !success);
@@ -829,6 +858,14 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     if (!success) {
         return {};
+    }
+    if (kprof) {
+        k_find += k_find_t;
+        k_apply += k_apply_t;
+        if (++k_n % 32 == 0) {
+            fprintf(stderr, "kv prof: find %.3f, apply %.3f ms/call (%lld)\n",
+                    k_find / 1e3 / k_n, k_apply / 1e3 / k_n, (long long) k_n);
+        }
     }
 
     return res;
@@ -1568,6 +1605,11 @@ struct args_set_input_kq_mask {
     int64_t n_tps;
 };
 
+// LLAMA_KQ_MASK_CHECK=1: every KQ mask filled a second time without the incremental rows and compared (aborts on a
+// difference); kq_mask_reference: that second fill
+static thread_local bool    kq_mask_reference = false;
+static thread_local int64_t kq_mask_incremental_rows = 0;  // (LLAMA_KQ_MASK_CHECK's report)
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1596,10 +1638,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
         seq_pos_min[seq_id] = std::min(seq_pos_min[seq_id], ubatch->pos[i]);
     }
 
+    // causal masks without SWA / ALiBi: a token whose position is not below the previous one of its sequence takes that
+    // token's row and decides again only the recorded cells (sorted by position) of positions in (previous, its own]
+    // -- with M-RoPE [previous, its own]: cells at its own position are masked by the 2D comparison -- the other cells
+    // are decided alike for all of them
+    const bool incremental = causal && !swa && !alibi && !kq_mask_reference;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
         std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
+        // incremental: per sequence its last row (token, position) and the recorded cells as (position, cell)
+        std::unordered_map<llama_seq_id, std::pair<uint32_t, llama_pos>>             seq_last;
+        std::unordered_map<llama_seq_id, std::vector<std::pair<llama_pos, uint32_t>>> seq_sorted;
 
         for (uint32_t ii = 0; ii < n_tps; ++ii) {
             const uint32_t i = s*n_tps + ii;
@@ -1626,6 +1677,27 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
             bool prev = false;
 
             auto & idxs = seq_idxs[seq_id];
+
+            if (incremental) {
+                auto last = seq_last.find(seq_id);
+                if (last != seq_last.end() && p1 >= last->second.second) {
+                    const llama_pos pl = last->second.second;
+                    std::copy(data + n_kv*last->second.first, data + n_kv*last->second.first + n_kv, data + idst);
+                    const auto & srt = seq_sorted[seq_id];
+                    auto it = is_2d ? std::lower_bound(srt.begin(), srt.end(), std::make_pair(pl, (uint32_t) 0)) :
+                                      std::upper_bound(srt.begin(), srt.end(), std::make_pair(pl, UINT32_MAX));
+                    for (; it != srt.end() && it->first <= p1; ++it) {
+                        bool keep = true;
+                        if (is_2d && it->first == p1) {
+                            keep = !cells.ext_get(it->second).is_2d_gt(p1_x, p1_y);
+                        }
+                        data[idst + it->second] = keep ? mask_keep : mask_drop;
+                    }
+                    last->second = { i, p1 };
+                    kq_mask_incremental_rows++;
+                    continue;
+                }
+            }
 
             if (!alibi) {
                 if (seq_srct.find(seq_id) != seq_srct.end()) {
@@ -1715,6 +1787,19 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
 skip:
                 data[idst + j] = mask_drop;
             }
+
+            if (incremental) {
+                if (!prev) {  // the sequence's first row: its recorded cells by position
+                    auto & srt = seq_sorted[seq_id];
+                    srt.clear();
+                    srt.reserve(idxs.size());
+                    for (const uint32_t j : idxs) {
+                        srt.emplace_back(cells.pos_get(j), j);
+                    }
+                    std::sort(srt.begin(), srt.end());
+                }
+                seq_last[seq_id] = { i, p1 };
+            }
         }
     }
 }
@@ -1795,6 +1880,33 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
         set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
     } else {
         set_input_kq_mask_impl<float>(args, (float *) dst->data, causal_attn);
+    }
+
+    static const bool check = [] {
+        const char * e = getenv("LLAMA_KQ_MASK_CHECK");
+        return e && atoi(e) != 0;
+    }();
+    if (check) {
+        std::vector<uint8_t> ref(ggml_nbytes(dst));
+        kq_mask_reference = true;
+        if (dst->type == GGML_TYPE_F16) {
+            set_input_kq_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) ref.data(), causal_attn);
+        } else {
+            set_input_kq_mask_impl<float>(args, (float *) ref.data(), causal_attn);
+        }
+        kq_mask_reference = false;
+        // (the mask rows of the ubatch's tokens: n_kv * n_tokens values; padding rows untouched by both)
+        const size_t used = (size_t) n_kv * n_tokens * ggml_element_size(dst);
+        if (memcmp(ref.data(), dst->data, used) != 0) {
+            fprintf(stderr, "%s: LLAMA_KQ_MASK_CHECK: the incremental KQ mask differs (n_kv %lld, n_tokens %u)\n",
+                    __func__, (long long) n_kv, n_tokens);
+            GGML_ABORT("KQ mask check failed");
+        }
+        static int64_t n_checked = 0;
+        if (++n_checked % 64 == 1) {
+            fprintf(stderr, "%s: LLAMA_KQ_MASK_CHECK: %lld masks equal (n_kv %lld, n_tokens %u, %lld incremental rows)\n",
+                    __func__, (long long) n_checked, (long long) n_kv, n_tokens, (long long) kq_mask_incremental_rows);
+        }
     }
 
     //const int64_t t_end = ggml_time_us();
@@ -2257,12 +2369,16 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
-    const uint32_t n_layer = layers.size();
+    // no layers when the backend holds the data: the tensors are unused memory (zeros), not worth 20 KB per cell
+    const uint32_t n_layer = data_external ? 0 : layers.size();
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
     io.write(&n_rot_k, sizeof(n_rot_k));
     io.write(&n_rot_v, sizeof(n_rot_v));
+    if (data_external) {
+        return;
+    }
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -2562,6 +2678,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     io.read(&n_layer, sizeof(n_layer));
     io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
     io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
+
+    if (data_external && n_layer == 0) {  // a state saved without K / V rows (see state_write_data): nothing to read
+        if (cell_count > cells.size()) {
+            LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+            return false;
+        }
+        return true;
+    }
 
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());

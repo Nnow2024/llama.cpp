@@ -8,12 +8,18 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <regex>
 #include <unordered_set>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -47,6 +53,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q8_0:      name = LLAMA_FTYPE_PREFIX "Q8_0"; break;
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: name = LLAMA_FTYPE_PREFIX "MXFP4 MoE"; break;
         case LLAMA_FTYPE_MOSTLY_NVFP4:     name = LLAMA_FTYPE_PREFIX "NVFP4"; break;
+        case LLAMA_FTYPE_MOSTLY_MXFP8:     name = LLAMA_FTYPE_PREFIX "MXFP8"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K:      name = LLAMA_FTYPE_PREFIX "Q2_K - Medium"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:    name = LLAMA_FTYPE_PREFIX "Q2_K - Small"; break;
         case LLAMA_FTYPE_MOSTLY_Q3_K_S:    name = LLAMA_FTYPE_PREFIX "Q3_K - Small"; break;
@@ -778,6 +785,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_IQ4_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ4_XS;  break;
             case GGML_TYPE_IQ3_S:   ftype = LLAMA_FTYPE_MOSTLY_IQ3_S;   break;
             case GGML_TYPE_NVFP4:   ftype = LLAMA_FTYPE_MOSTLY_NVFP4;   break;
+            case GGML_TYPE_MXFP8:   ftype = LLAMA_FTYPE_MOSTLY_MXFP8;   break;
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             default:
@@ -1120,6 +1128,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
 
+    // an NVFP4 scale sidecar that carries one global scale per quantized slice (a fused qkv) has one element per
+    // output row; the graph broadcasts it with ggml_mul.  Take the shape from the file when it is a vector.
+    std::vector<int64_t> ne_v(ne.begin(), ne.end());
+    if (flags & TENSOR_SCALE_VECTOR) {
+        const struct ggml_tensor * meta = get_tensor_meta(tn.str().c_str());
+        if (meta && meta->ne[0] > 1 && meta->ne[0] != ne_v[0]) {
+            ne_v.assign(1, meta->ne[0]);
+        }
+    }
+
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         const ctx_key key { buft, is_lazy };
 
@@ -1302,8 +1320,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // for tensors that are not required some of the dimensions can be invalid:
         if (flags & TENSOR_NOT_REQUIRED) {
-            for (size_t dim = 0; dim < ne.size(); dim++) {
-                if (ne.begin()[dim] <= 0) {
+            for (size_t dim = 0; dim < ne_v.size(); dim++) {
+                if (ne_v[dim] <= 0) {
                     return nullptr;
                 }
             }
@@ -1313,7 +1331,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         memset(&t_meta, 0, sizeof(ggml_tensor));
         t_meta.type = type;
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            t_meta.ne[dim] = dim < ne_v.size() ? ne_v[dim] : 1;
             GGML_ASSERT(t_meta.ne[dim] >= 1);
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(type);
@@ -1335,7 +1353,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
-    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
+    const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne_v, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
     if (cur == NULL) {
         return NULL;
     }
@@ -1348,7 +1366,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_tensor t_meta = *cur;
     if (flags & TENSOR_ALLOW_RESHAPE) {
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = dim < ne.size() ? ne.begin()[dim] : 1;
+            t_meta.ne[dim] = dim < ne_v.size() ? ne_v[dim] : 1;
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(t_meta.type);
             } else if (dim == 1) {
@@ -1564,6 +1582,17 @@ bool llama_model_loader::load_all_data(
     }
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
+    // mmap'ed weights left on the CPU device (the token embeddings with every layer offloaded) locked in memory when a
+    // loaded backend asks for it (its registry's "ggml_backend_pin_host_weights" returns true): on a board whose memory
+    // the offloaded weights fill, page reclaim would evict them and every token's rows would fault in from storage
+    bool pin_host = false;
+    for (size_t i = 0; i < ggml_backend_reg_count() && use_mmap; ++i) {
+        auto * fn = (bool (*)(void)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_pin_host_weights");
+        pin_host  = pin_host || (fn && fn());
+    }
+    size_t       pinned  = 0;
+    const size_t pin_max = (size_t) 2 << 30;  // the CPU's share of an offloaded model, not a model kept on the CPU
+
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
@@ -1722,6 +1751,25 @@ bool llama_model_loader::load_all_data(
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
 
+#if !defined(_WIN32)
+                // the CPU's buffers over the mapping have no device (ggml_backend_cpu_buffer_from_ptr)
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf_mmap));
+                if (pin_host && !lazy.has(cur) && ggml_backend_buffer_is_host(buf_mmap) &&
+                    (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) && pinned + n_size <= pin_max) {
+                    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+                    uint8_t *    p0   = (uint8_t *) ((uintptr_t) data & ~(uintptr_t) (page - 1));
+                    const size_t len  = (size_t) (data + n_size - p0);
+                    if (mlock(p0, len) == 0) {
+                        pinned += n_size;
+                    } else {  // once: the rest would fail the same way (usually the locked memory limit)
+                        LLAMA_LOG_WARN("%s: could not lock %s in memory (%s), not pinning host weights; raise the limit "
+                                       "with 'ulimit -l unlimited' or set GGML_AXERA_PIN_HOST=0\n",
+                                       __func__, ggml_get_name(cur), strerror(errno));
+                        pin_host = false;
+                    }
+                }
+#endif
+
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
@@ -1836,6 +1884,11 @@ bool llama_model_loader::load_all_data(
     }
     if (validation_failed) {
         throw std::runtime_error("found tensors with invalid data");
+    }
+
+    if (pinned > 0) {
+        LLAMA_LOG_INFO("%s: %.2f MiB of mmap'ed CPU weights locked in memory (backend request)\n", __func__,
+                       pinned / 1024.0 / 1024.0);
     }
 
     // check if this is the last call and do final cleanup

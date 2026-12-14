@@ -122,6 +122,12 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // Optional: use sequential (1-D) decoder positions for models whose
+    // reference implementation expects plain RoPE instead of mRoPE. This only
+    // affects vision chunks (they advance by their token count instead of
+    // max(nx, ny)); plain text is unaffected. Default false.
+    bool force_linear_pos;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -186,6 +192,17 @@ MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 // if true, this bitmap can be merged (temporal merge) with an adjacent mergeable bitmap by certain video input models
 MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable);
+// optional post-ViT spatial pooling factor for this image (1 = disabled); only
+// active for models using the linear-position layout (e.g. LightNav-0)
+MTMD_API void         mtmd_bitmap_set_pool_spatial(mtmd_bitmap * bitmap, int pool_spatial);
+
+// Bounded, content-addressed cache of already decoded still-image bitmaps.  The
+// server hashes the encoded input before calling the image decoder, so repeated
+// requests can reuse the RGB buffer without running PNG/JPEG decoding again.
+// Entries are keyed by the caller-provided ID (mtmd-helper uses SHA-256 of the
+// encoded bytes).  The returned bitmap must be released with mtmd_bitmap_free().
+MTMD_API mtmd_bitmap * mtmd_bitmap_cache_get(const mtmd_context * ctx, const char * id);
+MTMD_API void          mtmd_bitmap_cache_put(const mtmd_context * ctx, const char * id, const mtmd_bitmap * bitmap);
 
 // mtmd_bitmap lazy
 //
@@ -481,6 +498,17 @@ MTMD_API struct mtmd_gen_inp mtmd_gen_inp_default(const mtmd_context * ctx);
 MTMD_API int32_t mtmd_gen_audio_process(mtmd_context * ctx,
                                 const struct mtmd_gen_inp * inp,
                                 struct mtmd_gen_out * out);
+
+// qwen3tts ICL: raw 24 kHz mono PCM -> n_frames * 16 speech-tokenizer codes, frame-major
+// output is owned by the context and valid until the next call
+MTMD_API int32_t mtmd_gen_audio_encode_codes(mtmd_context * ctx,
+                                const float * samples, size_t n_samples,
+                                const int32_t ** out_codes, size_t * out_n_codes);
+
+// qwen3tts ICL: sum of the 15 acoustic codebook embeddings for one frame
+MTMD_API int32_t mtmd_gen_audio_codec_embd(mtmd_context * ctx,
+                                const int32_t * codes, size_t n_codes,
+                                float * out_embd, size_t n_embd);
 
 /////////////////////////////////////////
 

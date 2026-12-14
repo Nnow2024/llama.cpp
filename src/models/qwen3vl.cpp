@@ -20,6 +20,9 @@ void llama_model_qwen3vl::load_arch_tensors(llama_model_loader &) {
     if (arch == LLM_ARCH_QWEN3TTS) {
         // [TAG_LLAMA_N_VOCAB_OUT]
         n_vocab_out = 3072;
+    } else if (hparams.n_embd_out_impl > 0) {
+        // Qwen3-ForcedAligner keeps the tokenizer vocabulary for its input embedding but has a classifier output.
+        n_vocab_out = hparams.n_embd_out_impl;
     }
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -138,9 +141,9 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
         cb(cur, "ffn_norm", il);
 
         cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, NULL,
-                model.layers[il].ffn_gate, NULL, NULL,
-                model.layers[il].ffn_down, NULL, NULL,
+                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+                model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);

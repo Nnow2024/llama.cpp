@@ -280,6 +280,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_arcee(params);
         case LLM_ARCH_AFMOE:
             return new llama_model_afmoe(params);
+        case LLM_ARCH_MINICPM5_MOE:
+            return new llama_model_minicpm5_moe(params);
         case LLM_ARCH_LAGUNA:
             return new llama_model_laguna(params);
         case LLM_ARCH_ERNIE4_5:
@@ -1676,8 +1678,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    // there is very little benefit to offloading the input layer, so keep it on the CPU unless a device asks for it
+    // (the Axera adapter runs the token embedding as an NPU kernel instead of a CPU GET_ROWS split)
+    bool input_offload = false;
+    for (const auto & dev : devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+        auto fn = (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_offload_input_layer");
+        if (fn && fn()) {
+            input_offload = true;
+            pimpl->dev_input = { dev.dev, &pimpl->gpu_buft_list.at(dev.dev) };
+            break;
+        }
+    }
+    if (!input_offload) {
+        pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    }
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
@@ -1725,7 +1740,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 layer.wo_s = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "scale", i), {1}, TENSOR_NOT_REQUIRED);
             }
             if (!layer.wqkv_s && layer.wqkv) {
-                layer.wqkv_s = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "scale", i), {1}, TENSOR_NOT_REQUIRED);
+                layer.wqkv_s = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "scale", i), {1},
+                                             TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SCALE_VECTOR);
             }
             if (!layer.wqkv_gate_s && layer.wqkv_gate) {
                 layer.wqkv_gate_s = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "scale", i), {1}, TENSOR_NOT_REQUIRED);
@@ -1760,6 +1776,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             if (!layer.ffn_up_exps_s && layer.ffn_up_exps) {
                 layer.ffn_up_exps_s = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
+            }
+            // Fused gate_up_exps carries a single per-expert global scale that the
+            // MoE graph applies as up_exps_s (see build_ffn's gate_up branch).
+            if (!layer.ffn_up_exps_s && layer.ffn_gate_up_exps) {
+                layer.ffn_up_exps_s = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "scale", i), {n_expert}, TENSOR_NOT_REQUIRED);
             }
 
             // recurrent / linear-attention weight scales (per-tensor, shape {1})
@@ -1860,7 +1881,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    ml.done_getting_tensors();
+    ml.done_getting_tensors(true);
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -1884,7 +1905,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // per-tensor activation precision policy
     prec_policy.load(ml, *this);
 
-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+    // the whole file read ahead into the page cache unless LLAMA_MMAP_PREFETCH=0, or by default with the Axera NPU
+    // backend (GGML_AXERA_KERNEL_DIR set): it converts the weights once, tensor by tensor, and drops their pages, so
+    // without the read-ahead the resident file pages stay small
+    const char * mmap_prefetch = getenv("LLAMA_MMAP_PREFETCH");
+    const bool   prefetch      = mmap_prefetch ? atoi(mmap_prefetch) != 0 : getenv("GGML_AXERA_KERNEL_DIR") == nullptr;
+    ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -3604,6 +3630,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_AFMOE:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_LAGUNA:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:

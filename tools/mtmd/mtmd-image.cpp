@@ -1,14 +1,33 @@
 #include "mtmd-image.h"
+#include "ggml.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
-void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
+static bool mtmd_image_prof_on() {
+    static const bool on = getenv("GGML_AXERA_PROF") != nullptr;
+    return on;
+}
+
+void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized, bool raw_u8) {
+    const int64_t t0 = ggml_time_us();
     clip_image_f32 dst;
-    dst.from_u8(img);
-    if (normalized) {
+    if (raw_u8) {
+        dst.from_u8_raw(img);
+    } else {
+        dst.from_u8(img);
+    }
+    const int64_t t1 = ggml_time_us();
+    if (normalized && !raw_u8) {
         dst.normalize(hparams.image_mean, hparams.image_std);
+    }
+    if (mtmd_image_prof_on()) {
+        fprintf(stderr, "mtmd image prof: append %dx%d %s %.3f ms normalize %.3f ms\n",
+                img.get_size().width, img.get_size().height, raw_u8 ? "raw_u8" : "from_u8",
+                (t1 - t0) / 1e3, raw_u8 ? 0.0 : (ggml_time_us() - t1) / 1e3);
     }
     entries.push_back(std::move(dst));
 }
@@ -27,9 +46,15 @@ void mtmd_image_preproc_out::append(const clip_hparams & hparams, clip_image_f32
 }
 
 void mtmd_image_preproc_out::append_overview(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized) {
+    const int64_t t0 = ggml_time_us();
     overview.from_u8(img);
+    const int64_t t1 = ggml_time_us();
     if (normalized) {
         overview.normalize(hparams.image_mean, hparams.image_std);
+    }
+    if (mtmd_image_prof_on()) {
+        fprintf(stderr, "mtmd image prof: append overview %dx%d from_u8 %.3f ms normalize %.3f ms\n",
+                img.get_size().width, img.get_size().height, (t1 - t0) / 1e3, (ggml_time_us() - t1) / 1e3);
     }
 }
 
@@ -492,13 +517,22 @@ private:
 //
 
 mtmd_image_preproc_out mtmd_image_preprocessor_llava_uhd::preprocess(const clip_image_u8 & img) const {
+    const int64_t t0 = ggml_time_us();
     const clip_image_size original_size = img.get_size();
     auto const inst = get_slice_instructions(original_size);
+    const int64_t t1 = ggml_time_us();
     auto sliced = slice_image(img, inst);
+    const int64_t t2 = ggml_time_us();
 
     mtmd_image_preproc_out output;
     output.append_overview(hparams, sliced.overview, true);
+    const int64_t t3 = ggml_time_us();
     output.append(hparams, sliced.slices, true);
+    if (mtmd_image_prof_on()) {
+        fprintf(stderr, "mtmd image prof: %dx%d instructions %.3f ms resize+crop %.3f ms overview_norm %.3f ms slices_norm %.3f ms total %.3f ms\n",
+                original_size.width, original_size.height, (t1 - t0) / 1e3, (t2 - t1) / 1e3,
+                (t3 - t2) / 1e3, (ggml_time_us() - t3) / 1e3, (ggml_time_us() - t0) / 1e3);
+    }
     output.grid_x = inst.grid_size.width;
     output.grid_y = inst.grid_size.height;
 
@@ -759,7 +793,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_fixed_size::preprocess(const clip
                         hparams.image_resize_pad,
                         hparams.image_pad_color);
     mtmd_image_preproc_out output;
-    output.append(hparams, resized_image, true);
+    output.append(hparams, resized_image, true, raw_u8);
     return output;
 }
 
@@ -771,6 +805,24 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_i
     GGML_ASSERT(hparams.image_min_pixels > 0 && hparams.image_max_pixels > 0);
     clip_image_u8 resized_image;
     const clip_image_size original_size = img.get_size();
+
+    // A pulsar ViT advertises one fixed two-frame tubelet through its IO.  Every still image, regardless of its source
+    // size or aspect ratio, enters that tubelet at the kernel's exact geometry.  Navigation frames already arrive at
+    // this size and keep their bytes untouched.  Direct bilinear resize matches the navigation client's cv2.resize;
+    // the static image's second temporal frame is supplied by the adapter (the same frame twice, as Qwen3-VL does for
+    // a still image).
+    if (raw_u8 && fixed_frames == 2 && fixed_width > 0 && fixed_height > 0) {
+        const clip_image_size target_size = { fixed_width, fixed_height };
+        mtmd_image_preproc_out output;
+        if (original_size.width == target_size.width && original_size.height == target_size.height) {
+            output.append(hparams, img, true, true);
+        } else {
+            img_tool::resize(img, resized_image, target_size, RESIZE_ALGO_BILINEAR, PAD_NONE);
+            output.append(hparams, resized_image, true, true);
+        }
+        return output;
+    }
+
     // the original pixtral model doesn't have n_merge
     const int cur_merge = hparams.n_merge;
     const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
@@ -781,12 +833,19 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const clip_i
             /* max_pixels   */ hparams.image_max_pixels,
             /* longest_edge */ 0,
         });
+    if (raw_u8 && original_size.width == target_size.width && original_size.height == target_size.height) {
+        // The navigation renderer already emits the model's 448x256 RGB.  Keep those bytes for the backend adapter
+        // instead of resizing them to an identical image and then converting to normalized F32.
+        mtmd_image_preproc_out output;
+        output.append(hparams, img, true, true);
+        return output;
+    }
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,
                         hparams.image_pad_color);
     mtmd_image_preproc_out output;
-    output.append(hparams, resized_image, true);
+    output.append(hparams, resized_image, true, raw_u8);
     return output;
 }
 

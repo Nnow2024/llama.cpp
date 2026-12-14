@@ -25,14 +25,26 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
+#include "ggml-backend.h"
+
+static bool mtmd_prof_on() {
+    static const bool on = getenv("GGML_AXERA_PROF") != nullptr;
+    return on;
+}
+
 // remember to bump this if the serialization format changes
-#define MTMD_SERIALIZATION_VERSION 3
+#define MTMD_SERIALIZATION_VERSION 4
 
 // oldest compat version that can be loaded
-#define MTMD_SERIALIZATION_VERSION_MIN 2
+#define MTMD_SERIALIZATION_VERSION_MIN 4
 
 struct mtmd_serialization {
     // note: using 64-bit here for future-proofing
@@ -174,6 +186,7 @@ struct mtmd_bitmap {
     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
     bool is_audio = false; // true if the bitmap is audio
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
+    int  pool_spatial = 1;  // optional post-ViT spatial pooling factor (1 = disabled)
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -226,6 +239,7 @@ enum mtmd_pos_type {
     MTMD_POS_TYPE_MROPE,     // qwen-vl mrope style, each image takes max(t,h,w) position indexes
     MTMD_POS_TYPE_HUNYUANVL, // HunyuanVL mrope + BOI/EOI/newline layout with XD-RoPE dim-3
     MTMD_POS_TYPE_CANVAS,    // MiniCPM-V 4.7: overview + slices in one chunk, sharing one 2D canvas (see mtmd_image_tokens::canvas_tile_grid)
+    MTMD_POS_TYPE_LINEAR,    // 4-section mRoPE layout but every section advances linearly (reference uses plain RoPE)
     MTMD_POS_TYPE_COUNT,     // for validation
 };
 
@@ -236,6 +250,36 @@ struct mtmd_image_tokens {
     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
     uint32_t image_idx = 0; // 0-based position of this image among image chunks in the prompt(used by pos == MTMD_POS_TYPE_HUNYUANVL)
     uint32_t n_temporal_merge = 1; // for qwen-vl style temporal merge
+    int      pool_spatial = 1; // optional post-ViT spatial pooling factor
+
+    uint32_t n_slices() const {
+        uint32_t nz = batch_f32.entries.size();
+        if (n_temporal_merge > 1) {
+            if (nz % n_temporal_merge != 0) {
+                nz = nz / n_temporal_merge + 1;
+            } else {
+                nz = nz / n_temporal_merge;
+            }
+        }
+        return nz;
+    }
+
+    // token count produced by the vision encoder (before optional pooling)
+    uint32_t n_tokens_full() const {
+        if (pos == MTMD_POS_TYPE_HUNYUANVL) {
+            return (nx + 1) * ny + 2;
+        }
+        if (pos == MTMD_POS_TYPE_CANVAS) {
+            uint32_t n = 0;
+            for (size_t k = 0; k < batch_f32.entries.size(); ++k) {
+                const auto [gw, gh] = canvas_tile_grid(k);
+                n += gw * gh + (uint32_t) clip_suffix_rows(batch_f32.entries[k].suffix_type).size();
+            }
+            return n;
+        }
+        return nx * ny * n_slices();
+    }
+
     uint32_t n_tokens() const {
         if (pos == MTMD_POS_TYPE_HUNYUANVL) {
             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
@@ -249,15 +293,11 @@ struct mtmd_image_tokens {
             }
             return n;
         }
-        uint32_t nz = batch_f32.entries.size();
-        if (n_temporal_merge > 1) {
-            // [QWEN_VIDEO] this logic is quite ugly, it's mostly to make qwen-vl temporal merge work, can be improved in the future
-            // TODO: simplify this by repeating the last frame until it fits the temporal merge
-            if (nz % n_temporal_merge != 0) {
-                nz = nz / n_temporal_merge + 1;
-            } else {
-                nz = nz / n_temporal_merge;
-            }
+        uint32_t nz = n_slices();
+        if (pool_spatial > 1 && pos == MTMD_POS_TYPE_LINEAR) {
+            const uint32_t py = (ny + pool_spatial - 1) / pool_spatial;
+            const uint32_t px = (nx + pool_spatial - 1) / pool_spatial;
+            return px * py * nz;
         }
         return nx * ny * nz;
     }
@@ -283,6 +323,10 @@ struct mtmd_image_tokens {
     }
 
     bool can_batch_with(const mtmd_image_tokens & other) {
+        // pooled chunks have per-chunk output sizes; encode them one at a time
+        if (pool_spatial > 1 || other.pool_spatial > 1) {
+            return false;
+        }
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
         return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
     }
@@ -294,6 +338,7 @@ struct mtmd_image_tokens {
             pos,
             image_idx,
             n_temporal_merge,
+            pool_spatial,
             batch_f32.clone(),
             id
         };
@@ -306,6 +351,7 @@ struct mtmd_image_tokens {
         ser.write((uint32_t)pos);
         ser.write(image_idx);
         ser.write(n_temporal_merge);
+        ser.write((int32_t)pool_spatial);
         ser.write(id);
         batch_f32.serialize(ser);
     }
@@ -319,6 +365,7 @@ struct mtmd_image_tokens {
         pos = (mtmd_pos_type)pos_raw;
         image_idx = ser.read<uint32_t>();
         n_temporal_merge = ser.read<uint32_t>();
+        pool_spatial = (int)ser.read<int32_t>();
         id = ser.read<std::string>();
         batch_f32.deserialize(ser);
     }
@@ -470,6 +517,145 @@ struct mtmd_batch {
     }
 };
 
+struct mtmd_embd_cache_entry {
+    std::shared_ptr<std::vector<float>> data;
+    uint64_t stamp = 0;
+};
+
+struct mtmd_embd_cache {
+    std::mutex mutex;
+    size_t limit_bytes = 0;
+    size_t used_bytes = 0;
+    uint64_t tick = 0;
+    std::unordered_map<std::string, mtmd_embd_cache_entry> entries;
+
+    std::shared_ptr<std::vector<float>> get(const std::string & key) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            return nullptr;
+        }
+        it->second.stamp = ++tick;
+        return it->second.data;
+    }
+
+    void put(const std::string & key, const float * data, size_t size) {
+        if (limit_bytes == 0 || key.empty() || size == 0 || size > limit_bytes) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it != entries.end()) {
+            if (it->second.data->size() == size) {
+                it->second.stamp = ++tick;
+                return;
+            }
+            used_bytes -= it->second.data->size() * sizeof(float);
+            entries.erase(it);
+        }
+        size_t bytes = size * sizeof(float);
+        while (used_bytes + bytes > limit_bytes && !entries.empty()) {
+            auto oldest = entries.begin();
+            for (auto cur = std::next(entries.begin()); cur != entries.end(); ++cur) {
+                if (cur->second.stamp < oldest->second.stamp) {
+                    oldest = cur;
+                }
+            }
+            used_bytes -= oldest->second.data->size() * sizeof(float);
+            entries.erase(oldest);
+        }
+        auto copy = std::make_shared<std::vector<float>>(data, data + size);
+        used_bytes += bytes;
+        entries.emplace(key, mtmd_embd_cache_entry{std::move(copy), ++tick});
+    }
+};
+
+struct mtmd_img_preproc_cache_entry {
+    std::shared_ptr<const mtmd_image_preproc_out> data;
+    uint64_t stamp = 0;
+};
+
+// Image IDs from mtmd-helper are SHA-256 hashes of the encoded input.  Repeated navigation steps often resend
+// the same frames, so cache the decoded/resized/normalized tensors as well as the ViT embeddings.  Keep this
+// separate from the embedding cache: the latter is keyed by preprocessed pixels and still verifies identity.
+struct mtmd_img_preproc_cache {
+    mutable std::mutex mutex;
+    size_t limit_entries = 0;
+    mutable uint64_t tick = 0;
+    mutable std::unordered_map<std::string, mtmd_img_preproc_cache_entry> entries;
+
+    std::shared_ptr<const mtmd_image_preproc_out> get(const std::string & key) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            return nullptr;
+        }
+        it->second.stamp = ++tick;
+        return it->second.data;
+    }
+
+    void put(const std::string & key, const mtmd_image_preproc_out & data) const {
+        if (limit_entries == 0 || key.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        while (entries.size() >= limit_entries) {
+            auto oldest = entries.begin();
+            for (auto cur = std::next(entries.begin()); cur != entries.end(); ++cur) {
+                if (cur->second.stamp < oldest->second.stamp) {
+                    oldest = cur;
+                }
+            }
+            entries.erase(oldest);
+        }
+        auto copy = std::make_shared<mtmd_image_preproc_out>(data);
+        entries[key] = mtmd_img_preproc_cache_entry{std::move(copy), ++tick};
+    }
+};
+
+struct mtmd_img_bitmap_cache_entry {
+    std::shared_ptr<const mtmd_bitmap> data;
+    uint64_t stamp = 0;
+};
+
+// Skip the image decoder on repeated navigation requests.  The media ID is a SHA-256 of the encoded
+// bytes, so it identifies the decoded RGB buffer as well as the preprocessed tensor.  Store a deep
+// copy because mtmd owns and frees every bitmap returned by the helper.
+struct mtmd_img_bitmap_cache {
+    mutable std::mutex mutex;
+    size_t limit_entries = 0;
+    mutable uint64_t tick = 0;
+    mutable std::unordered_map<std::string, mtmd_img_bitmap_cache_entry> entries;
+
+    mtmd_bitmap * get(const std::string & key) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = entries.find(key);
+        if (it == entries.end()) {
+            return nullptr;
+        }
+        it->second.stamp = ++tick;
+        return new mtmd_bitmap(*it->second.data);
+    }
+
+    void put(const std::string & key, const mtmd_bitmap & data) const {
+        if (limit_entries == 0 || key.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        while (entries.size() >= limit_entries) {
+            auto oldest = entries.begin();
+            for (auto cur = std::next(entries.begin()); cur != entries.end(); ++cur) {
+                if (cur->second.stamp < oldest->second.stamp) {
+                    oldest = cur;
+                }
+            }
+            entries.erase(oldest);
+        }
+        auto copy = std::make_shared<mtmd_bitmap>(data);
+        entries[key] = mtmd_img_bitmap_cache_entry{std::move(copy), ++tick};
+    }
+};
+
 // slice template, used by some llava-uhd models to correctly place the special tokens around image embeddings
 // models not having it (llava-1.6) will process embeddings without any special tokens in-between
 enum mtmd_slice_tmpl {
@@ -512,6 +698,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* force_linear_pos  */ false,
     };
     return params;
 }
@@ -569,6 +756,12 @@ struct mtmd_context {
     // batching
     int32_t batch_max_tokens;
 
+    // Encoding the same image or video again is pure NPU work; media IDs are content hashes, so the result can be
+    // reused safely. The cache is bounded and disabled by default on non-Axera builds to keep CPU behavior unchanged.
+    mtmd_embd_cache embd_cache;
+    mtmd_img_preproc_cache img_preproc_cache;
+    mtmd_img_bitmap_cache img_bitmap_cache;
+
     // TODO @ngxson : add timings
 
     mtmd_context(const char * mmproj_fname,
@@ -583,6 +776,25 @@ struct mtmd_context {
         text_model      (text_model),
         batch_max_tokens(ctx_params.batch_max_tokens)
     {
+        const char * cache_mib_env = getenv("LLAMA_MTMD_EMBED_CACHE_MIB");
+        size_t cache_mib = cache_mib_env
+            ? (size_t) std::max(0, atoi(cache_mib_env))
+            : (ggml_backend_reg_by_name("AXERA") != nullptr ? 256 : 0);
+        embd_cache.limit_bytes = cache_mib * 1024 * 1024;
+        if (embd_cache.limit_bytes > 0) {
+            LOG_INF("%s: embedding cache enabled, limit = %zu MiB\n", __func__, cache_mib);
+        }
+
+        const char * preproc_cache_env = getenv("LLAMA_MTMD_IMAGE_CACHE");
+        size_t preproc_cache_entries = preproc_cache_env
+            ? (size_t) std::max(0, atoi(preproc_cache_env))
+            : (ggml_backend_reg_by_name("AXERA") != nullptr ? 96 : 0);
+        img_preproc_cache.limit_entries = preproc_cache_entries;
+        img_bitmap_cache.limit_entries = preproc_cache_entries;
+        if (img_preproc_cache.limit_entries > 0) {
+            LOG_INF("%s: image preprocess cache enabled, limit = %zu entries\n", __func__, preproc_cache_entries);
+        }
+
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
         }
@@ -608,6 +820,10 @@ struct mtmd_context {
                 default:
                     throw std::runtime_error(string_format("unsupported decoder rope type: %d\n", decoder_rope_type));
             }
+            if (ctx_params.force_linear_pos && pos_type == MTMD_POS_TYPE_MROPE) {
+                LOG_INF("%s: force_linear_pos enabled, using linear positions with the mrope section layout\n", __func__);
+                pos_type = MTMD_POS_TYPE_LINEAR;
+            }
         }
 
         clip_context_params ctx_clip_params {
@@ -628,7 +844,7 @@ struct mtmd_context {
         ctx_v = res.ctx_v;
         ctx_a = res.ctx_a;
         ctx_gen_a = res.ctx_gen_a;
-        if (!ctx_v && !ctx_a) {
+        if (!ctx_v && !ctx_a && !ctx_gen_a) {
             throw std::runtime_error(string_format("Failed to load CLIP model from %s\n", mmproj_fname));
         }
 
@@ -645,7 +861,7 @@ struct mtmd_context {
 
         // since we already validate n_embd of vision and audio mmproj,
         // we can safely assume that they are the same
-        int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : ctx_a);
+        int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : (ctx_a ? ctx_a : ctx_gen_a));
         if (n_embd_text > 0 && n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
                 "mismatch between text model (n_embd = %d) and mmproj (n_embd = %d)\n"
@@ -733,7 +949,8 @@ struct mtmd_context {
                     tok_sli_img_start = {lookup_token("<slice>")};
                     tok_sli_img_end   = {lookup_token("</slice>")};
                     tok_row_end       = {lookup_token("\n")};
-                    tok_row_end_trail = false; // no trailing end-of-row token
+                    // MiniCPM-OCR's processor keeps the newline after the last slice row.
+                    tok_row_end_trail = clip_get_hparams(ctx_v)->minicpmv_slice_align_merge > 0;
                     ov_img_first      = true;
                     use_image_id      = true;
                     image_preproc     = std::make_unique<mtmd_image_preprocessor_minicpmv>(ctx_v);
@@ -1128,6 +1345,8 @@ struct mtmd_context {
             return clip_n_mmproj_embd(ctx_v);
         } else if (ctx_a) {
             return clip_n_mmproj_embd(ctx_a);
+        } else if (ctx_gen_a) {
+            return clip_n_mmproj_embd(ctx_gen_a);
         } else {
             throw std::runtime_error("no CLIP model loaded");
         }
@@ -1332,6 +1551,8 @@ struct mtmd_tokenizer {
 
     int32_t tokenize(mtmd_input_chunks * output) {
         cur.entries.clear();
+        int64_t text_us = 0, media_us = 0;
+        int n_text_calls = 0, n_media_calls = 0;
 
         // [QWEN_VIDEO] handle frame merging for models that support it (i.e. qwen-vl)
         int n_merge_frames = 1;
@@ -1351,12 +1572,18 @@ struct mtmd_tokenizer {
                     return 1;
                 }
                 auto bmps = merged_bitmaps[i_bm++];
+                const int64_t t_add = ggml_time_us();
                 int32_t res = add_media(bmps);
+                media_us += ggml_time_us() - t_add;
+                ++n_media_calls;
                 if (res != 0) {
                     return res;
                 }
             } else {
+                const int64_t t_add = ggml_time_us();
                 add_text(p.text, p.parse_special);
+                text_us += ggml_time_us() - t_add;
+                ++n_text_calls;
             }
         }
 
@@ -1392,6 +1619,11 @@ struct mtmd_tokenizer {
         }
 
         *output = std::move(cur);
+
+        if (getenv("PERF1112_PROF")) {
+            fprintf(stderr, "PERF1112 mtmd tokenize parts: text %.2f ms (%d), media %.2f ms (%d)\n",
+                    text_us / 1e3, n_text_calls, media_us / 1e3, n_media_calls);
+        }
 
         return 0;
     }
@@ -1447,6 +1679,10 @@ struct mtmd_tokenizer {
             // TODO @ngxson : this is quite hacky because preprocessor only support batch with one single element, that need to be fixed in the future (e.g. by changing the preprocessor interface always take single input)
 
             mtmd_image_preproc_out preproc_out;
+            const bool preproc_cache_on = ctx->img_preproc_cache.limit_entries > 0;
+            const bool prof = mtmd_prof_on();
+            size_t n_preproc_hits = 0;
+            const int64_t t_pre0 = prof ? ggml_time_us() : 0;
 
             for (const auto * bmp : bitmaps) {
                 // sanity check
@@ -1465,8 +1701,32 @@ struct mtmd_tokenizer {
                     bmp->is_placeholder());
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
+                std::string cache_key;
+                if (preproc_cache_on && !bmp->id.empty()) {
+                    char dims[64];
+                    snprintf(dims, sizeof(dims), ":%u:%u", bmp->nx, bmp->ny);
+                    cache_key = std::string("image-preproc:") + bmp->id + dims;
+                    auto cached = ctx->img_preproc_cache.get(cache_key);
+                    if (cached) {
+                        for (const auto & entry : cached->entries) {
+                            preproc_out.entries.push_back(entry);
+                        }
+                        if ((cached->grid_x > 0 && cached->grid_y > 0) || cached->has_overview()) {
+                            GGML_ASSERT(bitmaps.size() == 1);
+                            preproc_out.grid_x = cached->grid_x;
+                            preproc_out.grid_y = cached->grid_y;
+                            preproc_out.overview = cached->overview;
+                        }
+                        ++n_preproc_hits;
+                        continue;
+                    }
+                }
+
                 // preprocess image
                 mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                if (!cache_key.empty()) {
+                    ctx->img_preproc_cache.put(cache_key, tmp_preproc_out);
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -1482,6 +1742,10 @@ struct mtmd_tokenizer {
                     preproc_out.grid_y = tmp_preproc_out.grid_y;
                     preproc_out.overview = std::move(tmp_preproc_out.overview);
                 }
+            }
+            if (prof) {
+                fprintf(stderr, "mtmd prof: image preprocess total %.3f ms cache inputs=%zu hits=%zu\n",
+                        (ggml_time_us() - t_pre0) / 1e3, bitmaps.size(), n_preproc_hits);
             }
 
             LOG_DBG("%s: preproc_out has %zu entries, grid_x = %d, grid_y = %d, has_overview = %d\n",
@@ -1615,6 +1879,7 @@ struct mtmd_tokenizer {
                     image_tokens->nx = n_tokens;
                     image_tokens->ny = 1;
                 }
+                image_tokens->pool_spatial = bitmaps[0]->pool_spatial;
                 image_tokens->pos = ctx->pos_type;
                 // HunyuanVL wraps the image grid with BOI/EOI and adds one newline per row,
                 // and uses XD-RoPE (dim-3 = image index). Override the position type so that
@@ -1934,6 +2199,38 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
+// adaptive_avg_pool2d over the spatial grid of every temporal slice, matching
+// the reference implementation's post-ViT spatial pooling.
+static void mtmd_pool_embd(const float * in, float * out, int nz, int ny, int nx, int factor, int n_embd) {
+    const int ny_p = (ny + factor - 1) / factor;
+    const int nx_p = (nx + factor - 1) / factor;
+    for (int t = 0; t < nz; ++t) {
+        for (int oy = 0; oy < ny_p; ++oy) {
+            const int y0 = oy * ny / ny_p;
+            const int y1 = ((oy + 1) * ny + ny_p - 1) / ny_p;
+            for (int ox = 0; ox < nx_p; ++ox) {
+                const int x0 = ox * nx / nx_p;
+                const int x1 = ((ox + 1) * nx + nx_p - 1) / nx_p;
+                const int cnt = (y1 - y0) * (x1 - x0);
+                const float inv = 1.0f / (float) cnt;
+                float * ob = out + (((size_t)(t * ny_p + oy) * nx_p + ox) * n_embd);
+                std::fill(ob, ob + n_embd, 0.0f);
+                for (int y = y0; y < y1; ++y) {
+                    for (int x = x0; x < x1; ++x) {
+                        const float * ib = in + (((size_t)(t * ny + y) * nx + x) * n_embd);
+                        for (int d = 0; d < n_embd; ++d) {
+                            ob[d] += ib[d];
+                        }
+                    }
+                }
+                for (int d = 0; d < n_embd; ++d) {
+                    ob[d] *= inv;
+                }
+            }
+        }
+    }
+}
+
 static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
     clip_ctx * ctx_clip = ctx->ctx_v;
     if (!ctx_clip) {
@@ -1965,6 +2262,19 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
             offset += embd.size();
         }
         GGML_ASSERT(offset == out_embd.size());
+        return 0;
+    }
+
+    if (image_tokens->pool_spatial > 1 && image_tokens->pos == MTMD_POS_TYPE_LINEAR) {
+        const uint32_t n_tokens_full = image_tokens->n_tokens_full();
+        const uint32_t nz = image_tokens->n_slices();
+        std::vector<float> full((size_t) n_embd_out * n_tokens_full);
+        if (!clip_image_batch_encode(ctx_clip, ctx->n_threads, &image_tokens->batch_f32, full)) {
+            return 1;
+        }
+        GGML_ASSERT(out_embd.size() == (size_t) n_embd_out * n_tokens_out);
+        mtmd_pool_embd(full.data(), out_embd.data(), (int) nz, (int) image_tokens->ny,
+                       (int) image_tokens->nx, image_tokens->pool_spatial, n_embd_out);
         return 0;
     }
 
@@ -2220,6 +2530,42 @@ int32_t mtmd_gen_audio_process(mtmd_context * ctx, const struct mtmd_gen_inp * i
     }
 }
 
+int32_t mtmd_gen_audio_encode_codes(mtmd_context * ctx, const float * samples, size_t n_samples,
+                                    const int32_t ** out_codes, size_t * out_n_codes) {
+    if (!ctx->ctx_gen_a) {
+        LOG_ERR("%s: model does not support audio generation\n", __func__);
+        return 1;
+    }
+    std::vector<int32_t> codes;
+    if (!clip_qwen3tts_audio_encode_codes(ctx->ctx_gen_a, ctx->n_threads, samples, n_samples, codes)) {
+        LOG_ERR("%s: speech tokenizer encode failed\n", __func__);
+        return 1;
+    }
+    ctx->gen_out_codes = std::move(codes);
+    *out_codes   = ctx->gen_out_codes.data();
+    *out_n_codes = ctx->gen_out_codes.size();
+    return 0;
+}
+
+int32_t mtmd_gen_audio_codec_embd(mtmd_context * ctx, const int32_t * codes, size_t n_codes,
+                                  float * out_embd, size_t n_embd) {
+    if (!ctx->ctx_gen_a) {
+        LOG_ERR("%s: model does not support audio generation\n", __func__);
+        return 1;
+    }
+    if (n_embd != (size_t) clip_n_mmproj_embd(ctx->ctx_gen_a)) {
+        LOG_ERR("%s: embedding size mismatch\n", __func__);
+        return 1;
+    }
+    std::vector<float> embd;
+    if (!clip_qwen3tts_codec_embd(ctx->ctx_gen_a, codes, n_codes, embd)) {
+        LOG_ERR("%s: codec embedding lookup failed\n", __func__);
+        return 1;
+    }
+    memcpy(out_embd, embd.data(), embd.size() * sizeof(float));
+    return 0;
+}
+
 mtmd_batch * mtmd_batch_init(mtmd_context * ctx) {
     return new mtmd_batch(ctx);
 }
@@ -2267,6 +2613,99 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     return 3; // "cannot batch" error code
 }
 
+static int32_t mtmd_batch_encode_entries(
+        mtmd_context * ctx,
+        const std::vector<const mtmd_input_chunk *> & entries,
+        std::vector<float> & output_embd) {
+    const bool    prof = mtmd_prof_on();
+    const int64_t t_clone0 = prof ? ggml_time_us() : 0;
+    // represent the whole batch as one single chunk
+    mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(entries[0]));
+    if (batch_chunk->tokens_image) {
+        auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
+        // copy all entries from other chunks into the first chunk's batch_f32
+        // note: skip first entry because it's already in batch_chunk
+        for (size_t ic = 1; ic < entries.size(); ic++) {
+            auto & chunk = entries[ic];
+            GGML_ASSERT(chunk->tokens_image);
+            auto b1_f32 = chunk->tokens_image->batch_f32.clone();
+            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
+                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+            }
+        }
+    } else if (batch_chunk->tokens_audio) {
+        auto & b0_f32 = batch_chunk->tokens_audio->batch_f32;
+        // copy all entries from other chunks into the first chunk's batch_f32
+        // note: skip first entry because it's already in batch_chunk
+        for (size_t ic = 1; ic < entries.size(); ic++) {
+            auto & chunk = entries[ic];
+            GGML_ASSERT(chunk->tokens_audio);
+            auto b1_f32 = chunk->tokens_audio->batch_f32.clone();
+            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
+                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+            }
+        }
+    } else {
+        LOG_ERR("%s: unsupported chunk type\n", __func__);
+        return 1;
+    }
+
+    const int64_t t_clone1 = prof ? ggml_time_us() : 0;
+    LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
+            __func__, entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    const int32_t ret = mtmd_encode_chunk_impl(ctx, batch_chunk.get(), output_embd);
+    if (prof) {
+        const int64_t t_end = ggml_time_us();
+        fprintf(stderr, "mtmd prof: batch clone %.3f ms encode %.3f ms (%zu entries)\n",
+                (t_clone1 - t_clone0) / 1e3, (t_end - t_clone1) / 1e3, entries.size());
+    }
+    return ret;
+}
+
+static uint64_t mtmd_hash_bytes(uint64_t hash, const void * data, size_t size) {
+    // FNV-1a: the id alone is not unique for models that split one image into several chunks (llava-uhd and similar),
+    // so mix the actual preprocessed pixels into the key to avoid serving a sibling tile's embedding.
+    // Process eight bytes per round; the pixel buffers are large and a byte loop costs milliseconds per chunk.
+    const unsigned char * bytes = static_cast<const unsigned char *>(data);
+    while (size >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, bytes, sizeof(word));
+        hash ^= word;
+        hash *= 1099511628211ULL;
+        bytes += sizeof(word);
+        size  -= sizeof(word);
+    }
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static std::string mtmd_chunk_cache_key(const mtmd_input_chunk * chunk) {
+    if (chunk == nullptr || chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+        return {};
+    }
+    const char * id = mtmd_input_chunk_get_id(chunk);
+    if (id == nullptr || id[0] == '\0') {
+        return {};
+    }
+    uint64_t hash = 1469598103934665603ULL;
+    for (const auto & entry : chunk->tokens_image->batch_f32.entries) {
+        if (entry.is_placeholder()) {
+            return {};
+        }
+        const auto size = entry.get_size();
+        hash = mtmd_hash_bytes(hash, &size, sizeof(size));
+        const auto & buf = entry.get_ro_buf();
+        hash = mtmd_hash_bytes(hash, buf.data(), buf.size() * sizeof(float));
+    }
+    char suffix[32];
+    snprintf(suffix, sizeof(suffix), ":%zu:%016llx", mtmd_input_chunk_get_n_tokens(chunk),
+             (unsigned long long) hash);
+    return std::string("image:") + id + suffix;
+}
+
 static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     if (batch->entries.empty()) {
         LOG_ERR("%s: batch is empty\n", __func__);
@@ -2279,44 +2718,110 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         }
     }
 
-    // represent the whole batch as one single chunk
-    mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
-    if (batch_chunk->tokens_image) {
-        auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
-        // copy all entries from other chunks into the first chunk's batch_f32
-        // note: skip first entry because it's already in batch_chunk
-        for (size_t ic = 1; ic < batch->entries.size(); ic++) {
-            auto & chunk = batch->entries[ic];
-            GGML_ASSERT(chunk->tokens_image);
-            auto b1_f32 = chunk->tokens_image->batch_f32.clone();
-            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
-                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+    static const bool perf = getenv("PERF1112_PROF") != nullptr;
+    const bool prof = mtmd_prof_on();
+    const int64_t t_start = perf ? ggml_time_us() : 0;
+    const int64_t t_lookup0 = prof ? ggml_time_us() : 0;
+    const size_t n_embd = batch->ctx->n_embd_out();
+    const size_t n_entries = batch->entries.size();
+    std::vector<std::shared_ptr<std::vector<float>>> cached(n_entries);
+    std::vector<std::string> cache_keys(n_entries);
+    std::vector<const mtmd_input_chunk *> to_encode;
+    size_t n_hit_chunks = 0;
+    size_t n_hit_tokens = 0;
+    size_t n_tokens_total = 0;
+    const bool cache_on = batch->ctx->embd_cache.limit_bytes > 0;
+
+    for (size_t i = 0; i < n_entries; ++i) {
+        const auto * chunk = batch->entries[i];
+        const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+        n_tokens_total += n_tokens;
+        if (cache_on) {
+            // The key walks the image pixels; compute it once and reuse it for the put below.
+            cache_keys[i] = mtmd_chunk_cache_key(chunk);
+            cached[i] = batch->ctx->embd_cache.get(cache_keys[i]);
+            if (cached[i] && cached[i]->size() != n_tokens * n_embd) {
+                cached[i].reset();
             }
         }
-    } else if (batch_chunk->tokens_audio) {
-        auto & b0_f32 = batch_chunk->tokens_audio->batch_f32;
-        // copy all entries from other chunks into the first chunk's batch_f32
-        // note: skip first entry because it's already in batch_chunk
-        for (size_t ic = 1; ic < batch->entries.size(); ic++) {
-            auto & chunk = batch->entries[ic];
-            GGML_ASSERT(chunk->tokens_audio);
-            auto b1_f32 = chunk->tokens_audio->batch_f32.clone();
-            for (size_t i = 0; i < b1_f32.entries.size(); i++) {
-                b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
-            }
+        if (cached[i]) {
+            ++n_hit_chunks;
+            n_hit_tokens += n_tokens;
+        } else {
+            to_encode.push_back(chunk);
         }
-    } else {
-        LOG_ERR("%s: unsupported chunk type\n", __func__);
-        return 1;
+    }
+    if (prof) {
+        fprintf(stderr, "mtmd prof: cache key lookup %.3f ms (chunks=%zu hits=%zu)\n",
+                (ggml_time_us() - t_lookup0) / 1e3, n_entries, n_hit_chunks);
     }
 
-    LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
-            __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
-    int32_t res = mtmd_encode_chunk_impl(
-        batch->ctx,
-        batch_chunk.get(),
-        batch->output_embd);
-    return res;
+    static const bool cache_check = getenv("LLAMA_MTMD_EMBED_CACHE_CHECK") != nullptr;
+    if (cache_check && to_encode.empty()) {
+        std::vector<float> fresh;
+        if (mtmd_batch_encode_entries(batch->ctx, batch->entries, fresh) != 0) {
+            return 1;
+        }
+        double max_abs = 0.0;
+        double max_rel = 0.0;
+        size_t offset = 0;
+        for (size_t i = 0; i < n_entries; ++i) {
+            const size_t n_floats = mtmd_input_chunk_get_n_tokens(batch->entries[i]) * n_embd;
+            for (size_t j = 0; j < n_floats; ++j) {
+                const double a = cached[i]->data()[j];
+                const double b = fresh[offset + j];
+                const double diff = std::abs(a - b);
+                max_abs = std::max(max_abs, diff);
+                max_rel = std::max(max_rel, diff / std::max(1e-12, std::abs(b)));
+            }
+            offset += n_floats;
+        }
+        fprintf(stderr, "PERF1112 mtmd-cache-check: chunks=%zu max_abs=%.9g max_rel=%.9g\n",
+                n_entries, max_abs, max_rel);
+    }
+
+    std::vector<float> encoded;
+    int32_t res = 0;
+    if (!to_encode.empty()) {
+        res = mtmd_batch_encode_entries(batch->ctx, to_encode, encoded);
+        if (res != 0) {
+            return res;
+        }
+    }
+
+    const int64_t t_out0 = prof ? ggml_time_us() : 0;
+    batch->output_embd.resize(n_tokens_total * n_embd);
+    size_t out_offset = 0;
+    size_t enc_offset = 0;
+    for (size_t i = 0; i < n_entries; ++i) {
+        const auto * chunk = batch->entries[i];
+        const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+        const size_t n_floats = n_tokens * n_embd;
+        if (cached[i]) {
+            std::copy(cached[i]->begin(), cached[i]->end(), batch->output_embd.begin() + out_offset);
+        } else {
+            std::copy(encoded.begin() + enc_offset, encoded.begin() + enc_offset + n_floats,
+                      batch->output_embd.begin() + out_offset);
+            if (cache_on) {
+                batch->ctx->embd_cache.put(cache_keys[i], encoded.data() + enc_offset, n_floats);
+            }
+            enc_offset += n_floats;
+        }
+        out_offset += n_floats;
+    }
+    if (prof) {
+        fprintf(stderr, "mtmd prof: output gather/cache put %.3f ms (%zu tokens)\n",
+                (ggml_time_us() - t_out0) / 1e3, n_tokens_total);
+    }
+
+    if (perf) {
+        const size_t n_cached = batch->ctx->embd_cache.used_bytes;
+        fprintf(stderr, "PERF1112 mtmd-batch: chunks=%zu hit=%zu hit_tokens=%zu encode_chunks=%zu "
+                "took=%.2f ms cache=%.1f MiB\n",
+                n_entries, n_hit_chunks, n_hit_tokens, to_encode.size(),
+                (ggml_time_us() - t_start) / 1e3, n_cached / (1024.0 * 1024.0));
+    }
+    return 0;
 }
 
 int32_t mtmd_batch_encode(mtmd_batch * batch) {
@@ -2371,7 +2876,7 @@ bool mtmd_decode_use_non_causal(const mtmd_context * ctx, const mtmd_input_chunk
 }
 
 bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
-    return ctx->pos_type == MTMD_POS_TYPE_MROPE;
+    return ctx->pos_type == MTMD_POS_TYPE_MROPE || ctx->pos_type == MTMD_POS_TYPE_LINEAR;
 }
 
 bool mtmd_support_vision(const mtmd_context * ctx) {
@@ -2456,6 +2961,24 @@ void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
 
 void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {
     bitmap->mergeable = mergeable;
+}
+
+void mtmd_bitmap_set_pool_spatial(mtmd_bitmap * bitmap, int pool_spatial) {
+    bitmap->pool_spatial = pool_spatial > 1 ? pool_spatial : 1;
+}
+
+mtmd_bitmap * mtmd_bitmap_cache_get(const mtmd_context * ctx, const char * id) {
+    if (ctx == nullptr || id == nullptr || id[0] == '\0') {
+        return nullptr;
+    }
+    return ctx->img_bitmap_cache.get(id);
+}
+
+void mtmd_bitmap_cache_put(const mtmd_context * ctx, const char * id, const mtmd_bitmap * bitmap) {
+    if (ctx == nullptr || id == nullptr || id[0] == '\0' || bitmap == nullptr || bitmap->is_audio) {
+        return;
+    }
+    ctx->img_bitmap_cache.put(id, *bitmap);
 }
 
 mtmd_bitmap * mtmd_bitmap_init_lazy(const mtmd_context * ctx,
@@ -2719,6 +3242,13 @@ mtmd_decoder_pos mtmd_image_tokens_get_decoder_pos(const mtmd_image_tokens * ima
                 pos.y = pos_0 + (i / image_tokens->nx);
                 pos.z = 0; // unused for now
             } break;
+        case MTMD_POS_TYPE_LINEAR:
+            {
+                pos.t = pos_0 + i;
+                pos.x = pos_0 + i;
+                pos.y = pos_0 + i;
+                pos.z = pos_0 + i;
+            } break;
         case MTMD_POS_TYPE_NORMAL:
             {
                 pos.t = pos_0 + i;
@@ -2776,6 +3306,8 @@ llama_pos mtmd_image_tokens_get_n_pos(const mtmd_image_tokens * image_tokens) {
     switch (image_tokens->pos) {
         case MTMD_POS_TYPE_MROPE:
             return std::max(image_tokens->nx, image_tokens->ny);
+        case MTMD_POS_TYPE_LINEAR:
+            return image_tokens->n_tokens();
         case MTMD_POS_TYPE_NORMAL:
             return image_tokens->n_tokens();
         case MTMD_POS_TYPE_HUNYUANVL:

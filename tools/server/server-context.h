@@ -21,9 +21,12 @@ struct server_context_meta {
     std::string model_path;
     std::vector<std::string> model_output_modalities; // output modalities for GET /models
     bool has_mtmd;
+    bool has_forced_aligner;
     bool has_inp_image;
     bool has_inp_audio;
     bool has_inp_video;
+    int  tts_gen_audio_type; // mtmd_gen_audio_type
+    std::string tts_model_type;
     json json_ui_settings;
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;
@@ -82,6 +85,24 @@ static server_state server_state_from_str(const std::string & str) {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+struct server_voxcpm2_request {
+    std::string          input;
+    std::vector<uint8_t> ref_audio;
+    std::string          ref_text;
+    int                  max_steps   = 200;
+    int                  timesteps   = 10;
+    float                cfg_value   = 2.0f;
+    float                temperature = 1.0f;
+    uint32_t             seed        = 42;
+};
+
+struct server_voxcpm2_result {
+    std::vector<float> pcm;
+    int                sample_rate = 48000;
+    int                n_steps     = 0;
+    double             t_gen_s     = 0.0;
+};
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 
@@ -108,6 +129,14 @@ struct server_context {
     // get server metadata (read-only), can only be called after load_model()
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
+
+    // VoxCPM2 TTS is enabled when --voxcpm2-acoustic is set at load time.
+    bool voxcpm2_available() const;
+    bool voxcpm2_synthesize_stream(const server_voxcpm2_request & request,
+                                   const std::function<bool(const std::vector<float> &, bool)> & on_chunk,
+                                   std::string & error);
+    bool voxcpm2_synthesize(const server_voxcpm2_request & request,
+                            server_voxcpm2_result & result, std::string & error);
 
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
@@ -144,6 +173,8 @@ struct server_routes {
     server_http_context::handler_t post_responses_oai;
     server_http_context::handler_t post_responses_tok_oai;
     server_http_context::handler_t post_transcriptions_oai;
+    server_http_context::handler_t post_audio_speech;
+    server_http_context::handler_t post_audio_alignments;
     server_http_context::handler_t post_anthropic_messages;
     server_http_context::handler_t post_anthropic_count_tokens;
     server_http_context::handler_t post_apply_template;
@@ -167,7 +198,11 @@ private:
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session = {});
+            const common_chat_session & chat_session = {},
+            int64_t perf_http_us = 0,
+            int64_t perf_template_us = 0,
+            const std::vector<bool> * mergeable = nullptr,
+            const std::vector<int> * pool_spatial = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

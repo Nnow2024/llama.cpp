@@ -266,8 +266,9 @@ struct clip_graph_qwen3tts_spkenc : clip_graph {
 };
 
 struct clip_graph_qwen3tts_gen : clip_graph {
-    clip_graph_qwen3tts_gen(clip_ctx * ctx, const clip_image_f32 & img, clip_gen_process_type gen_process, int top_k, float top_p)
-        : clip_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p) {}
+    clip_graph_qwen3tts_gen(clip_ctx * ctx, const clip_image_f32 & img, clip_gen_process_type gen_process, int top_k, float top_p,
+                            int n_wav_frames)
+        : clip_graph(ctx, img), gen_process(gen_process), top_k(top_k), top_p(top_p), n_wav_frames(n_wav_frames) {}
     ggml_cgraph * build() override;
 
     // which sub-graph build() constructs, fixed at graph-build time
@@ -276,6 +277,9 @@ struct clip_graph_qwen3tts_gen : clip_graph {
     // sampling params, fixed at graph-build time (GEN_CODE only)
     int   top_k;
     float top_p;
+
+    // GEN_WAV: frames per batch, fixed at graph-build time (clip_qwen3tts_wav_frames)
+    int n_wav_frames;
 
     //
     // code_gen: backbone hidden state + sampled code0 -> 16 RVQ codes
@@ -349,6 +353,18 @@ struct clip_graph_qwen3tts_gen : clip_graph {
         // inp_codes [1, n_codes] I32 -> this frame's audio samples [n_samples] F32, clamped to [-1, 1]
         ggml_tensor * decode(ggml_tensor * inp_codes) const;
     };
+};
+
+// qwen3tts 12 Hz speech tokenizer encoder: raw 24 kHz PCM -> 16 RVQ codes per frame
+struct clip_graph_qwen3tts_enc : clip_graph {
+    clip_graph_qwen3tts_enc(clip_ctx * ctx, const clip_image_f32 & img) : clip_graph(ctx, img) {}
+    ggml_cgraph * build() override;
+
+    ggml_tensor * conv1d_causal(ggml_tensor * x, ggml_tensor * w, ggml_tensor * b,
+            int stride, int dilation, bool replicate) const;
+    ggml_tensor * resnet_block(ggml_tensor * x, const clip_qwen3tts_enc::resnet & block) const;
+    ggml_tensor * quantize_rvq(ggml_tensor * x, ggml_tensor * in_proj,
+            const std::vector<ggml_tensor *> & codebooks);
 };
 
 //

@@ -297,6 +297,8 @@ struct common_params_sampling {
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
     bool backend_sampling = false;
+    // the AXERA fused lm_head.topk path (a draft context's sampler keeps the full logits: it has its own head)
+    bool npu_sampling = true;
 
     // print the parameters into a string
     std::string print() const;
@@ -607,6 +609,7 @@ struct common_params {
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;
+    bool mmproj_linear_pos = false;
     int mtmd_batch_max_tokens = 1024;
 
     // for video input
@@ -641,6 +644,7 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t cache_disk_mib      = 32768; // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.; requires --slot-save-path
 
     std::string public_path   = "";                                                                         // NOLINT
     std::string api_prefix    = "";                                                                         // NOLINT
@@ -764,8 +768,13 @@ struct common_params {
     bool no_alloc = false; // Don't allocate model buffers
 
     // TTS params
-    std::string tts_lang = "";
+    std::string tts_lang         = "";
+    std::string tts_speaker      = "";
+    std::string tts_instruct     = "";
     std::string tts_speaker_file = "";
+    std::string tts_ref_text     = "";
+    std::string voxcpm2_base_lm  = "";
+    std::string voxcpm2_acoustic = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
 };

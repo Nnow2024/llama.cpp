@@ -1660,6 +1660,9 @@ class TextModel(ModelBase):
             elif rope_type == "dynamic":
                 # HunYuan, handled in model class
                 pass
+            elif rope_type == "default":
+                # plain RoPE: no scaling metadata is needed
+                pass
             elif rope_type.lower() == "llama3":
                 # Handled in generate_extra_tensors
                 pass
@@ -2121,6 +2124,10 @@ class TextModel(ModelBase):
         if chkhsh == "a9af07a84191f55098b248ae6f3dfe9e32d3190bebe8eafd91c1ddec9bc3449f":
             # ref: https://huggingface.co/IFM/K2-Horizon-36B
             res = "k2-horizon"
+
+        if chkhsh == "51447ac49e5bc244d9e249baff15cafa378c4e0ef1e6ecb056fcf384dbb68034":
+            # Fun-CosyVoice3: Qwen2 BPE plus the model-specific special-token table
+            res = "qwen2"
 
         if res is None:
             logger.warning("\n")

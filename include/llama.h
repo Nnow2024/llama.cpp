@@ -158,6 +158,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_NVFP4         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_MXFP8         = 42, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -931,7 +932,15 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// The backend may finish writing its part of the state after the call returns (a backend that keeps the KV cache in
+// device memory copies it out in the background, ahead of whatever overwrites it). The destination must stay valid
+// and unread until llama_state_seq_flush() returns.
+#define LLAMA_STATE_SEQ_FLAGS_DEFERRED 4
+
     typedef uint32_t llama_state_seq_flags;
+
+    // Every state gotten with LLAMA_STATE_SEQ_FLAGS_DEFERRED is complete when this returns. Thread-safe.
+    LLAMA_API void llama_state_seq_flush(struct llama_context * ctx);
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
             struct llama_context * ctx,
@@ -1003,6 +1012,10 @@ extern "C" {
     //    2 - aborted     (processed ubatches will remain in the context's memory)
     //   -1 - invalid input batch
     // < -1 - fatal error (processed ubatches will remain in the context's memory)
+    // llama_decode() returns this when an adapter's private sequence state has no restart point for the batch. The
+    // caller can discard the slot's cached prompt and evaluate the whole prompt again.
+    #define LLAMA_DECODE_RET_SEQ_MISS (-4)
+
     LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,
               struct llama_batch   batch);
@@ -1124,6 +1137,13 @@ extern "C" {
     DEPRECATED(LLAMA_API void llama_set_warmup(struct llama_context * ctx, bool warmup),
             "user code should do warmup runs manually [TAG_LLAMA_GRAPH_NO_WARMUP]");
 
+    // Mark the next batch as a dummy warm-up batch: the model does not need the state it leaves behind.
+    LLAMA_API void llama_set_dummy_batch(struct llama_context * ctx, bool dummy);
+
+    // Enable or disable building the next single-token decode graph at the end of a multi-token batch.
+    // Speculative decoding disables it because its next batch is another verification, not a decode.
+    LLAMA_API void llama_set_prebuild_decode(struct llama_context * ctx, bool enabled);
+
     // Set abort callback
     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
 
@@ -1145,6 +1165,9 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+
+    // The logits row for the ith token of the last batch. This is the index the output head used.
+    LLAMA_API int32_t llama_get_output_row_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

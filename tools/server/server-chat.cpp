@@ -232,25 +232,33 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                 exists_and_is_string(item, "type") &&
                 item.at("type") == "reasoning") {
                 // #responses_create-input-input_item_list-item-reasoning
+                // OpenAI clients may send only a summary, or no visible reasoning at all.
+                // Encrypted reasoning must not make replay fail because the server cannot decrypt it.
+                std::string reasoning_text;
+                for (const char * key : {"content", "summary"}) {
+                    if (!exists_and_is_array(item, key)) {
+                        continue;
+                    }
+                    for (const json & part : item.at(key)) {
+                        reasoning_text += json_value(part, "text", std::string());
+                    }
+                    if (!reasoning_text.empty()) {
+                        break;
+                    }
+                }
 
-                if (!exists_and_is_array(item, "content")) {
-                    throw std::invalid_argument("item['content'] is not an array");
-                }
-                if (item.at("content").empty()) {
-                    throw std::invalid_argument("item['content'] is empty");
-                }
-                if (!exists_and_is_string(item.at("content")[0], "text")) {
-                    throw std::invalid_argument("item['content']['text'] is not a string");
+                if (reasoning_text.empty()) {
+                    continue;
                 }
 
                 if (merge_prev) {
                     auto & prev_msg = chatcmpl_messages.back();
-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
+                    prev_msg["reasoning_content"] = reasoning_text;
                 } else {
                     chatcmpl_messages.push_back(json {
                         {"role", "assistant"},
                         {"content", json::array()},
-                        {"reasoning_content", item.at("content")[0].at("text")},
+                        {"reasoning_content", reasoning_text},
                     });
                 }
             } else {
@@ -572,7 +580,15 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
             if (type == "auto") {
                 oai_body["tool_choice"] = "auto";
             } else if (type == "any" || type == "tool") {
-                oai_body["tool_choice"] = "required";
+                std::string name = json_value(tc, "name", std::string());
+                if (!name.empty()) {
+                    oai_body["tool_choice"] = json {
+                        {"type", "function"},
+                        {"function", json {{"name", name}}},
+                    };
+                } else {
+                    oai_body["tool_choice"] = "required";
+                }
             }
         }
     }
@@ -667,8 +683,8 @@ json convert_transcriptions_to_chatcmpl(
     std::string prompt          = json_value(inp_body, "prompt", std::string());
     std::string language        = json_value(inp_body, "language", std::string());
     std::string response_format = json_value(inp_body, "response_format", std::string("json"));
-    if (response_format != "json") {
-        throw std::invalid_argument("Only 'json' response_format is supported for transcription");
+    if (response_format != "json" && response_format != "text") {
+        throw std::invalid_argument("Only 'json' and 'text' response_format are supported for transcription");
     }
     const common_chat_prompt_preset preset = common_chat_get_asr_prompt(tmpls);
     if (prompt.empty()) {
@@ -687,6 +703,8 @@ json convert_transcriptions_to_chatcmpl(
 
     json chatcmpl_body = inp_body; // copy all fields
     chatcmpl_body["messages"] = messages;
+    chatcmpl_body["__transcription_response_format"] = response_format;
+    chatcmpl_body.erase("response_format");
 
     // because input from form-data, everything is string, we need to correct the types here
     std::string stream = json_value(inp_body, "stream", std::string("false"));

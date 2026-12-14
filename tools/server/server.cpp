@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
 #include <exception>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -23,14 +24,22 @@
 #endif
 
 static std::function<void(int)> shutdown_handler;
-static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+static std::atomic<int> n_interrupts{0};
 
 static inline void signal_handler(int signal) {
-    if (is_terminating.test_and_set()) {
-        // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
-        // this is for better developer experience, we can remove when the server is stable enough
-        fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+    const int n = ++n_interrupts;
+    if (n == 2) {
+        // exit() here runs the static destructors on top of whatever the interrupted thread holds: a backend that is
+        // in the middle of a graph (an NPU call holding its lock) then waits on itself forever. The first interrupt
+        // already stops the server after the batch in progress, so the second one only says so.
+        fprintf(stderr, "Received second interrupt: the server stops after the batch in progress "
+                        "(interrupt once more to exit at once, without cleanup).\n");
+        return;
+    }
+    if (n > 2) {
+        // in case it hangs, a third interrupt still terminates the server, without running any destructors
+        fprintf(stderr, "Received third interrupt, terminating immediately.\n");
+        std::_Exit(1);
     }
 
     shutdown_handler(signal);
@@ -232,6 +241,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         routes.post_control                = models_routes->proxy_post;
         routes.post_responses_oai          = models_routes->proxy_post;
         routes.post_transcriptions_oai     = models_routes->proxy_post;
+        routes.post_audio_speech           = models_routes->proxy_post;
         routes.post_anthropic_messages     = models_routes->proxy_post;
         routes.post_anthropic_count_tokens = models_routes->proxy_post;
         routes.post_infill                 = models_routes->proxy_post;
@@ -277,6 +287,10 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
     ctx_http.post("/responses",                ex_wrapper(routes.post_responses_oai));
     ctx_http.post("/v1/audio/transcriptions",  ex_wrapper(routes.post_transcriptions_oai));
     ctx_http.post("/audio/transcriptions",     ex_wrapper(routes.post_transcriptions_oai));
+    ctx_http.post("/v1/audio/alignments",      ex_wrapper(routes.post_audio_alignments));
+    ctx_http.post("/audio/alignments",         ex_wrapper(routes.post_audio_alignments));
+    ctx_http.post("/v1/audio/speech",          ex_wrapper(routes.post_audio_speech));
+    ctx_http.post("/audio/speech",             ex_wrapper(routes.post_audio_speech));
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
     ctx_http.post("/embedding",                ex_wrapper(routes.post_embeddings)); // legacy

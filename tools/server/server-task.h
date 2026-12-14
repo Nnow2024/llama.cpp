@@ -7,6 +7,12 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -14,6 +20,8 @@
 
 enum server_task_type {
     SERVER_TASK_TYPE_COMPLETION,
+    SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_FORCED_ALIGN,
     SERVER_TASK_TYPE_EMBEDDING,
     SERVER_TASK_TYPE_RERANK,
     SERVER_TASK_TYPE_DECISION,
@@ -124,7 +132,16 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
+    // ASR streams start with "language <language><asr_text>"; buffer just enough
+    // text to decide whether that marker is present before forwarding deltas.
+    bool        asr_prefix_resolved = false;
+    std::string asr_prefix_buffer;
+    std::string asr_language;
+
     task_result_state(common_chat_session session = {});
+
+    std::string filter_asr_delta(const std::string & delta);
+    std::string flush_asr_prefix();
 
     // parse partial tool calls and update the internal state
     common_chat_msg update_chat_msg(
@@ -136,6 +153,12 @@ struct task_result_state {
 
 struct server_task {
     int id = -1; // to be filled by server_queue
+
+    // PERF1112_PROF=1: request timestamps (us) used only by the server-side timeline log. Zero when not set.
+    int64_t perf_http_us      = 0; // the HTTP handler received the request
+    int64_t perf_template_us  = 0; // the chat template / body conversion finished
+    int64_t perf_tokenized_us = 0; // the prompt was tokenized and queued
+    int64_t perf_cache_us     = 0; // time spent saving/loading the prompt cache in get_available_slot()
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
@@ -155,6 +178,37 @@ struct server_task {
     // used by SERVER_TASK_TYPE_INFERENCE
     task_params   params;
     server_tokens tokens;
+
+    // used by SERVER_TASK_TYPE_TTS
+    struct tts_params {
+        std::string prompt;
+        std::string voice;
+        std::string instructions;
+        std::string language;
+        std::string ref_text;
+        raw_buffer  ref_audio;
+        bool        has_ref_audio = false;
+        bool        cosyvoice3 = false;
+        std::string response_format = "wav";
+
+        bool     top_k_set = false;
+        int32_t  top_k = 0;
+        bool     top_p_set = false;
+        float    top_p = 0.0f;
+        bool     seed_set = false;
+        uint32_t seed = LLAMA_DEFAULT_SEED;
+        int32_t  max_frames = 512;
+    };
+    tts_params tts;
+
+    struct forced_align_params {
+        std::string transcript;
+        std::string language = "English";
+        int32_t     segment_ms = 80;
+        raw_buffer  audio;
+        std::string response_format = "json";
+    };
+    forced_align_params forced_align;
 
     // only used by CLI, this allow tokenizing CLI inputs on server side
     // we need this because mtmd_context and vocab are not accessible outside of server_context
@@ -395,6 +449,7 @@ struct server_task_result_cmpl_final : server_task_result {
     std::string        oaicompat_model;
     std::string        oaicompat_cmpl_id;
     common_chat_msg    oaicompat_msg; // to be populated by update()
+    std::string        asr_language;
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
@@ -412,7 +467,13 @@ struct server_task_result_cmpl_final : server_task_result {
 
     virtual void update(task_result_state & state) override {
         is_updated = true;
-        oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        common_chat_input added = content;
+        if (stream && res_type == TASK_RESPONSE_TYPE_OAI_ASR) {
+            added.text = state.flush_asr_prefix();
+            added.tokens.assign(added.text.size(), LLAMA_TOKEN_NULL);
+        }
+        oaicompat_msg = state.update_chat_msg(added, false, oaicompat_msg_diffs);
+        asr_language = state.asr_language;
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
@@ -512,6 +573,29 @@ struct server_task_result_embd : server_task_result {
     json to_json_non_oaicompat();
 
     json to_json_oaicompat();
+};
+
+struct server_task_result_tts : server_task_result {
+    raw_buffer  data;
+    std::string content_type;
+    int32_t     n_frames = 0;
+    int32_t     sample_rate = 0;
+    int64_t     n_samples = 0;
+    double      t_prompt_s = 0.0;
+    double      t_gen_s = 0.0;
+    double      t_vocoder_s = 0.0;
+    double      t_total_s = 0.0;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_align : server_task_result {
+    std::string data;
+    int32_t     input_tokens = 0;
+    int32_t     audio_tokens = 0;
+    double      t_forward_s = 0.0;
+
+    virtual json to_json() override;
 };
 
 struct server_task_result_rerank : server_task_result {
@@ -644,51 +728,172 @@ struct server_prompt {
 struct server_prompt_data {
     std::vector<uint8_t> main;
     std::vector<uint8_t> drft;
+    std::list<common_prompt_checkpoint> checkpoints;
 
+    // disk-only tier: the state is a range of the mapped cache file instead of main / drft, so saving or restoring
+    // a prompt never holds a second copy of it in host memory
+    void *      map           = nullptr;
+    size_t      map_size      = 0;
+    uint8_t *   map_main      = nullptr;
+    uint8_t *   map_drft      = nullptr;
+    size_t      map_main_size = 0;
+    size_t      map_drft_size = 0;
+    std::string map_tmp;  // a file still being written (store_disk() gives it its final name)
+    // the state was gotten with LLAMA_STATE_SEQ_FLAGS_DEFERRED: finish() calls it
+    std::function<void()> flush;
+    // checkpoint payloads the mapping has yet to receive (the slot gave them up; the cache thread copies them)
+    struct map_payload {
+        std::vector<uint8_t> bytes;
+        uint8_t *            dst = nullptr;
+    };
+    std::vector<map_payload> map_pending;
+    std::mutex               map_mutex;
+    // the mapping is complete on return (any thread); call before it is named or unmapped
+    void finish();
+    // only the checkpoint payloads (the deferred backend part stays on its way)
+    void finish_payloads();
+
+    server_prompt_data() = default;
+    server_prompt_data(const server_prompt_data &) = delete;
+    server_prompt_data & operator=(const server_prompt_data &) = delete;
+    ~server_prompt_data();
+
+    uint8_t * main_data() { return map ? map_main : main.data(); }
+    uint8_t * drft_data() { return map ? map_drft : drft.data(); }
+    size_t    main_size() const { return map ? map_main_size : main.size(); }
+    size_t    drft_size() const { return map ? map_drft_size : drft.size(); }
+
+    // host memory held
     size_t size() const {
-        return main.size() + drft.size();
-    }
-};
-
-struct server_prompt_cache_state {
-    server_prompt prompt;
-    server_prompt_data data;
-
-    size_t size() const {
-        size_t res = data.size();
-
-        for (const auto & ckpt : prompt.checkpoints) {
+        size_t res = main.size() + drft.size();
+        for (const auto & ckpt : checkpoints) {
             res += ckpt.size();
         }
-
         return res;
     }
 };
 
+struct server_prompt_cache_state {
+    uint64_t id = 0;
+    server_prompt prompt;
+    std::shared_ptr<server_prompt_data> data;
+
+    // disk tier: file name (inside the cache directory), current/estimated file size and write completion
+    std::string file;
+    size_t file_size = 0;
+    bool disk_ready = false;
+    bool keep_ram = false;
+
+    size_t size() const {
+        return data ? data->size() : 0;
+    }
+};
+
+struct server_prompt_cache_identity {
+    std::string model_path;
+    uint64_t    model_size     = 0;
+    std::string mmproj_path;
+    uint64_t    mmproj_size    = 0;
+    int32_t     n_ctx          = 0;
+    std::string kernel_manifest_md5;
+    bool        has_draft      = false;
+};
+
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(
+            int32_t limit_size_mib,
+            size_t limit_tokens,
+            const std::string & disk_path = "",
+            int32_t limit_disk_mib = 0,
+            bool has_mtmd = false,
+            const server_prompt_cache_identity & identity = {}) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->limit_disk   = 1024ull*1024ull*(limit_disk_mib < 0 ? 0 : limit_disk_mib);
+        this->ram_enabled  = limit_size_mib != 0;
+        this->has_mtmd     = has_mtmd;
+        this->identity     = identity;
+
+        if (!disk_path.empty() && limit_disk_mib != 0) {
+            init_disk(disk_path);
+        }
     }
 
-    std::list<server_prompt_cache_state> states;
+    ~server_prompt_cache();
+
+    std::list<std::shared_ptr<server_prompt_cache_state>> states;
 
     // in bytes, 0 = no limit
     size_t limit_size = 0;
 
+    // in bytes, 0 = no limit
+    size_t limit_disk = 0;
+
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // whether the RAM tier and disk tier are active
+    bool ram_enabled = false;
+
+    bool disk_enabled() const { return !disk_dir.empty(); }
+
     size_t size() const;
+
+    size_t disk_size() const;
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_state * alloc(server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+
+    bool store_disk(const server_prompt_cache_state & state);
 
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+    // every state still being written is in its file on return (before the context goes away)
+    void finish_disk();
+
+private:
+    struct job {
+        enum type {
+            SAVE,
+            COMMIT,  // a state written into its mapped file: wait for the deferred part, then name the file
+            REMOVE,
+        } type;
+
+        uint64_t id = 0;
+        std::string filepath;
+        std::shared_ptr<server_prompt_data> data;
+    };
+
+    void init_disk(const std::string & disk_path);
+    void load_index();
+    void write_index() const;
+    void remove_state(std::list<std::shared_ptr<server_prompt_cache_state>>::iterator it);
+    void enqueue(job && j);
+    void worker_loop();
+    bool save_file(const job & j) const;
+    bool commit_locked(std::list<std::shared_ptr<server_prompt_cache_state>>::iterator it);
+
+    size_t size_locked() const;
+    size_t disk_size_locked() const;
+    size_t n_tokens_locked() const;
+
+    std::string disk_dir;
+    std::string disk_index;
+    bool has_mtmd = false;
+    uint64_t next_id = 0;
+    server_prompt_cache_identity identity;
+
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<job> jobs;
+    std::thread worker;
+    bool stop = false;
 };
+
+std::string server_file_md5(const std::string & path);
 
 // used exclusively by router mode
 struct server_task_result_router : server_task_result {

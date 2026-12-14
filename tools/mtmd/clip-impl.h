@@ -75,6 +75,7 @@
 #define KEY_WA_PATTERN_MODE        "clip.vision.wa_pattern_mode"
 #define KEY_ATTN_WINDOW_SIZE       "clip.vision.window_size"
 #define KEY_MINICPMV_VERSION       "clip.minicpmv_version"
+#define KEY_MINICPMV_SLICE_ALIGN_MERGE "clip.vision.minicpmv_slice_align_merge"
 #define KEY_MINICPMV_QUERY_NUM     "clip.minicpmv_query_num"
 #define KEY_SAM_N_HEAD             "clip.vision.sam.head_count"
 #define KEY_SAM_N_BLOCK            "clip.vision.sam.block_count"
@@ -264,6 +265,26 @@
 #define TN_A_GEN_WAV_DAC_RES_CONV2   "a.gen.wav.dac.blk.%d.res.%d.conv2.%s"
 #define TN_A_GEN_WAV_DAC_POST_SNAKE  "a.gen.wav.dac.post_snake.%s"
 #define TN_A_GEN_WAV_DAC_POST_CONV   "a.gen.wav.dac.post_conv.%s"
+
+// qwen3tts 12 Hz speech tokenizer encoder (ICL voice cloning)
+#define TN_A_ENC_SEANET_CONV    "a.enc.seanet.%d.conv.%s"
+#define TN_A_ENC_SEANET_RES1    "a.enc.seanet.%d.res1.%s"
+#define TN_A_ENC_SEANET_RES2    "a.enc.seanet.%d.res2.%s"
+#define TN_A_ENC_TFM_ATTN_NORM  "a.enc.tfm.blk.%d.attn_norm.%s"
+#define TN_A_ENC_TFM_ATTN_Q     "a.enc.tfm.blk.%d.attn_q.%s"
+#define TN_A_ENC_TFM_ATTN_K     "a.enc.tfm.blk.%d.attn_k.%s"
+#define TN_A_ENC_TFM_ATTN_V     "a.enc.tfm.blk.%d.attn_v.%s"
+#define TN_A_ENC_TFM_ATTN_O     "a.enc.tfm.blk.%d.attn_o.%s"
+#define TN_A_ENC_TFM_ATTN_SCALE "a.enc.tfm.blk.%d.attn_scale"
+#define TN_A_ENC_TFM_FFN_NORM   "a.enc.tfm.blk.%d.ffn_norm.%s"
+#define TN_A_ENC_TFM_FFN_UP     "a.enc.tfm.blk.%d.ffn_up.%s"
+#define TN_A_ENC_TFM_FFN_DOWN   "a.enc.tfm.blk.%d.ffn_down.%s"
+#define TN_A_ENC_TFM_FFN_SCALE  "a.enc.tfm.blk.%d.ffn_scale"
+#define TN_A_ENC_DOWNSAMPLE     "a.enc.down.%s"
+#define TN_A_ENC_QUANT_SEM_IN   "a.enc.quant.sem.in_proj.%s"
+#define TN_A_ENC_QUANT_SEM_CB   "a.enc.quant.sem.codebook.%s"
+#define TN_A_ENC_QUANT_ACO_IN   "a.enc.quant.aco.in_proj.%s"
+#define TN_A_ENC_QUANT_ACO_CB   "a.enc.quant.aco.codebook.%02d.%s"
 
 // pocket-tts
 #define TN_A_SEANET_CONV_IN      "a.seanet.conv_in.%s"
@@ -765,6 +786,7 @@ struct clip_image_f32 {
     void set_size(clip_image_size size, bool is_placeholder, bool is_audio) {
         nx_ = size.width;
         ny_ = size.height;
+        raw_u8.clear();
         if (is_placeholder) {
             buf.clear();
         } else {
@@ -777,6 +799,7 @@ struct clip_image_f32 {
     }
 
     void cpy_buf(const std::vector<float> & new_buf) {
+        raw_u8.clear();
         buf = new_buf;
     }
 
@@ -784,6 +807,7 @@ struct clip_image_f32 {
         auto size = img.get_size();
         nx_ = size.width;
         ny_ = size.height;
+        raw_u8.clear();
         if (img.is_placeholder()) {
             buf.clear();
             return; // no-op
@@ -793,6 +817,21 @@ struct clip_image_f32 {
         for (size_t i = 0; i < img.n_elements(); ++i) {
             buf[i] = (float) u8_buf[i] / 255.0f;
         }
+    }
+
+    // Keep the source RGB HWC bytes for backends that consume raw frames (a u8-input kernel, or a F32 kernel whose
+    // adapter normalizes while packing).  The graph still has an `inp_raw` placeholder, but clip_encode() leaves it
+    // untouched and hands this buffer to the adapter instead.
+    void from_u8_raw(const clip_image_u8 & img) {
+        const auto size = img.get_size();
+        nx_ = size.width;
+        ny_ = size.height;
+        buf.clear();
+        if (img.is_placeholder()) {
+            raw_u8.clear();
+            return;
+        }
+        raw_u8 = img.get_ro_buf();
     }
 
     size_t n_elements() const {
@@ -817,10 +856,18 @@ struct clip_image_f32 {
         return buf;
     }
 
+    const std::vector<uint8_t> & get_raw_u8() const {
+        return raw_u8;
+    }
+
+    bool has_raw_u8() const {
+        return !raw_u8.empty();
+    }
+
     // note to contributors: NEVER add a get_rw_buf(), it is a DANGEROUS pattern
 
     bool is_placeholder() const {
-        return buf.empty();
+        return buf.empty() && raw_u8.empty();
     }
 
     void serialize(struct mtmd_serialization & ser) const;
@@ -828,6 +875,7 @@ struct clip_image_f32 {
 
   private:
     std::vector<float> buf;
+    std::vector<uint8_t> raw_u8;
     int nx_ = 0;
     int ny_ = 0;
 

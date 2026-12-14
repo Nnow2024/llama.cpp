@@ -91,10 +91,17 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx);
 bool clip_image_encode      (struct clip_ctx * ctx, int n_threads, const clip_image_f32 * img, std::vector<float> & out_vec);
 bool clip_image_batch_encode(struct clip_ctx * ctx, int n_threads, const struct clip_image_f32_batch * imgs, std::vector<float> & out_batch_embd);
 
+// true when the loaded backend's ViT adapter consumes raw U8 frames, so preprocessing can retain the source bytes
+// instead of materializing a normalized F32 image.
+bool clip_model_uses_raw_frames(const struct clip_ctx * ctx);
+// Fixed [width, height, frames] of a pulsar one-kernel ViT, or false when the backend's ViT is not fixed geometry.
+bool clip_model_vit_fixed_geometry(const struct clip_ctx * ctx, int32_t * width, int32_t * height, int32_t * frames);
+
 enum clip_gen_process_type {
     CLIP_GEN_PROCESS_GEN_UNKNOWN,
     CLIP_GEN_PROCESS_GEN_CODE, // h_state to codes
     CLIP_GEN_PROCESS_GEN_WAV,  // codes to raw PCM audio
+    CLIP_GEN_PROCESS_ENCODE_CODES, // raw 24 kHz PCM to the speech tokenizer's 16 RVQ codes
 };
 struct clip_encode_params {
     int n_threads = 1;
@@ -125,6 +132,14 @@ struct clip_encode_params {
     struct clip_enc_state * enc_state = nullptr;
 };
 bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params);
+
+// qwen3tts 12 Hz speech tokenizer: raw 24 kHz mono PCM -> n_frames * 16 codes, frame-major
+bool clip_qwen3tts_audio_encode_codes(struct clip_ctx * ctx, int n_threads,
+        const float * samples, size_t n_samples, std::vector<int32_t> & out_codes);
+
+// qwen3tts: sum of the 15 acoustic codebook embeddings for one frame
+bool clip_qwen3tts_codec_embd(struct clip_ctx * ctx, const int32_t * codes, size_t n_codes,
+        std::vector<float> & out_embd);
 
 // persistent state of a causal audio encoder, for streaming input (one per stream)
 // it holds the sliding window of past keys/values, so each clip_encode() call only takes the new frames

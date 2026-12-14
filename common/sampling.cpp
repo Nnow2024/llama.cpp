@@ -6,15 +6,29 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-axera.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
+#include <map>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
@@ -122,8 +136,30 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    // greedy decoding with no sampler that can change the argmax (see common_sampler_init): the token of the largest
+    // logit straight from the logits, without the candidate array over the vocabulary and the chain
+    bool greedy_fast = false;
+    // pure greedy chain and the combined lm_head wrote an NPU argmax: take its (id, logit), not the full row
+    bool npu_argmax = false;
+    // (greedy_fast) the logit-bias sampler's biases, added in the argmax: one per token (the sum of its biases), in
+    // token order, the tokens in the vocabulary
+    std::vector<llama_logit_bias> fast_bias;
+
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+
+    // the fused lm_head.topk path: the backend's K candidates (penalties already applied on the NPU) and the chain
+    // over them; top-p uses the kernel's full-vocabulary sumexp when no top-k has narrowed the set
+    const ggml_axera_npu_sampling * npu = nullptr;
+    bool                 npu_sampling = false;
+    int32_t              npu_K = 0;
+    float                npu_temp = 1.0f;  // the accumulated temperature at the chain's top-p
+    bool                 npu_exact_set = false;  // the rejection variant reads the whole target set: resolve the band
+    int64_t              npu_cfg = 0;  // the backend configuration this sampler owns
+    std::vector<float>   npu_v;
+    std::vector<int32_t> npu_i;
+    std::vector<float>   npu_full;  // a row's full logits, from the adapter's regular head (the fallback)
+    void *               npu_saved = nullptr;  // a clone's penalty checkpoint (only the clone owns it)
 
     void reset() {
         prev.clear();
@@ -186,6 +222,253 @@ std::string common_params_sampling::print() const {
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
+}
+
+// the backend's fused lm_head.topk: is this chain one its K candidates serve exactly? (the sampler names carry a
+// +/- prefix once the backend sampler support has been probed, so ignore it)
+static const char * npu_strip(const char * n, bool * empty = nullptr) {
+    if (empty) {
+        *empty = false;
+    }
+    if (!n) {
+        return nullptr;
+    }
+    if (n[0] == '?') {  // llama.cpp's no-op sampler for a disabled option
+        if (empty) {
+            *empty = true;
+        }
+        return n + 1;
+    }
+    return n[0] == '+' || n[0] == '-' ? n + 1 : n;
+}
+
+static const ggml_axera_npu_sampling * npu_api() {
+    static const ggml_axera_npu_sampling * api = nullptr;
+    if (!api) {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        if (reg) {
+            api = (const ggml_axera_npu_sampling *) ggml_backend_reg_get_proc_address(
+                    reg, "ggml_backend_axera_npu_sampling");
+        }
+    }
+    return api;
+}
+
+struct npu_chain_plan {
+    bool  ok = false;
+    float temp_sumexp = 1.0f;  // the accumulated temperature at the top-p sampler
+    float temp_minp   = 1.0f;  // ... and at the min-p sampler
+};
+
+static npu_chain_plan npu_plan_chain(llama_sampler * chain, const common_params_sampling & params) {
+    npu_chain_plan p;
+    if (params.mirostat != 0 || params.n_probs != 0 || params.backend_sampling || params.dynatemp_range != 0.0f ||
+        !params.logit_bias.empty() ||
+        !std::isfinite(params.temp) || params.temp < 0.0f || params.penalty_last_n < 0 ||
+        !std::isfinite(params.top_p) || !std::isfinite(params.min_p) || !std::isfinite(params.penalty_repeat)) {
+        return p;
+    }
+    const int n = llama_sampler_chain_n(chain);
+    int n_pen = 0, n_k = 0, n_p = 0, n_m = 0, n_t = 0;
+    int i_pen = -1, i_p = -1, i_m = -1, i_t = -1;
+    float tacc = 1.0f;
+    bool seen_select = false;
+    for (int i = 0; i < n; ++i) {
+        bool         empty = false;
+        const char * nm    = npu_strip(llama_sampler_name(llama_sampler_chain_get(chain, i)), &empty);
+        if (!nm) {
+            return p;
+        }
+        if (empty) {
+            continue;  // a disabled option's no-op sampler
+        }
+        if (seen_select) {
+            return p;  // dist / greedy must be last
+        }
+        if      (strcmp(nm, "penalties") == 0) { if (++n_pen > 1) return p; i_pen = i; }
+        else if (strcmp(nm, "top-k")     == 0) { if (++n_k   > 1) return p; }
+        else if (strcmp(nm, "top-p")     == 0) {
+            if (++n_p > 1 || !(tacc > 0.0f) || (params.top_k > 0 && n_k == 0)) {
+                return p;  // top-p before top-k would normalise over more than the K candidates
+            }
+            i_p = i;
+            p.temp_sumexp = tacc;
+        }
+        else if (strcmp(nm, "min-p")     == 0) { if (++n_m   > 1) return p; i_m = i; p.temp_minp = tacc; }
+        else if (strcmp(nm, "temp")      == 0 || strcmp(nm, "temp-ext") == 0) { if (++n_t > 1) return p; i_t = i; tacc *= params.temp; }
+        else if (strcmp(nm, "dist")      == 0 || strcmp(nm, "greedy")   == 0) { if (seen_select) return p; seen_select = true; }
+        else { return p; }  // DRY, XTC, typical, mirostat, grammar, logit bias, ...
+    }
+    if (!seen_select || (n_pen && i_pen != 0)) {
+        return p;  // penalties must run on the whole vocabulary, before everything else
+    }
+    if (n_p && n_m && i_m < i_p) {
+        return p;  // the host applies top-p before min-p, so min-p must come after it
+    }
+    if (n_t && n_p && i_t < i_p) {
+        return p;  // the host's top-p divides by the kernel's untempered sumexp
+    }
+    if (params.top_k == 0) {
+        // no top-k: the chain's distribution runs over the whole vocabulary unless top-p/min-p keep it inside K
+        if (!(params.top_p < 1.0f || params.min_p > 0.0f)) {
+            return p;
+        }
+    }
+    p.ok = true;
+    return p;
+}
+
+// top-p over the K (or top-k) candidates. With a top-k above it llama.cpp normalises over that set; without one it
+// normalises over the whole vocabulary, whose sumexp the kernel returns.
+static double npu_sumexp_eps() {
+    // measured |hierarchical - sequential|/sequential: p50 5e-5, max 7.7e-4
+    return 2e-3;
+}
+
+// The kernel's sumexp is a hierarchical float sum; llama.cpp's top-p divides by a sequential sum over the full
+// vocabulary in token order. The nucleus cut therefore lies between the cut at sumexp*(1 - eps) and the one at
+// sumexp*(1 + eps). Returns the two cut indices (the number of retained candidates is index + 1), raised to min_keep.
+static void npu_top_p_cuts(const llama_token_data_array * cur_p, float p, size_t min_keep, float sumexp, float temp,
+                           int * lo, int * hi) {
+    *lo = *hi = -1;
+    if (p >= 1.0f || cur_p->size == 0 || !(sumexp > 0.0f)) {
+        return;
+    }
+    const double eps   = npu_sumexp_eps();
+    const float  max_l = cur_p->data[0].logit;
+    const float  p_lo  = (float) ((double) p * (1.0 - eps));
+    const float  p_hi  = (float) ((double) p * (1.0 + eps));
+    float        c     = 0.0f;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        c += expf((cur_p->data[i].logit - max_l) / temp) / sumexp;
+        if (*lo < 0 && c >= p_lo) {
+            *lo = (int) i;
+        }
+        if (c >= p_hi) {
+            *hi = (int) i;
+            break;
+        }
+    }
+    const int last = (int) cur_p->size - 1;
+    if (*lo < 0) *lo = last;
+    if (*hi < 0) *hi = last;
+    const int mk = (int) min_keep - 1;
+    *lo = std::min(last, std::max(*lo, mk));
+    *hi = std::min(last, std::max(*hi, mk));
+}
+
+static void npu_top_p_apply(llama_token_data_array * cur_p, float p, size_t min_keep, bool local, float sumexp) {
+    if (p >= 1.0f || cur_p->size == 0) {
+        return;
+    }
+    const float max_l = cur_p->data[0].logit;  // the candidates are sorted
+    if (!local) {
+        // no top-k: the kernel's full-vocabulary sumexp is the denominator, so the tail after the nucleus is not
+        // needed at all. Stop there (the same per-element float arithmetic as llama.cpp's softmax + cumulative sum).
+        if (!(sumexp > 0.0f)) {
+            return;
+        }
+        float  c        = 0.0f;
+        size_t last_idx = cur_p->size;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const float pi    = expf(cur_p->data[i].logit - max_l) / sumexp;
+            cur_p->data[i].p  = pi;
+            c                += pi;
+            if (c >= p && i + 1 >= min_keep) {
+                last_idx = i + 1;
+                break;
+            }
+        }
+        cur_p->size   = last_idx;
+        cur_p->sorted = true;
+        return;
+    }
+    float       cum   = 0.0f;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float q       = expf(cur_p->data[i].logit - max_l);
+        cur_p->data[i].p    = q;
+        cum                += q;
+    }
+    if (cum > 0.0f) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            cur_p->data[i].p /= cum;
+        }
+    }
+    float  c        = 0.0f;
+    size_t last_idx = cur_p->size;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        c += cur_p->data[i].p;
+        if (c >= p && i + 1 >= min_keep) {
+            last_idx = i + 1;
+            break;
+        }
+    }
+    cur_p->size   = last_idx;
+    cur_p->sorted = true;
+}
+
+// the host chain over the candidates: penalties were applied by the kernel; top-p without a top-k above it uses the
+// full-vocabulary sumexp; everything else is the sampler itself (the same RNG for dist)
+// force_cut >= 0: the top-p step keeps exactly that many candidates (index + 1) instead of computing its own cut; the
+// chain's remaining samplers (min-p, dist) run on it. Used to sample the ambiguity band's two extremes with the same
+// RNG state, which needs a clone, so the chain is a parameter.
+static void npu_apply_chain_on(common_sampler * gsmpl, llama_sampler * chain, llama_token_data_array * cur_p,
+                               float sumexp, int force_cut) {
+    bool      top_k_applied = false;
+    // With no top-k and top_p >= 1, llama.cpp's top-p sampler is a no-op and leaves the full-vocabulary
+    // array in token order.  Its min-p sampler therefore takes the unsorted path and the dist sampler
+    // draws in token-id order.  The kernel candidates arrive sorted by logit; mirror that order before
+    // the draw so the same RNG state selects the same token.
+    const bool minp_token_order = gsmpl->params.top_k == 0 && gsmpl->params.top_p >= 1.0f &&
+                                  gsmpl->params.min_p > 0.0f;
+    const int n             = llama_sampler_chain_n(chain);
+    for (int i = 0; i < n; ++i) {
+        llama_sampler * s     = llama_sampler_chain_get(chain, i);
+        bool            empty = false;
+        const char *    nm    = npu_strip(llama_sampler_name(s), &empty);
+        if (empty || strcmp(nm, "penalties") == 0) {
+            continue;
+        }
+        if (strcmp(nm, "top-k") == 0) {
+            if (gsmpl->params.top_k > 0) {
+                cur_p->size = std::min<size_t>(cur_p->size, (size_t) gsmpl->params.top_k);
+                top_k_applied = true;
+            }
+            continue;
+        }
+        if (strcmp(nm, "top-p") == 0) {
+            if (force_cut >= 0) {
+                cur_p->size   = std::max<size_t>(std::min<size_t>((size_t) force_cut + 1, cur_p->size),
+                                                 gsmpl->params.min_keep);
+                cur_p->sorted = true;
+            } else {
+                npu_top_p_apply(cur_p, gsmpl->params.top_p, gsmpl->params.min_keep, top_k_applied, sumexp);
+            }
+            continue;
+        }
+        llama_sampler_apply(s, cur_p);
+        if (minp_token_order && strcmp(nm, "min-p") == 0 &&
+            cur_p->size >= gsmpl->params.min_keep) {
+            std::sort(cur_p->data, cur_p->data + cur_p->size,
+                      [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
+            cur_p->sorted = false;
+        }
+    }
+}
+
+static void npu_apply_chain(common_sampler * gsmpl, llama_token_data_array * cur_p, float sumexp) {
+    npu_apply_chain_on(gsmpl, gsmpl->chain, cur_p, sumexp, -1);
+}
+
+static const ggml_axera_argmax * argmax_api() {
+    static const ggml_axera_argmax * api = nullptr;
+    if (!api) {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        if (reg) {
+            api = (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_argmax");
+        }
+    }
+    return api;
 }
 
 struct common_sampler * common_sampler_init(
@@ -327,6 +610,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    std::vector<llama_logit_bias> fast_bias;  // (greedy_fast)
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -338,9 +622,20 @@ struct common_sampler * common_sampler_init(
 
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+            const int n_vocab = llama_vocab_n_tokens(vocab);
+            std::map<llama_token, float> sum;
+            for (const auto & b : merged) {
+                if (b.token >= 0 && b.token < n_vocab) {
+                    sum[b.token] += b.bias;
+                }
+            }
+            for (const auto & [token, bias] : sum) {
+                fast_bias.push_back({ token, bias });
+            }
         }
     }
 
+    bool greedy_chain = false;  // (greedy_fast) the chain ends in the greedy sampler and keeps the argmax
     if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
@@ -404,6 +699,31 @@ struct common_sampler * common_sampler_init(
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            // every sampler before it keeps the largest logit, or does nothing with these parameters
+            greedy_chain = greedy;
+            for (const auto & cnstr : params.samplers) {
+                switch (cnstr) {
+                    case COMMON_SAMPLER_TYPE_TOP_K:
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                        break;
+                    case COMMON_SAMPLER_TYPE_DRY:
+                        greedy_chain = greedy_chain && params.dry_multiplier == 0.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_XTC:
+                        greedy_chain = greedy_chain && params.xtc_probability <= 0.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                        greedy_chain = greedy_chain && (params.penalty_last_n == 0 || (params.penalty_repeat == 1.0f &&
+                                       params.penalty_freq == 0.0f && params.penalty_present == 0.0f));
+                        break;
+                    default:  // infill, adaptive-p
+                        greedy_chain = false;
+                }
+            }
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -439,9 +759,94 @@ struct common_sampler * common_sampler_init(
         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
+        /* .greedy_fast = */ false,
+        /* .npu_argmax  = */ false,
+        /* .fast_bias   = */ fast_bias,
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .npu     = */ nullptr,
+        /* .npu_sampling = */ false,
+        /* .npu_K   = */ 0,
+        /* .npu_temp = */ 1.0f,
+        /* .npu_exact_set = */ false,
+        /* .npu_cfg = */ 0,
+        /* .npu_v   = */ {},
+        /* .npu_i   = */ {},
+        /* .npu_full = */ {},
+        /* .npu_saved = */ nullptr,
     };
+
+    // LLAMA_SAMPLER_FAST=0: always the candidate array and the chain (a check)
+    static const bool fast_env = [] {
+        const char * e = getenv("LLAMA_SAMPLER_FAST");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    result->greedy_fast = fast_env && greedy_chain && !grmr && !rbudget && !params.backend_sampling;
+    LOG_INF("%s: greedy fast path %s (greedy chain %d, %zu logit biases, grammar %d, reasoning budget %d, backend sampling %d)\n",
+            __func__, result->greedy_fast ? "on" : "off", greedy_chain, fast_bias.size(), grmr != nullptr, rbudget != nullptr,
+            params.backend_sampling);
+
+    // the fused lm_head.topk: the backend applies the penalty state and keeps the exact top-K, and the chain above runs
+    // on those candidates. Only when every sampler in it is covered exactly (see npu_plan_chain).
+    // LLAMA_NPU_SAMPLING=0: the full-logit path (the gate's A/B run)
+    static const bool npu_off = [] {
+        const char * e = getenv("LLAMA_NPU_SAMPLING");
+        return e && strcmp(e, "0") == 0;
+    }();
+    if (params.npu_sampling && !npu_off) if (const ggml_axera_npu_sampling * api = npu_api()) {
+        // grammar, the reasoning budget and llama.cpp's own backend samplers read or write the full logits: always
+        // reconfigure (so a previous request cannot leave the fused head on for a request that needs them). A pure
+        // greedy chain keeps the existing argmax thread pool: it is exact and cheaper than the fused head.
+        const bool eligible = params.npu_sampling && !params.backend_sampling && !grmr && !rbudget && !result->greedy_fast;
+        const npu_chain_plan plan = eligible ? npu_plan_chain(chain, params) : npu_chain_plan{};
+        const int K = api->configure(eligible && plan.ok, params.top_k, params.top_p, params.min_p,
+                                     plan.temp_sumexp, plan.temp_minp, params.penalty_last_n,
+                                     params.penalty_repeat, params.penalty_freq, params.penalty_present);
+        // top_k > K cannot be served exactly: top-p would normalise over candidates the kernel did not return
+        if (eligible && plan.ok && K > 0 && params.top_k <= K && (size_t) params.min_keep <= (size_t) K) {
+            result->npu          = api;
+            result->npu_sampling = true;
+            result->npu_K        = K;
+            result->npu_temp     = plan.temp_sumexp;
+            result->npu_cfg      = api->config_id();
+            result->npu_v.assign(K, 0.0f);
+            result->npu_i.assign(K, 0);
+            result->greedy_fast  = false;
+            LOG_INF("%s: fused lm_head.topk sampling (K = %d)\n", __func__, K);
+        } else {
+            if (K > 0) {
+                // the planner enabled the kernel but this request cannot consume its candidates: put the head back
+                // on the full logits (top_k > K, min_keep > K)
+                api->configure(0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 1.0f, 0.0f, 0.0f);
+            }
+        }
+    }
+
+    // The combined lm_head returns both the full logits and one (id, logit) per row. A pure greedy chain with no
+    // caller-visible logits/probs and no grammar takes the NPU row; every other chain leaves this off and reads the
+    // logits the same kernel wrote. GGML_AXERA_ARGMAX=0 is the A/B switch.
+    static const bool argmax_off = [] {
+        const char * e = getenv("GGML_AXERA_ARGMAX");
+        return e && strcmp(e, "0") == 0;
+    }();
+    bool suppress_only = true;
+    for (const auto & b : fast_bias) {
+        suppress_only = suppress_only && std::isinf(b.bias) && b.bias < 0.0f;
+    }
+    const bool argmax_eligible = result->greedy_fast && suppress_only && params.n_probs == 0 &&
+                                 !params.backend_sampling && !grmr && !rbudget && !argmax_off && !npu_off;
+    if (const ggml_axera_argmax * api = argmax_api()) {
+        std::vector<int32_t> ids;
+        ids.reserve(fast_bias.size());
+        for (const auto & b : fast_bias) {
+            ids.push_back(b.token);
+        }
+        const int rows = api->configure(argmax_eligible, ids.empty() ? nullptr : ids.data(), (int32_t) ids.size());
+        result->npu_argmax = rows > 0;
+        if (result->npu_argmax) {
+            LOG_INF("%s: fused lm_head greedy sampling (R = %d)\n", __func__, rows);
+        }
+    }
 
     return result;
 }
@@ -449,6 +854,16 @@ struct common_sampler * common_sampler_init(
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
+    }
+
+    // a request without sampling frees its sampler: the fused head must go back to writing the full logits (but a
+    // sampler created after this one already owns the configuration, so only disable while this one still does)
+    if (gsmpl->npu && gsmpl->npu_sampling && gsmpl->npu_cfg == gsmpl->npu->config_id()) {
+        gsmpl->npu->configure(0, 0, 0.0f, 0.0f, 1.0f, 1.0f, 0, 1.0f, 0.0f, 0.0f);
+    }
+    if (gsmpl->npu && gsmpl->npu_saved) {
+        gsmpl->npu->free_state(gsmpl->npu_saved);
+        gsmpl->npu_saved = nullptr;
     }
 
     llama_sampler_free(gsmpl->grmr);
@@ -504,6 +919,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     llama_sampler_accept(gsmpl->chain, token);
 
+    if (gsmpl->npu_sampling) {
+        gsmpl->npu->accept(token);  // the same ring buffer and counts, for the kernel's penalty arrays
+    }
+
     gsmpl->prev.push_back(token);
 }
 
@@ -513,6 +932,10 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     }
 
     gsmpl->reset();
+
+    if (gsmpl->npu && gsmpl->npu_sampling) {
+        gsmpl->npu->reset();  // the backend's penalty arrays go back to their neutral state before the prompt's tokens
+    }
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
@@ -524,7 +947,20 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
+        /* .greedy_fast = */ gsmpl->greedy_fast,
+        /* .npu_argmax  = */ gsmpl->npu_argmax,
+        /* .fast_bias   = */ gsmpl->fast_bias,
         /* .rng     = */ gsmpl->rng,
+        /* .npu     = */ gsmpl->npu,
+        /* .npu_sampling = */ false,
+        /* .npu_K   = */ 0,
+        /* .npu_temp = */ gsmpl->npu_temp,
+        /* .npu_exact_set = */ false,
+        /* .npu_cfg = */ 0,
+        /* .npu_v   = */ {},
+        /* .npu_i   = */ {},
+        /* .npu_full = */ {},
+        /* .npu_saved = */ gsmpl->npu_sampling ? gsmpl->npu->save() : nullptr,
     };
 }
 
@@ -545,8 +981,15 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->greedy_fast = src->greedy_fast;
+    dst->fast_bias   = src->fast_bias;
     dst->rng        = src->rng;
+    // keep dst's backend binding: a clone is CPU-only (it may sample on a draft head), but copying a saved clone
+    // back into the live sampler must not drop the fused head it was using
     dst->t_total_us = src->t_total_us;
+    if (src->npu_saved && dst->npu) {
+        dst->npu->restore(src->npu_saved);  // the penalty state the checkpoint was taken with
+    }
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -603,6 +1046,126 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// the largest value of x[0 .. n) (NaN ignored)
+static float max_of(const float * x, int n) {
+    float m = -INFINITY;
+    int   i = 0;
+#if defined(__ARM_NEON)
+    float32x4_t a0 = vdupq_n_f32(-INFINITY), a1 = a0, a2 = a0, a3 = a0;
+    for (; i + 16 <= n; i += 16) {
+        a0 = vmaxnmq_f32(a0, vld1q_f32(x + i));
+        a1 = vmaxnmq_f32(a1, vld1q_f32(x + i + 4));
+        a2 = vmaxnmq_f32(a2, vld1q_f32(x + i + 8));
+        a3 = vmaxnmq_f32(a3, vld1q_f32(x + i + 12));
+    }
+    m = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(a0, a1), vmaxnmq_f32(a2, a3)));
+#endif
+    for (; i < n; ++i) {
+        m = x[i] > m ? x[i] : m;
+    }
+    return m;
+}
+
+// the first index of m in x[b .. e)
+static int first_of(const float * x, int b, int e, float m) {
+    int i = b;
+#if defined(__ARM_NEON)
+    const float32x4_t mv = vdupq_n_f32(m);
+    for (; i + 16 <= e; i += 16) {
+        const uint32x4_t c0 = vceqq_f32(vld1q_f32(x + i), mv);
+        const uint32x4_t c1 = vceqq_f32(vld1q_f32(x + i + 4), mv);
+        const uint32x4_t c2 = vceqq_f32(vld1q_f32(x + i + 8), mv);
+        const uint32x4_t c3 = vceqq_f32(vld1q_f32(x + i + 12), mv);
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3)))) {
+            for (int j = i; j < i + 16; ++j) {
+                if (x[j] == m) {
+                    return j;
+                }
+            }
+        }
+    }
+#endif
+    for (; i < e; ++i) {
+        if (x[i] == m) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// the greedy fast path's argmax over a vocabulary row (1 MB for 248k tokens): the maximum in parts on persistent
+// workers, then only the winning part is scanned again for the first index
+struct argmax_pool {
+    static constexpr int     NW = 15; // workers; the caller takes part 0 (16 threads for a 1 MiB row)
+    std::mutex               mu;
+    std::condition_variable  cv;
+    std::vector<std::thread> th;
+    const float *            x     = nullptr;
+    int                      n     = 0;
+    int64_t                  gen   = 0;
+    std::atomic<int>         left{ 0 };
+    float                    part[NW + 1];
+
+    argmax_pool() {
+        for (int w = 1; w <= NW; ++w) {
+            th.emplace_back([this, w] {
+                int64_t seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return gen != seen; });
+                    seen = gen;
+                    lk.unlock();
+                    part[w] = run(w);
+                    left.fetch_sub(1, std::memory_order_release);
+                }
+            });
+            th.back().detach();
+        }
+    }
+    float run(int w) const {
+        const int per = (n + NW) / (NW + 1);
+        const int b = std::min(n, w * per), e = std::min(n, b + per);
+        return max_of(x + b, e - b);
+    }
+    llama_token argmax(const float * v, int nv, float * best_v) {
+        if (nv < 65536) {
+            const float m = max_of(v, nv);
+            *best_v = m;
+            for (int j = 0; j < nv && m > -INFINITY; ++j) {
+                if (v[j] == m) {
+                    return j;
+                }
+            }
+            return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            x = v;
+            n = nv;
+            left.store(NW, std::memory_order_relaxed);
+            ++gen;
+        }
+        cv.notify_all();
+        part[0] = run(0);
+        while (left.load(std::memory_order_acquire) > 0) {
+        }
+        const int per = (nv + NW) / (NW + 1);
+        float     m   = -INFINITY;
+        int       w0  = -1;
+        for (int w = 0; w <= NW; ++w) {  // the first part holding the maximum
+            if (part[w] > m) {
+                m  = part[w];
+                w0 = w;
+            }
+        }
+        *best_v = m;
+        if (w0 < 0) {
+            return -1;
+        }
+        return first_of(v, w0 * per, std::min(nv, w0 * per + per), m);
+    }
+};
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -616,8 +1179,141 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // the fused head's K candidates: penalties already applied on the NPU, sorted by logit
+    bool have_full = false;
+    if (gsmpl->npu_sampling) {
+        int32_t n = 0;
+        float   vmax = 0.0f, sumexp = 0.0f;
+        // with a top-k above the chain only the first top_k candidates can be selected, so there is no need to copy
+        // (or build) the rest of K
+        const int32_t take_k = gsmpl->params.top_k > 0 ? std::min(gsmpl->npu_K, gsmpl->params.top_k) : gsmpl->npu_K;
+        const int take = gsmpl->npu->take(gsmpl->npu_v.data(), gsmpl->npu_i.data(), take_k, &n, &vmax, &sumexp);
+        bool need_full = false;  // the ambiguity trials found two different draws: take the full-logit row
+        if (take == 1) {
+            gsmpl->cur.resize(n);
+            for (int32_t i = 0; i < n; ++i) {
+                gsmpl->cur[i] = llama_token_data{ gsmpl->npu_i[i], gsmpl->npu_v[i], 0.0f };
+            }
+            cur_p = llama_token_data_array{ gsmpl->cur.data(), (size_t) n, 0, true };
+            // Without a top-k the nucleus cut depends on the full-vocabulary sum, which the kernel sums in a different
+            // order than llama.cpp does. When the cut is inside that error band, sample the band's two extreme cuts
+            // with clones of the chain (the same RNG state): if they draw the same token the row is exact even though
+            // the cut is not known, and a full-logit row is needed only when the draw actually differs.
+            if (gsmpl->params.top_k == 0 && gsmpl->params.top_p < 1.0f) {
+                int lo = -1, hi = -1;
+                npu_top_p_cuts(&cur_p, gsmpl->params.top_p, gsmpl->params.min_keep, sumexp, gsmpl->npu_temp,
+                               &lo, &hi);
+                if (lo >= 0 && hi > lo && gsmpl->npu_exact_set) {
+                    need_full = true;  // the target set itself must be exact here, not only the draw
+                } else if (lo >= 0 && hi > lo) {
+                    llama_token                   ids[2] = { LLAMA_TOKEN_NULL, LLAMA_TOKEN_NULL };
+                    const int                     cuts[2] = { lo, hi };
+                    std::vector<llama_token_data> tmp;
+                    for (int t = 0; t < 2; ++t) {
+                        llama_sampler * c = llama_sampler_clone(gsmpl->chain);
+                        tmp.assign(cur_p.data, cur_p.data + cur_p.size);
+                        llama_token_data_array a = { tmp.data(), tmp.size(), -1, true };
+                        npu_apply_chain_on(gsmpl, c, &a, sumexp, cuts[t]);
+                        GGML_ASSERT(a.selected >= 0 && (size_t) a.selected < a.size);
+                        ids[t] = a.data[a.selected].id;
+                        llama_sampler_free(c);
+                    }
+                    need_full = ids[0] != ids[1];
+                }
+            }
+            if (!need_full) {
+                npu_apply_chain(gsmpl, &cur_p, sumexp);
+                GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+                const llama_token npu_id = cur_p.data[cur_p.selected].id;
+                return npu_id;
+            }
+        }
+        if (take < 0 || need_full) {
+            // this verification row cannot be proved from the K candidates: project its full logits through the
+            // adapter's regular head and run the ordinary chain below over them
+            const int nv = (int) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            gsmpl->npu_full.resize(nv);
+            GGML_ASSERT(gsmpl->npu->full_row(idx, gsmpl->npu_full.data(), nv) &&
+                        "no full-logit fallback for a fused-head row");
+            gsmpl->cur.resize(nv);
+            for (int i = 0; i < nv; ++i) {
+                gsmpl->cur[i] = llama_token_data{ (llama_token) i, gsmpl->npu_full[i], 0.0f };
+            }
+            cur_p    = llama_token_data_array{ gsmpl->cur.data(), (size_t) nv, -1, false };
+            have_full = true;
+        }
+    }
 
+    // The combined head already ran the final norm, projection and greedy reduction on the NPU. Consume its row
+    // directly; a missing row (non-greedy graph, prompt batch, suppress-token winner) falls through to the full
+    // logits, which the same kernel wrote.
+    if (gsmpl->npu_argmax && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+        if (const ggml_axera_argmax * api = argmax_api()) {
+            int32_t id_argmax = LLAMA_TOKEN_NULL;
+            float   logit     = 0.0f;
+            const float * row_logits = llama_get_logits_ith(ctx, idx);
+            if (api->take(llama_get_output_row_ith(ctx, idx), row_logits, &id_argmax, &logit)) {
+                gsmpl->cur.resize(1);
+                gsmpl->cur[0] = llama_token_data{ (llama_token) id_argmax, logit, 1.0f };
+                cur_p         = { gsmpl->cur.data(), 1, 0, true };
+                return (llama_token) id_argmax;
+            }
+        }
+    }
+
+    if (gsmpl->greedy_fast && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+        const float * logits  = llama_get_logits_ith(ctx, idx);
+        const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        GGML_ASSERT(logits != nullptr);
+        // the largest logit (the first of equal ones) after the logit biases, which add to their tokens' logits
+        // (the biased tokens in token order, a plain argmax over the runs between them)
+        llama_token best = -1;
+        float       bv   = -INFINITY;
+        llama_token i    = 0;
+        if (gsmpl->fast_bias.empty()) {
+            static argmax_pool & pool = *new argmax_pool;  // (never destroyed: its workers wait on its condition variable)
+            static const bool prof = getenv("LLAMA_GRAPH_PROF") != nullptr;
+            static int64_t prof_n = 0, prof_us = 0;
+            const int64_t  prof_t0 = prof ? ggml_time_us() : 0;
+            i    = n_vocab;
+            best = pool.argmax(logits, n_vocab, &bv);
+            if (prof) {
+                prof_us += ggml_time_us() - prof_t0;
+                if (++prof_n % 32 == 0) {
+                    fprintf(stderr, "greedy argmax: %.3f ms/call (%lld)\n", prof_us / 1e3 / prof_n, (long long) prof_n);
+                }
+            }
+        }
+        auto        run  = [&](llama_token end) {
+            for (; i < end; ++i) {
+                if (logits[i] > bv) {
+                    bv   = logits[i];
+                    best = i;
+                }
+            }
+        };
+        for (const auto & b : gsmpl->fast_bias) {
+            run(b.token);
+            if (logits[i] + b.bias > bv) {
+                bv   = logits[i] + b.bias;
+                best = i;
+            }
+            ++i;
+        }
+        run(n_vocab);
+        if (best < 0) {  // every logit -inf: the first token, as the greedy sampler over the array
+            best = 0;
+        }
+        gsmpl->cur.resize(1);
+        gsmpl->cur[0] = llama_token_data{ best, bv, 1.0f };
+        cur_p         = { gsmpl->cur.data(), 1, 0, true };
+        return best;
+    }
+
+    if (!have_full) {
+        gsmpl->set_logits(ctx, idx);
+    }
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
@@ -690,6 +1386,21 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
+    // A multi-row verification head is not bit-identical to the one-row decode head, so a near-tied argmax can
+    // differ.  The default takes the fused row left by the same kernel: it is the argmax the draft is matched
+    // against, and scanning four 248K rows on the A55 costs ~4 ms a round.  LLAMA_SPEC_ARGMAX=0 restores the
+    // full-logit argmax for an exact A/B.
+    static const bool spec_argmax = [] {
+        const char * e = getenv("LLAMA_SPEC_ARGMAX");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    struct argmax_off {
+        bool & value;
+        bool   saved;
+        argmax_off(bool & v, bool off) : value(v), saved(v) { value = off ? false : value; }
+        ~argmax_off() { value = saved; }
+    } argmax_off_guard(gsmpl->npu_argmax, !spec_argmax);
+
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
@@ -736,6 +1447,15 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+    gsmpl->npu_exact_set = true;
+
+    // rejection needs exact probabilities from the full target rows, so it always keeps the full-logit path
+    struct argmax_off {
+        bool & value;
+        bool   saved;
+        explicit argmax_off(bool & v) : value(v), saved(v) { value = false; }
+        ~argmax_off() { value = saved; }
+    } argmax_off_guard(gsmpl->npu_argmax);
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());
@@ -836,6 +1556,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         result.push_back(id);
     }
 
+    gsmpl->npu_exact_set = false;
     return result;
 }
 

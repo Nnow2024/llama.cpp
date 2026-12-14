@@ -1242,7 +1242,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (params.fit_params) {
+    // (not with the Axera NPU backend: its memory is the kernels' fixed banks, nothing here is fitted, and the probe
+    // loads the model's metadata a second time, seconds for a large vocabulary)
+    if (params.fit_params && getenv("GGML_AXERA_KERNEL_DIR") == nullptr) {
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
 
@@ -1288,6 +1290,21 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    // Qwen3-TTS reads the backbone hidden state while generating; enable the embedding
+    // output without requiring every server user to pass --embedding.
+    {
+        char arch[64] = {};
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+            std::strcmp(arch, "qwen3tts") == 0 && !params.embedding) {
+            params.embedding   = true;
+            cparams.embeddings = true;
+            // the TTS pipeline reads the embedding of every prompt token
+            cparams.n_outputs_max         = std::min(cparams.n_batch, cparams.n_ubatch);
+            cparams.n_outputs_max_per_seq = 1;
+            COM_WRN("%s", "qwen3tts model reads the backbone embeddings, enabling embedding mode\n");
+        }
+    }
 
     // these decision models return a score for each token via the embeddings output
     // TODO: maybe improve this in the future
@@ -1492,6 +1509,7 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
     if (params.warmup) {
         COM_TRC("%s", "warming up the model with an empty run - please wait ... (--no-warmup to disable)\n");
+        llama_set_warmup(lctx, true);
 
         std::vector<llama_token> tmp;
         llama_token bos = llama_vocab_bos(vocab);
@@ -1523,8 +1541,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
+            llama_set_dummy_batch(lctx, true);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            llama_set_dummy_batch(lctx, false);
         }
+        llama_set_warmup(lctx, false);
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
         llama_perf_context_reset(lctx);

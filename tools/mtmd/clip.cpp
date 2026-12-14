@@ -8,6 +8,7 @@
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-axera.h"
 #include "gguf.h"
 
 #include <algorithm>
@@ -26,8 +27,52 @@
 #include <array>
 #include <functional>
 #include <float.h>
+#include <memory>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 struct clip_logger_state g_logger_state = {clip_log_callback_default, NULL};
+
+static bool clip_prof_on() {
+    static const bool on = getenv("GGML_AXERA_PROF") != nullptr;
+    return on;
+}
+
+static int64_t clip_prof_us() {
+    return ggml_time_us();
+}
+
+static bool (*clip_axera_vit_raw_u8_proc(void))() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+    return reg ? (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_vit_raw_u8") : nullptr;
+}
+
+static bool (*clip_axera_vit_fixed_geometry_proc(void))(int32_t *, int32_t *, int32_t *) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+    return reg ? (bool (*)(int32_t *, int32_t *, int32_t *))
+                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_vit_fixed_geometry") : nullptr;
+}
+
+static void (*clip_axera_set_raw_frames_proc(void))(const ggml_axera_raw_frame *, int32_t) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+    return reg ? (void (*)(const ggml_axera_raw_frame *, int32_t))
+                     ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_set_raw_frames") : nullptr;
+}
+
+struct clip_raw_frames_guard {
+    void (*set)(const ggml_axera_raw_frame *, int32_t) = nullptr;
+    bool active = false;
+    explicit clip_raw_frames_guard(void (*fn)(const ggml_axera_raw_frame *, int32_t)) : set(fn) {}
+    ~clip_raw_frames_guard() {
+        if (active) {
+            set(nullptr, 0);
+        }
+    }
+};
 
 //#define CLIP_DEBUG_FUNCTIONS
 
@@ -157,6 +202,7 @@ struct clip_ctx {
 
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
+    std::shared_ptr<void> weights_map;  // the mmproj file mapping when it is the weights (unmapped after buf)
     ggml_backend_buffer_ptr buf;
 
 
@@ -164,6 +210,12 @@ struct clip_ctx {
     ggml_backend_sched_ptr sched;
     clip_flash_attn_type flash_attn_type = CLIP_FLASH_ATTN_TYPE_AUTO;
     bool is_allocated = false;
+
+    // the last graph built, if it is a Qwen3-TTS code generation step's: those are the same graph for every frame (only
+    // their inputs differ), so it is kept with the scheduler's allocation while the step's parameters stay
+    ggml_cgraph * gen_code_graph = nullptr;
+    int           gen_code_top_k = 0;
+    float         gen_code_top_p = 0.0f;
 
     bool debug_output_embeddings = false;
 
@@ -241,6 +293,25 @@ struct clip_ctx {
     }
 };
 
+bool clip_model_uses_raw_frames(const struct clip_ctx * ctx) {
+    if (!ctx || !ctx->backend || std::string(ggml_backend_name(ctx->backend)) != GGML_AXERA_NAME) {
+        return false;
+    }
+    auto proc = clip_axera_vit_raw_u8_proc();
+    return proc && proc();
+}
+
+bool clip_model_vit_fixed_geometry(const struct clip_ctx * ctx, int32_t * width, int32_t * height, int32_t * frames) {
+    if (width)  *width  = 0;
+    if (height) *height = 0;
+    if (frames) *frames = 0;
+    if (!ctx || !ctx->backend || std::string(ggml_backend_name(ctx->backend)) != GGML_AXERA_NAME) {
+        return false;
+    }
+    auto proc = clip_axera_vit_fixed_geometry_proc();
+    return proc && proc(width, height, frames);
+}
+
 //
 // clip_graph
 //
@@ -262,7 +333,8 @@ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
         n_mmproj_embd(clip_n_mmproj_embd(ctx)),
         eps(hparams.eps),
         kq_scale(d_head > 0 ? 1.0f / sqrtf((float)d_head) : 0.0f),
-        flash_attn_type(ctx->flash_attn_type) {
+        flash_attn_type(ctx->flash_attn_type),
+        backend_is_axera(std::string(ggml_backend_name(ctx->backend)) == "AXERA") {
     struct ggml_init_params params = {
         /*.mem_size   =*/ ctx->buf_compute_meta.size(),
         /*.mem_buffer =*/ ctx->buf_compute_meta.data(),
@@ -290,7 +362,8 @@ clip_graph::clip_graph(const clip_graph & parent) :
         n_mmproj_embd(parent.n_mmproj_embd),
         eps(parent.eps),
         kq_scale(parent.kq_scale),
-        flash_attn_type(parent.flash_attn_type) {
+        flash_attn_type(parent.flash_attn_type),
+        backend_is_axera(parent.backend_is_axera) {
     // reuse from parent
     ctx0 = parent.ctx0;
     gf   = parent.gf;
@@ -950,6 +1023,19 @@ ggml_tensor * clip_graph::build_patch_merge_permute(ggml_tensor * cur, int scale
     return cur;
 }
 
+// Qwen3-TTS codec decoder: frames per GEN_WAV batch for n_codes buffered codes (16 per frame): the attention window, or
+// for a last partial batch its frames rounded up to a multiple of 24 (the rest padded with code 0 and cut from the
+// audio). The decoder is causal, so the real frames' audio does not depend on the padding; a shorter batch costs
+// less than a whole window, and a backend with kernels of fixed shapes needs only a few batch sizes
+static int clip_qwen3tts_wav_frames(const clip_ctx * ctx, size_t n_codes) {
+    const int W       = ctx->model.hparams.wav_tfm_swa;
+    const int per     = (int) ctx->model.gen_code_head_w->ne[2] + 1;
+    const int n       = (int) (n_codes / per);
+    const int step    = 24;
+    const int rounded = (n + step - 1) / step * step;
+    return std::max(1, std::min(W, rounded));
+}
+
 static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const clip_image_f32_batch & imgs,
                                                             const clip_encode_params * params = nullptr) {
     const clip_image_f32 & img = imgs.entries[0];
@@ -1163,9 +1249,15 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
                 const auto  gen_process = params ? params->gen_process : CLIP_GEN_PROCESS_GEN_CODE;
+                if (gen_process == CLIP_GEN_PROCESS_ENCODE_CODES) {
+                    builder = std::make_unique<clip_graph_qwen3tts_enc>(ctx, img);
+                    break;
+                }
                 const int   top_k = params ? params->top_k : 50;
                 const float top_p = params ? params->top_p : 1.0f;
-                builder = std::make_unique<clip_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p);
+                const int   n_wav = params && params->codes ? clip_qwen3tts_wav_frames(ctx, params->codes->size())
+                                                                : ctx->model.hparams.wav_tfm_swa;
+                builder = std::make_unique<clip_graph_qwen3tts_gen>(ctx, img, gen_process, top_k, top_p, n_wav);
             } break;
         case PROJECTOR_TYPE_YOUTUVL:
             {
@@ -1198,6 +1290,50 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
 //
 // clip_model_loader
 //
+
+// Map the mmproj file and place its tensors in the mapping (ggml-axera only: its device wraps a host mapping as weights).
+// False leaves everything untouched and the caller allocates and reads as usual.
+static bool clip_map_weights(clip_ctx & ctx_clip, const std::string & fname, const std::vector<ggml_tensor *> & tensors,
+                             const std::map<std::string, size_t> & offsets) {
+#if defined(__linux__)
+    // the backend says whether its vision adapter copies the weights its kernel reads (else they are bound in place)
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx_clip.backend));
+    auto * host_weights = reg ? (bool (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mmproj_host_weights") : nullptr;
+    if (!host_weights || !host_weights()) {
+        return false;
+    }
+    const int fd = open(fname.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    void *      base = fstat(fd, &st) == 0 ? mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (base == MAP_FAILED) {
+        return false;
+    }
+    const size_t size = (size_t) st.st_size;
+    ggml_backend_buffer_t buf =
+        ggml_backend_dev_buffer_from_host_ptr(ggml_backend_get_device(ctx_clip.backend), base, size, size);
+    if (!buf) {
+        munmap(base, size);
+        return false;
+    }
+    ctx_clip.weights_map = std::shared_ptr<void>(base, [size](void * p) { munmap(p, size); });
+    ctx_clip.buf.reset(buf);
+    for (ggml_tensor * t : tensors) {
+        ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+        GGML_ASSERT(cur && "tensor not found in ctx_data");
+        const auto it = offsets.find(t->name);
+        GGML_ASSERT(it != offsets.end() && it->second + ggml_nbytes(cur) <= size && "tensor outside the mmproj file");
+        ggml_backend_tensor_alloc(buf, cur, (char *) base + it->second);
+    }
+    return true;
+#else
+    (void) ctx_clip; (void) fname; (void) tensors; (void) offsets;
+    return false;
+#endif
+}
 
 struct clip_model_loader {
     ggml_context_ptr ctx_meta;
@@ -1358,6 +1494,7 @@ struct clip_model_loader {
                 get_u32(KEY_MAX_SLICE_NUMS, hparams.max_slice_nums, false);
                 get_i32(KEY_MINICPMV_VERSION, hparams.minicpmv_version, false); // legacy
                 get_u32(KEY_MINICPMV_QUERY_NUM, hparams.minicpmv_query_num, false);
+                get_u32(KEY_MINICPMV_SLICE_ALIGN_MERGE, hparams.minicpmv_slice_align_merge, false);
                 if (hparams.minicpmv_query_num == 0) {
                     // Fallback to hardcoded values for legacy models
                     if (hparams.minicpmv_version == 3) {
@@ -2208,6 +2345,9 @@ struct clip_model_loader {
                 LOG_INF("%s: has_llava_proj:     %d\n", __func__, hparams.has_llava_projector);
                 LOG_INF("%s: minicpmv_version:   %d\n", __func__, hparams.minicpmv_version);
                 LOG_INF("%s: n_merge:            %d\n", __func__, hparams.n_merge);
+                if (hparams.minicpmv_slice_align_merge > 0) {
+                    LOG_INF("%s: minicpmv_slice_align_merge: %d\n", __func__, hparams.minicpmv_slice_align_merge);
+                }
                 LOG_INF("%s: n_wa_pattern: %d\n", __func__, hparams.n_wa_pattern);
                 if (!hparams.wa_layer_indexes.empty()) {
                     LOG_INF("%s: wa_layer_indexes:  ", __func__);
@@ -3338,6 +3478,52 @@ struct clip_model_loader {
                         c2w.dac_post_conv_w      = get_tensor(string_format(TN_A_GEN_WAV_DAC_POST_CONV,  "weight"));
                         c2w.dac_post_conv_b      = get_tensor(string_format(TN_A_GEN_WAV_DAC_POST_CONV,  "bias"));
                     }
+
+                    // 12 Hz speech tokenizer encoder, optional so older mmproj files still load
+                    auto & enc = model.qwen3tts_enc;
+                    ggml_tensor * enc_conv0_w = get_tensor(string_format(TN_A_ENC_SEANET_CONV, 0, "weight"), false);
+                    if (enc_conv0_w != nullptr) {
+                        enc.available = true;
+                        enc.seanet_conv.resize(6);
+                        static constexpr int CONV_LAYERS[6] = { 0, 3, 6, 9, 12, 14 };
+                        for (int i = 0; i < 6; i++) {
+                            enc.seanet_conv[i].w = i == 0 ? enc_conv0_w :
+                                get_tensor(string_format(TN_A_ENC_SEANET_CONV, CONV_LAYERS[i], "weight"));
+                            enc.seanet_conv[i].b = get_tensor(string_format(TN_A_ENC_SEANET_CONV, CONV_LAYERS[i], "bias"));
+                        }
+                        static constexpr int RES_LAYERS[4] = { 1, 4, 7, 10 };
+                        enc.seanet_res.resize(4);
+                        for (int i = 0; i < 4; i++) {
+                            enc.seanet_res[i].res1.w = get_tensor(string_format(TN_A_ENC_SEANET_RES1, RES_LAYERS[i], "weight"));
+                            enc.seanet_res[i].res1.b = get_tensor(string_format(TN_A_ENC_SEANET_RES1, RES_LAYERS[i], "bias"));
+                            enc.seanet_res[i].res2.w = get_tensor(string_format(TN_A_ENC_SEANET_RES2, RES_LAYERS[i], "weight"));
+                            enc.seanet_res[i].res2.b = get_tensor(string_format(TN_A_ENC_SEANET_RES2, RES_LAYERS[i], "bias"));
+                        }
+                        enc.layers.resize(8);
+                        for (int il = 0; il < 8; il++) {
+                            auto & layer = enc.layers[il];
+                            layer.attn_norm_w = get_tensor(string_format(TN_A_ENC_TFM_ATTN_NORM, il, "weight"));
+                            layer.attn_norm_b = get_tensor(string_format(TN_A_ENC_TFM_ATTN_NORM, il, "bias"));
+                            layer.attn_q_w    = get_tensor(string_format(TN_A_ENC_TFM_ATTN_Q,    il, "weight"));
+                            layer.attn_k_w    = get_tensor(string_format(TN_A_ENC_TFM_ATTN_K,    il, "weight"));
+                            layer.attn_v_w    = get_tensor(string_format(TN_A_ENC_TFM_ATTN_V,    il, "weight"));
+                            layer.attn_o_w    = get_tensor(string_format(TN_A_ENC_TFM_ATTN_O,    il, "weight"));
+                            layer.attn_scale  = get_tensor(string_format(TN_A_ENC_TFM_ATTN_SCALE, il));
+                            layer.ffn_norm_w  = get_tensor(string_format(TN_A_ENC_TFM_FFN_NORM,  il, "weight"));
+                            layer.ffn_norm_b  = get_tensor(string_format(TN_A_ENC_TFM_FFN_NORM,  il, "bias"));
+                            layer.ffn_up_w    = get_tensor(string_format(TN_A_ENC_TFM_FFN_UP,    il, "weight"));
+                            layer.ffn_down_w  = get_tensor(string_format(TN_A_ENC_TFM_FFN_DOWN,  il, "weight"));
+                            layer.ffn_scale   = get_tensor(string_format(TN_A_ENC_TFM_FFN_SCALE, il));
+                        }
+                        enc.downsample_w = get_tensor(string_format(TN_A_ENC_DOWNSAMPLE, "weight"));
+                        enc.sem_in_w     = get_tensor(string_format(TN_A_ENC_QUANT_SEM_IN, "weight"));
+                        enc.sem_cb_w     = get_tensor(string_format(TN_A_ENC_QUANT_SEM_CB, "weight"));
+                        enc.aco_in_w     = get_tensor(string_format(TN_A_ENC_QUANT_ACO_IN, "weight"));
+                        enc.aco_cb_w.resize(15);
+                        for (int q = 0; q < 15; q++) {
+                            enc.aco_cb_w[q] = get_tensor(string_format(TN_A_ENC_QUANT_ACO_CB, q, "weight"));
+                        }
+                    }
                 } break;
             case PROJECTOR_TYPE_VOXTRAL:
             case PROJECTOR_TYPE_VOXTRAL_RT:
@@ -3828,10 +4014,18 @@ struct clip_model_loader {
 
             // alloc memory and offload data
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
-            ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+            // ggml-axera: the file mapped as the weights, as llama.cpp maps the model. An adapter copies what its
+            // kernels read into device memory and drops the pages, so the weights are not held twice (device memory
+            // is the board's RAM); a tensor read on the CPU later faults its pages in again.
+            const bool mapped = !ctx_clip.no_alloc && clip_map_weights(ctx_clip, fname, tensors_to_load, tensor_offset);
+            if (!mapped) {
+                ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
+            }
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
-            if (!ctx_clip.no_alloc) {
+            if (mapped) {
+                LOG_DBG("%s: mapped %zu tensors of %s\n", __func__, tensors_to_load.size(), fname.c_str());
+            } else if (!ctx_clip.no_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
@@ -3990,9 +4184,45 @@ struct clip_model_loader {
     }
 
     // only initialize backend buffers, but do not allocate them yet
+    // Let an Axera adapter load its one-time weight banks while the model is opened, not inside the first image
+    // request. Adapters without host-side setup keep the default no-op prewarm.
+    static void prewarm_backend(clip_ctx & ctx_clip, ggml_cgraph * gf) {
+        if (!ctx_clip.backend || ctx_clip.backend == ctx_clip.backend_cpu) {
+            if (clip_prof_on()) {
+                fprintf(stderr, "clip prof: prewarm skipped (backend=%p cpu=%p)\n",
+                        (void *) ctx_clip.backend, (void *) ctx_clip.backend_cpu);
+            }
+            return;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx_clip.backend));
+        auto fn = (void (*)(ggml_backend_t, ggml_cgraph *))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_prewarm_graph");
+        const int64_t t0 = clip_prof_on() ? clip_prof_us() : 0;
+        if (fn) {
+            fn(ctx_clip.backend, gf);
+        }
+        if (clip_prof_on()) {
+            fprintf(stderr, "clip prof: prewarm backend=%s reg=%p fn=%p took %.3f ms\n",
+                    ggml_backend_name(ctx_clip.backend), (void *) reg, (void *) fn,
+                    (clip_prof_us() - t0) / 1e3);
+        }
+    }
+
     static support_info_graph reserve_compute_meta(clip_ctx & ctx_clip, const clip_image_f32_batch & batch) {
         ggml_cgraph * gf = clip_get_graph_builder(&ctx_clip, batch)->build();
         ggml_backend_sched_reserve(ctx_clip.sched.get(), gf);
+        // reserve() only sizes the buffers; tensor data pointers are assigned by alloc_graph(). Let an Axera adapter
+        // load its weight banks from the allocated measurement graph, then release the allocation for real calls.
+        const bool alloc_ok = ggml_backend_sched_alloc_graph(ctx_clip.sched.get(), gf);
+        if (clip_prof_on()) {
+            fprintf(stderr, "clip prof: reserve alloc for prewarm=%d nodes=%d\n", (int) alloc_ok, ggml_graph_n_nodes(gf));
+        }
+        if (alloc_ok) {
+            if (!ctx_clip.no_alloc) {  // (a measuring context has no weight data to load)
+                prewarm_backend(ctx_clip, gf);
+            }
+            ggml_backend_sched_reset(ctx_clip.sched.get());
+        }
 
         ctx_clip.mem_compute.clear();
         for (size_t i = 0; i < ctx_clip.backend_ptrs.size(); ++i) {
@@ -4673,6 +4903,66 @@ bool clip_image_batch_encode(clip_ctx * ctx, int n_threads, const clip_image_f32
     return clip_encode(ctx, &params);
 }
 
+bool clip_qwen3tts_audio_encode_codes(clip_ctx * ctx, int n_threads,
+                                      const float * samples, size_t n_samples, std::vector<int32_t> & out_codes) {
+    if (ctx->model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN || !ctx->model.qwen3tts_enc.available) {
+        return false;
+    }
+
+    clip_image_f32 wav;
+    wav.set_size({(int) n_samples, 1}, false, true);
+    wav.cpy_buf(std::vector<float>(samples, samples + n_samples));
+
+    clip_image_f32_batch batch;
+    batch.is_audio = true;
+    batch.entries.push_back(std::move(wav));
+
+    clip_encode_params params;
+    params.imgs        = &batch;
+    params.n_threads   = n_threads;
+    params.gen_process = CLIP_GEN_PROCESS_ENCODE_CODES;
+    params.out_codes   = &out_codes;
+    return clip_encode(ctx, &params);
+}
+
+bool clip_qwen3tts_codec_embd(clip_ctx * ctx, const int32_t * codes, size_t n_codes,
+                              std::vector<float> & out_embd) {
+    const auto & model = ctx->model;
+    if (ctx->model.proj_type != PROJECTOR_TYPE_QWEN3TTS_GEN || model.gen_code_embd_w == nullptr) {
+        return false;
+    }
+    if (n_codes != (size_t) model.gen_code_embd_w->ne[2]) {
+        return false;
+    }
+
+    const ggml_tensor * table = model.gen_code_embd_w;
+    const int64_t n_embd = table->ne[0];
+    const int64_t vocab  = table->ne[1];
+    out_embd.assign((size_t) n_embd, 0.0f);
+
+    const auto * traits = ggml_get_type_traits(table->type);
+    const size_t row_size = ggml_row_size(table->type, n_embd);
+    std::vector<uint8_t> row(row_size);
+    std::vector<float>   row_f32((size_t) n_embd);
+    for (size_t q = 0; q < n_codes; q++) {
+        if (codes[q] < 0 || codes[q] >= vocab) {
+            return false;
+        }
+        ggml_backend_tensor_get(table, row.data(), q * table->nb[2] + (size_t) codes[q] * table->nb[1], row_size);
+        if (table->type == GGML_TYPE_F32) {
+            memcpy(row_f32.data(), row.data(), row_size);
+        } else if (traits->to_float != nullptr) {
+            traits->to_float(row.data(), row_f32.data(), n_embd);
+        } else {
+            return false;
+        }
+        for (int64_t i = 0; i < n_embd; i++) {
+            out_embd[(size_t) i] += row_f32[(size_t) i];
+        }
+    }
+    return true;
+}
+
 // persisted state slots of the gen-audio decoder, per pipeline
 static std::vector<c2w_state_slot> list_gen_state_slots(const clip_hparams & hparams, const clip_model & model) {
     switch (model.proj_type) {
@@ -4733,6 +5023,8 @@ void clip_enc_state_free(clip_enc_state * state) {
 }
 
 bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+    const int64_t t_call0 = clip_prof_us();
+    clip_raw_frames_guard raw_guard(clip_axera_set_raw_frames_proc());
     const clip_image_f32_batch & imgs = *params->imgs;
     int n_batch_cur = imgs.entries.size();
 
@@ -4752,13 +5044,31 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         ctx->rng.seed(params->seed == UINT32_MAX ? std::random_device{}() : params->seed);
     }
 
-    // build the inference graph
-    ggml_backend_sched_reset(ctx->sched.get());
-    ggml_cgraph * gf = clip_get_graph_builder(ctx, imgs, params)->build();
-    if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
-        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
-        return false;
+    // build the inference graph (a Qwen3-TTS code generation step: the previous step's, if it is one with the same
+    // parameters, still allocated)
+    const bool gen_code = ctx->proj_type() == PROJECTOR_TYPE_QWEN3TTS_GEN && params->gen_process == CLIP_GEN_PROCESS_GEN_CODE;
+    ggml_cgraph * gf = nullptr;
+    int64_t t_build0 = 0, t_build1 = 0, t_alloc1 = 0, t_input0 = 0, t_input1 = 0, t_compute1 = 0, t_out1 = 0;
+    if (gen_code && ctx->gen_code_graph && ctx->gen_code_top_k == params->top_k && ctx->gen_code_top_p == params->top_p) {
+        gf = ctx->gen_code_graph;
+    } else {
+        ctx->gen_code_graph = nullptr;
+        ggml_backend_sched_reset(ctx->sched.get());
+        t_build0 = clip_prof_us();
+        gf = clip_get_graph_builder(ctx, imgs, params)->build();
+        t_build1 = clip_prof_us();
+        if (!ggml_backend_sched_alloc_graph(ctx->sched.get(), gf)) {
+            LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+            return false;
+        }
+        t_alloc1 = clip_prof_us();
+        if (gen_code) {
+            ctx->gen_code_graph = gf;
+            ctx->gen_code_top_k = params->top_k;
+            ctx->gen_code_top_p = params->top_p;
+        }
     }
+    t_input0 = clip_prof_us();
 
     // set inputs
     const auto & model   = ctx->model;
@@ -4859,46 +5169,93 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
     // set input pixel values
     if (!imgs.is_audio) {
-        size_t nelem = 0;
-        for (const auto & img : imgs.entries) {
-            nelem += img.nx() * img.ny() * 3;
+        const int64_t t_raw0 = clip_prof_us();
+        std::vector<ggml_axera_raw_frame> raw_frames;
+        if (std::string(ggml_backend_name(ctx->backend)) == GGML_AXERA_NAME && clip_model_uses_raw_frames(ctx) && raw_guard.set) {
+            bool all_raw = true;
+            raw_frames.reserve(imgs.entries.size());
+            for (const auto & img : imgs.entries) {
+                if (!img.has_raw_u8() || img.get_raw_u8().size() != (size_t) img.nx() * img.ny() * 3) {
+                    all_raw = false;
+                    break;
+                }
+                raw_frames.push_back({ img.get_raw_u8().data(), img.nx(), img.ny() });
+            }
+            // The LightNav pulsar2 adapters consume one two-frame tubelet per graph.  A still image is one raw frame;
+            // the adapter supplies it as both temporal frames.  Other batch sizes keep the generic F32 path below.
+            if (all_raw && (raw_frames.size() == 1 || raw_frames.size() == 2)) {
+                raw_guard.set(raw_frames.data(), (int32_t) raw_frames.size());
+                raw_guard.active = true;
+                if (clip_prof_on()) {
+                    fprintf(stderr, "clip prof: raw_u8 frames=%zu total %.3f ms\n",
+                            raw_frames.size(), (clip_prof_us() - t_raw0) / 1e3);
+                }
+            }
         }
-        std::vector<float> inp_raw(nelem);
 
-        // layout of data (note: the channel dim is unrolled to better visualize the layout):
-        //
-        // ┌──W──┐
-        // │     H │  channel = R
-        // ├─────┤ │
-        // │     H │  channel = G
-        // ├─────┤ │
-        // │     H │  channel = B
-        // └─────┘ │
-        //   ──────┘ x B
+        if (!raw_guard.active) {
+            size_t nelem = 0;
+            for (const auto & img : imgs.entries) {
+                nelem += img.nx() * img.ny() * 3;
+            }
+            std::vector<float> inp_raw(nelem);
 
-        // IMPORTANT: [QWEN_VIDEO] the batch dim is currently used for temporal dim in Qwen-VL models
-        // All entries must have the same spatial size (enforced by can_batch_with() during merging)
-        {
+            // layout of data (note: the channel dim is unrolled to better visualize the layout):
+            //
+            // ┌──W──┐
+            // │     H │  channel = R
+            // ├─────┤ │
+            // │     H │  channel = G
+            // ├─────┤ │
+            // │     H │  channel = B
+            // └─────┘ │
+            //   ──────┘ x B
+
+            // IMPORTANT: [QWEN_VIDEO] the batch dim is currently used for temporal dim in Qwen-VL models
+            // All entries must have the same spatial size (enforced by can_batch_with() during merging)
             const int nx = imgs.entries[0].nx();
             const int ny = imgs.entries[0].ny();
             const int n  = nx * ny;
 
             for (int b = 0; b < n_batch_cur; b++) {
                 LOG_DBG("%s: copying image %d/%d to input buffer (nx=%d, ny=%d)\n", __func__, b+1, n_batch_cur, nx, ny);
-                const auto & buf = imgs.entries[b].get_ro_buf();
+                const auto & img = imgs.entries[b];
                 float * batch_entry = inp_raw.data() + b * (3*n);
-                for (int y = 0; y < ny; y++) {
-                    for (int x = 0; x < nx; x++) {
-                        size_t base_src = 3*(y * nx + x);
-                        size_t base_dst =    y * nx + x;
-                        batch_entry[      base_dst] = buf[base_src    ];
-                        batch_entry[1*n + base_dst] = buf[base_src + 1];
-                        batch_entry[2*n + base_dst] = buf[base_src + 2];
+                if (img.has_raw_u8()) {
+                    const auto & raw = img.get_raw_u8();
+                    if (raw.size() != (size_t) 3*n) {
+                        LOG_ERR("%s: raw image %d has %zu bytes, expected %zu\n", __func__, b, raw.size(), (size_t) 3*n);
+                        return false;
+                    }
+                    for (int y = 0; y < ny; y++) {
+                        for (int x = 0; x < nx; x++) {
+                            const size_t base_src = 3*(y * nx + x);
+                            const size_t base_dst =    y * nx + x;
+                            batch_entry[      base_dst] = raw[base_src    ] / 127.5f - 1.0f;
+                            batch_entry[1*n + base_dst] = raw[base_src + 1] / 127.5f - 1.0f;
+                            batch_entry[2*n + base_dst] = raw[base_src + 2] / 127.5f - 1.0f;
+                        }
+                    }
+                } else {
+                    const auto & buf = img.get_ro_buf();
+                    for (int y = 0; y < ny; y++) {
+                        for (int x = 0; x < nx; x++) {
+                            const size_t base_src = 3*(y * nx + x);
+                            const size_t base_dst =    y * nx + x;
+                            batch_entry[      base_dst] = buf[base_src    ];
+                            batch_entry[1*n + base_dst] = buf[base_src + 1];
+                            batch_entry[2*n + base_dst] = buf[base_src + 2];
+                        }
                     }
                 }
             }
+            const int64_t t_raw1 = clip_prof_us();
+            set_input_f32("inp_raw", inp_raw);
+            if (clip_prof_on()) {
+                fprintf(stderr, "clip prof: inp_raw layout %.3f ms upload %.3f ms (%zu floats)\n",
+                        (t_raw1 - t_raw0) / 1e3, (clip_prof_us() - t_raw1) / 1e3, nelem);
+            }
         }
-        set_input_f32("inp_raw", inp_raw);
 
     } else if (params->gen_process != CLIP_GEN_PROCESS_GEN_WAV) {
         // audio input. GEN_WAV is not here: it takes codes or feats, set in the switch below
@@ -5066,6 +5423,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
             {
+                if (std::string(ggml_backend_name(ctx->backend)) == "AXERA") {
+                    break; // the Axera vision kernel builds its own window layout from inp_raw
+                }
                 const bool is_4x = hparams.n_merge == 2;
 
                 // SigLIP position buckets (same as resampler path)
@@ -5122,6 +5482,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
                     // block-diagonal attention mask: tokens in the same 4-token
                     // window attend to each other (mask = 0), all other positions
                     // are masked out (-inf). matches the window-major reorder above.
+                    const int64_t t_mask0 = clip_prof_us();
                     std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
                     for (int wi = 0; wi < n_pos / 4; wi++) {
                         for (int i = 0; i < 4; i++) {
@@ -5130,7 +5491,12 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
                             }
                         }
                     }
+                    const int64_t t_mask1 = clip_prof_us();
                     set_input_attn_mask(window_mask_data);
+                    if (clip_prof_on()) {
+                        fprintf(stderr, "clip prof: window mask n=%d fill %.3f ms upload %.3f ms\n", n_pos,
+                                (t_mask1 - t_mask0) / 1e3, (clip_prof_us() - t_mask1) / 1e3);
+                    }
 
                     // ViT merger 2x2 downsample indices
                     auto vit_merger_ds_0 = make_ds_idx(0, 0, half_h, half_w, pos_w);
@@ -5651,12 +6017,32 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
             } break;
         case PROJECTOR_TYPE_QWEN3TTS_GEN:
             {
+                if (params->gen_process == CLIP_GEN_PROCESS_ENCODE_CODES) {
+                    // dense causal sliding-window mask of the speech tokenizer transformer
+                    const int64_t n_tok = ggml_nelements(get_inp_tensor("inp_pos"));
+                    std::vector<int32_t> positions((size_t) n_tok);
+                    for (int64_t i = 0; i < n_tok; i++) {
+                        positions[(size_t) i] = (int32_t) i;
+                    }
+                    set_input_i32("inp_pos", positions);
+
+                    std::vector<float> mask((size_t) n_tok * n_tok, -INFINITY);
+                    for (int64_t q = 0; q < n_tok; q++) {
+                        for (int64_t k = 0; k < n_tok; k++) {
+                            if (k <= q && k > q - 250) {
+                                mask[(size_t) q * n_tok + k] = 0.0f;
+                            }
+                        }
+                    }
+                    set_input_attn_mask(mask);
+                    break;
+                }
                 if (params->gen_process == CLIP_GEN_PROCESS_GEN_WAV) {
                     GGML_ASSERT(params->codes != nullptr);
 
-                    // frame-major input to group-major, rear-padded with code 0 up to one window
+                    // frame-major input to group-major, rear-padded with code 0 up to the batch
                     const int64_t n_codes  = model.gen_code_head_w->ne[2] + 1;
-                    const int64_t n_frames_w = hparams.wav_tfm_swa;
+                    const int64_t n_frames_w = clip_qwen3tts_wav_frames(ctx, params->codes->size());
                     const int64_t n_frames   = (int64_t) params->codes->size() / n_codes;
                     GGML_ASSERT(n_frames > 0 && n_frames <= n_frames_w);
 
@@ -6130,7 +6516,9 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         }
     }
 
+    t_input1 = clip_prof_us();
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
+    t_compute1 = clip_prof_us();
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
@@ -6145,7 +6533,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0]);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
-            GGML_ABORT("Invalid number of output tokens");
+            return false;
         }
 
         LOG_DBG("%s: output embedding shape [%d, %d, %d]\n", __func__,
@@ -6157,12 +6545,20 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
         if (!out_batch_embd.empty()) {
             if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
                 LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
-                GGML_ABORT("Output buffer size mismatch");
+                return false;
             }
             ggml_backend_tensor_get(embeddings, out_batch_embd.data(), 0, ggml_nbytes(embeddings));
         } else {
             LOG_WRN("%s: output buffer is empty, skipping copy\n", __func__);
         }
+    }
+    t_out1 = clip_prof_us();
+    if (clip_prof_on()) {
+        fprintf(stderr,
+                "clip prof: call graph_build %.3f ms alloc %.3f ms inputs %.3f ms compute %.3f ms out_read %.3f ms total %.3f ms\n",
+                (t_build1 - t_build0) / 1e3, (t_alloc1 - t_build1) / 1e3,
+                (t_input1 - t_input0) / 1e3, (t_compute1 - t_input1) / 1e3,
+                (t_out1 - t_compute1) / 1e3, (t_out1 - t_call0) / 1e3);
     }
 
     //
@@ -6206,7 +6602,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
 
         // drop the tail audio that comes from the code-0 rear padding
         const int64_t n_codes    = params->codes ? model.gen_code_head_w->ne[2] + 1 : 0;
-        const int64_t n_frames_w = hparams.wav_tfm_swa;
+        const int64_t n_frames_w = params->codes ? clip_qwen3tts_wav_frames(ctx, params->codes->size()) : hparams.wav_tfm_swa;
         const int64_t n_frames   = params->codes ? (int64_t) params->codes->size() / n_codes : n_frames_w;
         if (n_frames < n_frames_w) {
             const size_t hop = out_audio.size() / n_frames_w;

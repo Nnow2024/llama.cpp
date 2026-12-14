@@ -16,7 +16,7 @@ struct mtmd_image_preproc_out {
     int grid_x = 0;
     int grid_y = 0;
 
-    void append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized = true);
+    void append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized = true, bool raw_u8 = false);
     void append(const clip_hparams & hparams, const std::vector<clip_image_u8> & imgs, bool normalized = true);
     void append(const clip_hparams & hparams, clip_image_f32 & img, bool normalized = true);
 
@@ -29,8 +29,14 @@ struct mtmd_image_preproc_out {
 // base class, models must inherit from this class
 struct mtmd_image_preprocessor {
     const clip_hparams & hparams;
+    const bool           raw_u8;
+    int                  fixed_width  = 0;
+    int                  fixed_height = 0;
+    int                  fixed_frames = 0;
 
-    mtmd_image_preprocessor(const clip_ctx * ctx): hparams(*clip_get_hparams(ctx)) {}
+    explicit mtmd_image_preprocessor(const clip_ctx * ctx): hparams(*clip_get_hparams(ctx)), raw_u8(clip_model_uses_raw_frames(ctx)) {
+        clip_model_vit_fixed_geometry(ctx, &fixed_width, &fixed_height, &fixed_frames);
+    }
 
     virtual ~mtmd_image_preprocessor() = default;
     virtual mtmd_image_preproc_out preprocess(const clip_image_u8 & img) const = 0;
@@ -169,9 +175,11 @@ struct mtmd_image_preprocessor_minicpmv : mtmd_image_preprocessor_llava_uhd {
     slice_instructions get_slice_instructions(const clip_image_size & original_size) const override;
 
 protected:
-    // always patch_size * 4, even in 4x mode (the 2x2 vit_merger slot stays)
+    // MiniCPM-V defaults to patch_size * 4; the OCR image processor aligns to
+    // its actual downsample factor (2 for 4x mode), carried in the GGUF.
     int get_slice_align() const override {
-        return hparams.patch_size * 4;
+        const int merge = hparams.minicpmv_slice_align_merge > 0 ? hparams.minicpmv_slice_align_merge : 4;
+        return hparams.patch_size * merge;
     }
 
     // Python's round() breaks ties to even, unlike std::round

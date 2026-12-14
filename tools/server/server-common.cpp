@@ -16,7 +16,12 @@
 #include <cstring>
 #include <type_traits>
 #include <chrono>
+#include <atomic>
 #include <thread>
+#include <mutex>
+#include <algorithm>
+#include <array>
+#include <string_view>
 
 #ifdef _WIN32
 // windows.h defines min and max as macros, which breaks std::min and std::max
@@ -264,64 +269,41 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 // base64 utils (TODO: use the base64::decode from base64.hpp)
 //
 
-static const std::string base64_chars =
-             "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-             "abcdefghijklmnopqrstuvwxyz"
-             "0123456789+/";
-
-static inline bool is_base64(uint8_t c) {
-    return (isalnum(c) || (c == '+') || (c == '/'));
-}
-
-static inline raw_buffer base64_decode(const std::string & encoded_string) {
-    int i = 0;
-    int j = 0;
-    int in_ = 0;
-
-    int in_len = encoded_string.size();
-
-    uint8_t char_array_4[4];
-    uint8_t char_array_3[3];
+static inline raw_buffer base64_decode(std::string_view encoded) {
+    static const std::array<int8_t, 256> table = [] {
+        std::array<int8_t, 256> t{};
+        t.fill(-1);
+        const char * alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; i < 64; ++i) {
+            t[(uint8_t) alphabet[i]] = (int8_t) i;
+        }
+        return t;
+    }();
 
     raw_buffer ret;
-
-    while (in_len-- && (encoded_string[in_] != '=') && is_base64(encoded_string[in_])) {
-        char_array_4[i++] = encoded_string[in_]; in_++;
-        if (i == 4) {
-            for (i = 0; i < 4; i++) {
-                char_array_4[i] = base64_chars.find(char_array_4[i]);
-            }
-
-            char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-            char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-            char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-            for (i = 0; (i < 3); i++) {
-                ret.push_back(char_array_3[i]);
-            }
-
-            i = 0;
+    ret.reserve(encoded.size() / 4 * 3 + 3);
+    uint32_t acc = 0;
+    int      n   = 0;
+    for (unsigned char c : encoded) {
+        const int8_t v = table[c];
+        if (v < 0) {
+            break; // '=' padding or the first invalid byte ends the payload, as before
+        }
+        acc = (acc << 6) | (uint32_t) v;
+        if (++n == 4) {
+            ret.push_back((uint8_t) (acc >> 16));
+            ret.push_back((uint8_t) (acc >> 8));
+            ret.push_back((uint8_t) acc);
+            acc = 0;
+            n   = 0;
         }
     }
-
-    if (i) {
-        for (j = i; j < 4; j++) {
-            char_array_4[j] = 0;
-        }
-
-        for (j = 0; j < 4; j++) {
-            char_array_4[j] = base64_chars.find(char_array_4[j]);
-        }
-
-        char_array_3[0] = ((char_array_4[0]      ) << 2) + ((char_array_4[1] & 0x30) >> 4);
-        char_array_3[1] = ((char_array_4[1] & 0xf) << 4) + ((char_array_4[2] & 0x3c) >> 2);
-        char_array_3[2] = ((char_array_4[2] & 0x3) << 6) +   char_array_4[3];
-
-        for (j = 0; j < i - 1; j++) {
-            ret.push_back(char_array_3[j]);
-        }
+    if (n == 2) {
+        ret.push_back((uint8_t) (acc >> 4));
+    } else if (n == 3) {
+        ret.push_back((uint8_t) (acc >> 10));
+        ret.push_back((uint8_t) (acc >> 2));
     }
-
     return ret;
 }
 
@@ -948,6 +930,202 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
     return prompt_tokens;
 }
 
+// Tokenizing an agent's growing chat history again on every turn is pure repeated work: the rendered prompt keeps the
+// previous turn as a prefix and only the tail is new. Keep the last two tokenizations and reuse their tokens up to a
+// token boundary before the common prefix, tokenizing only the rest. The splice is only taken when the tail's first
+// tokens reproduce the cached ones exactly, so the result is the same sequence common_tokenize() would produce.
+struct tokenize_cache_entry {
+    std::string          text;
+    std::vector<llama_token> tokens;
+    std::vector<size_t>  offsets; // byte offset of each token, plus the text size
+    bool                 add_special = false;
+    bool                 parse_special = false;
+    bool                 offsets_ok = false;
+    size_t               offsets_valid_bytes  = 0; // offsets[0..offsets_valid_tokens] are usable
+    size_t               offsets_valid_tokens = 0;
+    uint64_t             stamp = 0;
+};
+
+static bool tokenize_cache_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_TOKENIZE_CACHE");
+        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+    }();
+    return on;
+}
+
+static bool tokenize_cache_debug() {
+    static const bool on = getenv("LLAMA_TOKENIZE_CACHE_CHECK") != nullptr;
+    return on;
+}
+
+static bool build_token_offsets(const llama_vocab * vocab, tokenize_cache_entry & e) {
+    if (e.offsets_ok) {
+        return true;
+    }
+    e.offsets.resize(e.tokens.size() + 1);
+    size_t pos = 0;
+    for (size_t i = 0; i < e.tokens.size(); i++) {
+        const std::string piece = common_token_to_piece(vocab, e.tokens[i], true);
+        if (piece.empty()) {
+            // a token the tokenizer added on its own (BOS) or a control token that has no text form
+            e.offsets[i] = pos;
+            continue;
+        }
+        if (piece.size() > e.text.size() - pos || e.text.compare(pos, piece.size(), piece) != 0) {
+            // A generated assistant reply can tokenize in a way that does not reproduce its text exactly. The offsets
+            // before it are still valid, and a cache hit only ever needs the prefix up to the common part.
+            e.offsets_valid_tokens = i;
+            e.offsets_valid_bytes  = pos;
+            if (tokenize_cache_debug()) {
+                fprintf(stderr, "tokenize cache: token %zu has a non-text piece at byte %zu (usable prefix %zu bytes)\n",
+                        i, pos, pos);
+            }
+            return false;
+        }
+        e.offsets[i] = pos;
+        pos += piece.size();
+    }
+    e.offsets[e.tokens.size()] = pos;
+    e.offsets_valid_tokens = e.tokens.size();
+    e.offsets_valid_bytes  = pos;
+    e.offsets_ok = pos == e.text.size();
+    return e.offsets_ok;
+}
+
+static llama_tokens tokenize_string_cached(const llama_vocab * vocab, const std::string & text,
+                                           bool add_special, bool parse_special) {
+    if (!tokenize_cache_enabled() || !add_special || !parse_special || text.size() < 1024) {
+        if (tokenize_cache_debug()) {
+            fprintf(stderr, "tokenize cache: bypass (enabled %d, special %d/%d, text %zu bytes)\n",
+                    (int) tokenize_cache_enabled(), (int) add_special, (int) parse_special, text.size());
+        }
+        return common_tokenize(vocab, text, add_special, parse_special);
+    }
+    static std::mutex mu;
+    static std::vector<tokenize_cache_entry> entries;
+    static uint64_t stamp = 0;
+
+    tokenize_cache_entry cached;
+    bool have_cached = false;
+    size_t lcp = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        tokenize_cache_entry * best = nullptr;
+        for (auto & e : entries) {
+            if (e.add_special != add_special || e.parse_special != parse_special || e.text.empty()) {
+                continue;
+            }
+            size_t n = std::min(e.text.size(), text.size());
+            size_t i = 0;
+            while (i < n && e.text[i] == text[i]) {
+                i++;
+            }
+            if (i > lcp) {
+                lcp  = i;
+                best = &e;
+            }
+        }
+        if (best) {
+            best->stamp = ++stamp;
+            // The splice below backs off 256 bytes from the common prefix, so a cached entry whose offsets break
+            // later in the text can still serve the unchanged prefix.
+            const size_t need = lcp > 256 ? lcp - 256 : 0;
+            if (!build_token_offsets(vocab, *best) && best->offsets_valid_bytes < need) {
+                best = nullptr;
+            }
+        }
+        if (best) {
+            // Another request may replace this slot while the tail is tokenized. Keep the data local so no lock is
+            // held across llama_tokenize(), which can take milliseconds on a long agent prompt.
+            cached = *best;
+            have_cached = true;
+        }
+    }
+
+    llama_tokens out;
+    bool spliced = false;
+    if (have_cached && lcp > 512 && cached.text.size() <= text.size()) {
+        // back off a few tokens so a merge across the split cannot change the boundary token
+        size_t i0 = 0;
+        const size_t keep = 256;
+        if (lcp > keep) {
+            const size_t want = lcp - keep;
+            size_t lo = 0, hi = cached.offsets_valid_tokens;
+            while (lo < hi) {
+                const size_t mid = (lo + hi) / 2;
+                if (cached.offsets[mid] <= want) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            i0 = lo > 0 ? lo - 1 : 0;
+        }
+        if (i0 > 0 && i0 < cached.offsets_valid_tokens) {
+            const size_t split = cached.offsets[i0];
+            llama_tokens tail = common_tokenize(vocab, text.substr(split), false, parse_special);
+            // Only the tokens that lie entirely before the common prefix must match the cached ones. Tokens after the
+            // edit come from the new text by construction; demanding that the whole old tail match would reject every
+            // run that edits an earlier message, which is exactly the agent's usual case.
+            size_t n_common = 0;
+            while (i0 + n_common < cached.offsets_valid_tokens && cached.offsets[i0 + n_common + 1] <= lcp) {
+                ++n_common;
+            }
+            bool same = tail.size() >= n_common;
+            for (size_t k = 0; same && k < n_common; k++) {
+                same = tail[k] == cached.tokens[i0 + k];
+            }
+            if (same) {
+                out.assign(cached.tokens.begin(), cached.tokens.begin() + i0);
+                out.insert(out.end(), tail.begin(), tail.end());
+                spliced = true;
+            }
+        }
+    }
+    if (spliced) {
+        static const bool check = getenv("LLAMA_TOKENIZE_CACHE_CHECK") != nullptr;
+        if (check) {
+            llama_tokens full = common_tokenize(vocab, text, add_special, parse_special);
+            if (full != out) {
+                fprintf(stderr, "tokenize cache: MISMATCH (%zu vs %zu tokens), using the full result\n", out.size(), full.size());
+                out  = std::move(full);
+                spliced = false;
+            }
+        }
+    }
+    if (tokenize_cache_debug()) {
+        fprintf(stderr, "tokenize cache: text %zu bytes, lcp %zu, cached %d, spliced %d, tokens %zu\n",
+                text.size(), lcp, (int) have_cached, (int) spliced, out.size());
+    }
+    if (!spliced) {
+        out = common_tokenize(vocab, text, add_special, parse_special);
+    }
+
+    // remember this tokenization for the next turn; two entries cover the active slot and a previous prompt
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        tokenize_cache_entry * slot = nullptr;
+        if (entries.size() < 2) {
+            entries.emplace_back();
+            slot = &entries.back();
+        } else {
+            slot = &*std::min_element(entries.begin(), entries.end(),
+                                      [](const auto & a, const auto & b) { return a.stamp < b.stamp; });
+        }
+        slot->text          = text;
+        slot->tokens        = out;
+        slot->offsets.clear();
+        slot->offsets_ok    = false;
+        slot->offsets_valid_bytes  = 0;
+        slot->offsets_valid_tokens = 0;
+        slot->add_special   = add_special;
+        slot->parse_special = parse_special;
+        slot->stamp         = ++stamp;
+    }
+    return out;
+}
+
 size_t validate_utf8(const std::string& text) {
     size_t len = text.size();
     if (len == 0) return 0;
@@ -980,20 +1158,57 @@ server_tokens process_mtmd_prompt(
         const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        const llama_vocab * vocab,
+        const std::vector<bool> * mergeable,
+        const std::vector<int> * pool_spatial) {
+    static const bool perf1112 = getenv("PERF1112_PROF") != nullptr;
+    const int64_t perf_t0 = perf1112 ? ggml_time_us() : 0;
+    if (files.empty() && !is_placeholder && vocab && prompt.find(mtmd_default_marker()) == std::string::npos) {
+        // Chat requests without media still arrive here whenever the server has an mmproj loaded. They are ordinary
+        // text prompts, so use the prefix cache instead of paying mtmd_tokenize() for the whole history every turn.
+        return server_tokens(tokenize_string_cached(vocab, prompt, true, true), false);
+    }
+
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
-    for (auto & file : files) {
-        auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
+    std::vector<mtmd_helper_bitmap_wrapper> decoded(files.size(), { nullptr, nullptr });
+    {
+        std::atomic<size_t> next{ 0 };
+        const size_t workers = std::min<size_t>(4, std::max<size_t>(1, std::max(1u, std::thread::hardware_concurrency())));
+        auto one = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+                auto & file = files[i];
+                decoded[i] = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t t = 1; t < workers && t < files.size(); ++t) {
+            threads.emplace_back(one);
+        }
+        one();
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto & out = decoded[i];
         if (!out.bitmap) {
             throw std::runtime_error("Failed to load image or audio file");
+        }
+        if (mergeable && i < mergeable->size() && (*mergeable)[i]) {
+            mtmd_bitmap_set_mergeable(out.bitmap, true);
+        }
+        if (pool_spatial && i < pool_spatial->size() && (*pool_spatial)[i] > 1) {
+            mtmd_bitmap_set_pool_spatial(out.bitmap, (*pool_spatial)[i]);
         }
         bitmaps.entries.emplace_back(out.bitmap);
         if (out.video_ctx) {
             videos.emplace_back(out.video_ctx);
         }
     }
+    const int64_t perf_t1 = perf1112 ? ggml_time_us() : 0;
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1013,6 +1228,11 @@ server_tokens process_mtmd_prompt(
     if (tokenized != 0) {
         throw std::runtime_error("Failed to tokenize prompt");
     }
+    const int64_t perf_t2 = perf1112 ? ggml_time_us() : 0;
+    if (perf1112) {
+        fprintf(stderr, "PERF1112 mtmd: files=%zu decode %.2f ms, tokenize %.2f ms\n",
+                files.size(), (perf_t1 - perf_t0) / 1e3, (perf_t2 - perf_t1) / 1e3);
+    }
     auto result = server_tokens(chunks, true);
     return result;
 }
@@ -1030,8 +1250,11 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
     constexpr char JSON_STRING_PROMPT_KEY[] = "prompt_string";
     constexpr char JSON_MTMD_DATA_KEY[] = "multimodal_data";
     const bool has_mtmd = mctx != nullptr;
-    if (json_prompt.is_string() || json_is_array_of_mixed_numbers_strings(json_prompt)) {
-        // string or mixed
+    if (json_prompt.is_string()) {
+        // A string has no media chunks even when mctx is loaded; only the object form below carries multimodal_data.
+        return server_tokens(tokenize_string_cached(vocab, json_prompt.get<std::string>(), add_special, parse_special), false);
+    } else if (json_is_array_of_mixed_numbers_strings(json_prompt)) {
+        // mixed
         llama_tokens tmp = tokenize_mixed(vocab, json_prompt, add_special, parse_special);
         return server_tokens(tmp, false);
     } else if (json_is_array_of_numbers(json_prompt)) {
@@ -1047,9 +1270,9 @@ server_tokens tokenize_input_subprompt(const llama_vocab * vocab, mtmd_context *
             // JSON object with prompt and multimodal key.
             std::vector<raw_buffer> files;
             for (const auto & entry : json_prompt.at(JSON_MTMD_DATA_KEY)) {
-                files.push_back(base64_decode(entry));
+                files.push_back(base64_decode(entry.get<std::string>()));
             }
-            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt);
+            return process_mtmd_prompt(mctx, json_prompt.at(JSON_STRING_PROMPT_KEY), files, init_opt, false, vocab);
         } else {
             // Not multimodal, but contains a subobject.
             llama_tokens tmp = tokenize_mixed(vocab, json_prompt.at(JSON_STRING_PROMPT_KEY), add_special, parse_special);
@@ -1133,7 +1356,32 @@ void handle_media(
         GGML_ASSERT(media_path.back() == DIRECTORY_SEPARATOR);
     }
 
-    if (string_starts_with(url, "http")) {
+    if (string_starts_with(url, "shm://")) {
+        // LightNav raw-frame transport: the client writes a header-prefixed RGB frame into /dev/shm and sends only its
+        // name.  No base64, JSON-sized image payload or PNG decode is involved; file:// remains the general path.
+        const std::string name = url.substr(6);
+        if (!fs_validate_filename(name, false)) {
+            throw std::invalid_argument("invalid shared-frame name: " + name);
+        }
+        const char * env_dir = getenv("LIGHTNAV_RAW_DIR");
+        const std::string dir = env_dir && *env_dir ? env_dir : "/dev/shm/lightnav_frames";
+        const std::string path = dir + "/" + name;
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) {
+            throw std::invalid_argument("shared frame does not exist or cannot be opened: " + path);
+        }
+        const std::streamoff size = file.tellg();
+        if (size <= 0 || size > 64 * 1024 * 1024) {
+            throw std::invalid_argument("invalid shared frame size: " + path);
+        }
+        raw_buffer data((size_t) size);
+        file.seekg(0);
+        if (!file.read((char *) data.data(), size)) {
+            throw std::runtime_error("failed to read shared frame: " + path);
+        }
+        out_files.push_back(std::move(data));
+
+    } else if (string_starts_with(url, "http")) {
         // download remote image
         // TODO @ngxson : maybe make these params configurable
         common_remote_params params;
@@ -1169,21 +1417,23 @@ void handle_media(
         out_files.push_back(data);
 
     } else if (string_starts_with(url, "data:")) {
-        // try to decode base64 image, video, or audio
-        std::vector<std::string> parts = string_split<std::string>(url, /*separator*/ ',');
-        if (parts.size() != 2) {
+        // try to decode base64 image, video, or audio without copying the data URL twice
+        const size_t comma = url.find(',');
+        if (comma == std::string::npos) {
             throw std::invalid_argument("Invalid uri-encoded base64 value");
-        } else if (!string_starts_with(parts[0], "data:image/")
-                && !string_starts_with(parts[0], "data:video/")
-                && !string_starts_with(parts[0], "data:audio/")) {
-            throw std::invalid_argument("Invalid uri format: " + parts[0]);
-        } else if (!string_ends_with(parts[0], "base64")) {
-            throw std::invalid_argument("uri must be base64 encoded");
-        } else {
-            auto base64_data = parts[1];
-            auto decoded_data = base64_decode(base64_data);
-            out_files.push_back(decoded_data);
         }
+        const std::string_view header(url.data(), comma);
+        const bool image = header.size() >= 11 && header.compare(0, 11, "data:image/") == 0;
+        const bool video = header.size() >= 11 && header.compare(0, 11, "data:video/") == 0;
+        const bool audio = header.size() >= 11 && header.compare(0, 11, "data:audio/") == 0;
+        if (!image && !video && !audio) {
+            throw std::invalid_argument("Invalid uri format: " + std::string(header));
+        }
+        if (header.size() < 6 || header.compare(header.size() - 6, 6, "base64") != 0) {
+            throw std::invalid_argument("uri must be base64 encoded");
+        }
+        auto decoded_data = base64_decode(std::string_view(url).substr(comma + 1));
+        out_files.push_back(std::move(decoded_data));
 
     } else {
         // try as raw base64 string
@@ -1196,7 +1446,25 @@ void handle_media(
 }
 
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files,
+                                         std::vector<bool> * out_mergeable = nullptr,
+                                         std::vector<int> * out_pool_spatial = nullptr) {
+    auto note_mergeable = [&](bool mergeable) {
+        if (out_mergeable) {
+            out_mergeable->resize(out_files.size(), false);
+            if (!out_mergeable->empty()) {
+                (*out_mergeable)[out_files.size() - 1] = mergeable;
+            }
+        }
+    };
+    auto note_pool_spatial = [&](int pool_spatial) {
+        if (out_pool_spatial) {
+            out_pool_spatial->resize(out_files.size(), 1);
+            if (!out_pool_spatial->empty()) {
+                (*out_pool_spatial)[out_files.size() - 1] = pool_spatial > 1 ? pool_spatial : 1;
+            }
+        }
+    };
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "image_url") {
@@ -1204,9 +1472,14 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
 
-            json image_url = json_value(p, "image_url", json::object());
-            std::string url = json_value(image_url, "url", std::string());
+            std::string url;
+            if (p.contains("image_url") && p.at("image_url").is_object() &&
+                p.at("image_url").contains("url") && p.at("image_url").at("url").is_string()) {
+                url = p.at("image_url").at("url").get<std::string>();
+            }
             handle_media(out_files, url, opt.media_path);
+            note_mergeable(json_value(p, "mergeable", false));
+            note_pool_spatial(json_value(p, "pool_spatial", 1));
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1222,6 +1495,8 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_audio, "data",
                                     json_value(input_audio, "url", std::string()));
             handle_media(out_files, url, opt.media_path);
+            note_mergeable(false);
+            note_pool_spatial(1);
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1237,6 +1512,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             std::string url  = json_value(input_video, "data",
                                     json_value(input_video, "url", std::string()));
             handle_media(out_files, url, opt.media_path);
+            note_mergeable(false);
 
             p["type"] = "media_marker";
             p["text"] = get_media_marker();
@@ -1265,7 +1541,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     if (files.empty()) {
         return server_tokens(common_tokenize(vocab, prompt, add_special, parse_special), false);
     }
-    return process_mtmd_prompt(mctx, prompt, files, init_opt);
+    return process_mtmd_prompt(mctx, prompt, files, init_opt, false, vocab);
 }
 
 // used by /chat/completions endpoint
@@ -1274,14 +1550,50 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session)
+    common_chat_session & out_session,
+    std::vector<bool> * out_mergeable,
+    std::vector<int> * out_pool_spatial)
 {
+    static const bool perf1112 = getenv("PERF1112_PROF") != nullptr;
+    const int64_t perf_t0 = perf1112 ? ggml_time_us() : 0;
     json llama_params;
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    std::string tool_choice = "auto";
+    std::string forced_tool_name;
+    {
+        const json raw = json_value(body, "tool_choice", json("auto"));
+        if (raw.is_string()) {
+            tool_choice = raw.get<std::string>();
+        } else if (raw.is_object()) {
+            const std::string type = json_value(raw, "type", std::string());
+            if (type == "auto" || type == "none" || type == "required") {
+                tool_choice = type;
+            } else if (type == "any") {
+                tool_choice = "required";
+            } else if (type == "function") {
+                forced_tool_name = json_value(raw, "name", std::string());
+                if (forced_tool_name.empty() && raw.contains("function")) {
+                    forced_tool_name = json_value(raw.at("function"), "name", std::string());
+                }
+            } else if (type == "tool") {
+                forced_tool_name = json_value(raw, "name", std::string());
+            } else {
+                // e.g. Responses "allowed_tools" or a newer client type: keep serving with "auto"
+                SRV_WRN("unsupported tool_choice type '%s', using \"auto\"\n", type.c_str());
+            }
+            if ((type == "function" || type == "tool") && forced_tool_name.empty()) {
+                throw std::invalid_argument("tool_choice object must select a function by name");
+            }
+            if (!forced_tool_name.empty()) {
+                tool_choice = "required";
+            }
+        } else {
+            throw std::invalid_argument("tool_choice must be a string or object");
+        }
+    }
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1356,14 +1668,35 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files);
+        oaicompat_content_load_media(content, opt, out_files, out_mergeable, out_pool_spatial);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
 
+    const int64_t perf_t1 = perf1112 ? ggml_time_us() : 0;
+    if (!forced_tool_name.empty()) {
+        if (!tools.is_array()) {
+            throw std::invalid_argument("tool_choice selects a function but tools is not an array");
+        }
+        json filtered = json::array();
+        for (const json & tool : tools) {
+            const json fn = tool.is_object() ? tool.value("function", json::object()) : json::object();
+            if (json_value(fn, "name", std::string()) == forced_tool_name) {
+                filtered.push_back(tool);
+            }
+        }
+        if (filtered.empty()) {
+            throw std::invalid_argument("tool_choice selects an unknown function: " + forced_tool_name);
+        }
+        tools = std::move(filtered);
+        has_tools = true;
+    }
+
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    const int64_t perf_t2 = perf1112 ? ggml_time_us() : 0;
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
+    const int64_t perf_t3 = perf1112 ? ggml_time_us() : 0;
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
@@ -1423,8 +1756,22 @@ json oaicompat_chat_params_parse(
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         if (reasoning_effort == "none") {
             inputs.enable_thinking = false;
+            // Template kwargs are merged after the resolved flag, so stale "true" would override "none".
+            inputs.chat_template_kwargs["enable_thinking"] = json(false).dump();
             inputs.chat_template_kwargs.erase("reasoning_effort");
         } else if (!reasoning_effort.empty()) {
+            // Qwen3.8 templates use xhigh/medium/low and reject OpenAI's high/minimal names.
+            // Map the standard levels only when the template declares this exact enum.
+            const std::string tmpl_src = common_chat_templates_source(opt.tmpls.get());
+            if (tmpl_src.find("Unexpected reasoning effort") != std::string::npos &&
+                tmpl_src.find("'xhigh'") != std::string::npos &&
+                tmpl_src.find("'low'") != std::string::npos) {
+                if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
+                    reasoning_effort = "xhigh";
+                } else if (reasoning_effort == "minimal") {
+                    reasoning_effort = "low";
+                }
+            }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
@@ -1435,6 +1782,12 @@ json oaicompat_chat_params_parse(
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    const int64_t perf_t4 = perf1112 ? ggml_time_us() : 0;
+    if (perf1112) {
+        fprintf(stderr, "PERF1112 template: total %.2f ms (fields %.2f, messages %.2f, tools %.2f, render %.2f)\n",
+                (perf_t4 - perf_t0) / 1e3, (perf_t1 - perf_t0) / 1e3, (perf_t2 - perf_t1) / 1e3,
+                (perf_t3 - perf_t2) / 1e3, (perf_t4 - perf_t3) / 1e3);
+    }
 
     llama_params["prompt"] = out_session.prompt().str();
 
