@@ -1110,8 +1110,11 @@ struct dflash_model final : model {
         GGML_ASSERT(prefill_call.k && C_PRE > 0 && "axera dflash: dflash.ctx_prefill kernel required for >B context rows");
         for (int off = 0; off < n_rows; off += C_PRE) {
             const int chunk = std::min(C_PRE, n_rows - off);
-            memset(PRE_CTX_RAW->vir, 0, PRE_CTX_RAW->size);
-            memcpy(PRE_CTX_RAW->vir, raw_bf16 + (size_t) off * H, (size_t) chunk * H * sizeof(ggml_bf16_t));
+            const size_t live_bytes = (size_t) chunk * H * sizeof(ggml_bf16_t);
+            memcpy(PRE_CTX_RAW->vir, raw_bf16 + (size_t) off * H, live_bytes);
+            if (live_bytes < PRE_CTX_RAW->size) {
+                memset((char *) PRE_CTX_RAW->vir + live_bytes, 0, PRE_CTX_RAW->size - live_bytes);
+            }
             *(int32_t *) PRE_CTX_VALID->vir = chunk;
             auto * lp = (int32_t *) PRE_CTX_LOC->vir;
             for (int i = 0; i < C_PRE; ++i) {

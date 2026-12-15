@@ -2655,8 +2655,9 @@ void qwen35_moe_sgl::prefill(int64_t c0, int n, const ggml_bf16_t * x, const flo
              (size_t) (prefill_page_base + (c0 + n + PG - 1) / PG) + KVD_MARGIN);
     GGML_ASSERT((x != nullptr) + (xf != nullptr) + (toks != nullptr) == 1);
     const size_t xr           = (size_t) H * sizeof(ggml_bf16_t);
+    const bool   skip_taps    = dflash_bridge_skip_prefill_taps();
     const int    max_ctx_rows = dflash_bridge_max_ctx_rows();
-    const int    tap_start    = (max_ctx_rows > 0) ? std::max(tap_replay_prefix, n - max_ctx_rows) : tap_replay_prefix;
+    const int    tap_start    = skip_taps ? n : ((max_ctx_rows > 0) ? std::max(tap_replay_prefix, n - max_ctx_rows) : tap_replay_prefix);
     for (int r0 = 0; r0 < n; r0 += WN) {
         const int     live = std::min(WN, n - r0);
         const int64_t cell = c0 + r0;
