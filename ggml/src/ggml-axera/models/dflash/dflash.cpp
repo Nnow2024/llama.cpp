@@ -1889,21 +1889,41 @@ struct dflash_model final : model {
                     unary_ptr = unary_buf.data();
                 }
                 memset((char *) lattice->data + (size_t) beg * lattice->nb[1], 0, (size_t) H * sizeof(float));
+                static const bool fast_sel_n1 = []() {
+                    const char * e = std::getenv("LLAMA_DFLASH_FAST_SEL_N1");
+                    return !e || std::atoi(e) != 0;
+                }();
+                std::vector<float> hx_all_n1;
+                std::vector<float> grv_all_n1;
+                if (fast_sel_n1) {
+                    hx_all_n1.resize((size_t) n_pos * (size_t) H);
+                    grv_all_n1.resize((size_t) n_pos * (size_t) R);
+                    for (int pi = 0; pi < n_pos; ++pi) {
+                        ggml_bf16_to_fp32_row(all_hx + (size_t) (pi + 1) * (size_t) H,
+                                              hx_all_n1.data() + (size_t) pi * (size_t) H, H);
+                    }
+                    project_sel_hidden_batch(n_pos, hx_all_n1.data(), grv_all_n1.data());
+                }
                 axera_host_pool().run(n_pos, [&](int64_t pi) {
                     const int       r   = (int) pi + 1;
                     float *         dst = (float *) ((char *) lattice->data + (size_t) (beg + r) * lattice->nb[1]);
                     const float *   ur  = unary_ptr + (size_t) r * TOP_K;
                     const int32_t * cr  = cand_ptr + (size_t) r * TOP_K;
 
-                    thread_local std::vector<float> hx, gr, next_e, cond;
-                    hx.resize((size_t) H);
-                    gr.resize((size_t) R);
+                    thread_local std::vector<float> hx, gr_buf, next_e, cond;
                     next_e.resize((size_t) TOP_K * (size_t) R);
                     cond.resize((size_t) R);
-
-                    ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
-                    for (int d = 0; d < R; ++d) {
-                        gr[(size_t) d] = dot_f32(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
+                    const float * gr = nullptr;
+                    if (fast_sel_n1) {
+                        gr = grv_all_n1.data() + (size_t) pi * (size_t) R;
+                    } else {
+                        hx.resize((size_t) H);
+                        gr_buf.resize((size_t) R);
+                        ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
+                        for (int d = 0; d < R; ++d) {
+                            gr_buf[(size_t) d] = dot_f32(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
+                        }
+                        gr = gr_buf.data();
                     }
                     for (int s = 0; s < TOP_K; ++s) {
                         dst[s] = (float) cr[s];
