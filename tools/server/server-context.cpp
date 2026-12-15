@@ -18,6 +18,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "ggml-axera.h"
 #include "../src/llama-ext.h" // llama_set_embeddings_nextn (target h_nextn while drafting)
 #include "log.h"
 #include "sampling.h"
@@ -960,12 +961,13 @@ struct server_slot {
         }
 
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+        static const bool dflash_skip_prebuild = getenv("LLAMA_DFLASH_SKIP_PREBUILD") == nullptr || atoi(getenv("LLAMA_DFLASH_SKIP_PREBUILD")) != 0;
         if (dflash_adaptive && spec_dflash && window_mode) {
             const bool single_seq = llama_n_seq_max(ctx_tgt) == 1;
             if (!spec_gate_init) {
                 spec_gate_init = true;
                 spec_gate_on   = true;
-                if (single_seq) llama_set_prebuild_decode(ctx_tgt, false);
+                if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
             }
             if (spec_gate_locked) {
                 if (single_seq && spec_dflash_taps_on) {
@@ -975,7 +977,7 @@ struct server_slot {
                 }
                 return 0;
             }
-            if (single_seq) llama_set_prebuild_decode(ctx_tgt, false);
+            if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
         }
 
         // determine the max draft that fits the current slot state
@@ -5707,6 +5709,52 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Zero-topology-change tap skip: on non-tail chunks of a long prompt where every active DFlash slot
+        // still has >= max_ctx_rows prompt tokens remaining AFTER this sub-batch, skip tap copies & projections
+        // purely via a runtime bridge flag (never toggling ggml_tensor output flags -> zero graph rebuild).
+        static const bool skip_nontail_en = getenv("LLAMA_DFLASH_SKIP_NONTAIL_TAPS") == nullptr || atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL_TAPS")) != 0;
+        static const ggml_axera_dflash * ax_df = []() -> const ggml_axera_dflash * {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash") : nullptr;
+        }();
+        bool skip_nontail_taps = false;
+        if (skip_nontail_en && spec && !has_output && !batch.has_embd() && ax_df && ax_df->max_ctx_rows && ax_df->set_skip_prefill_taps) {
+            const int32_t max_ctx = ax_df->max_ctx_rows();
+            if (max_ctx > 0 && batch.view.size() > 0) {
+                bool all_nontail = true;
+                std::map<int32_t, int32_t> slot_max_pos;
+                for (int i = off; i < off + batch.view.size(); ++i) {
+                    const auto & bt = batch.tokens[i];
+                    if (!bt.is_prompt || bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size()) {
+                        all_nontail = false;
+                        break;
+                    }
+                    auto it = slot_max_pos.find(bt.id_slot);
+                    if (it == slot_max_pos.end() || bt.pos[0] > it->second) {
+                        slot_max_pos[bt.id_slot] = bt.pos[0];
+                    }
+                }
+                if (all_nontail && !slot_max_pos.empty()) {
+                    for (const auto & kv : slot_max_pos) {
+                        const server_slot & sl = slots[kv.first];
+                        if (!sl.task || !sl.spec_dflash) {
+                            all_nontail = false;
+                            break;
+                        }
+                        const int32_t rem_after = (int32_t) sl.task->n_tokens() - (kv.second + 1);
+                        if (rem_after < max_ctx) {
+                            all_nontail = false;
+                            break;
+                        }
+                    }
+                    skip_nontail_taps = all_nontail;
+                }
+            }
+        }
+        if (skip_nontail_taps) {
+            ax_df->set_skip_prefill_taps(1);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5716,6 +5764,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (skip_nontail_taps) {
+            ax_df->set_skip_prefill_taps(0);
+        }
 
         if (ret != 0) {
             {
@@ -5817,7 +5868,7 @@ private:
             }
             const bool df_all_locked = dflash_adaptive && sb && sb->spec_dflash && n_df_locked == batch.view.size();
             const bool dormant = (params_base.n_parallel == 1 && sb && adaptive && sb->spec_mtp && !sb->spec_gate_on) || df_all_locked;
-            const bool dormant_skip = df_all_locked || (dormant && sb && sb->spec_gate_locked);
+            const bool dormant_skip = skip_nontail_taps || df_all_locked || (dormant && sb && sb->spec_gate_locked);
             if (!dormant_skip) {
                 common_speculative_set_observe(spec.get(), dormant && batch.view.size() == 1);
             }

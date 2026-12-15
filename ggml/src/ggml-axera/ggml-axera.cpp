@@ -604,14 +604,24 @@ static int dflash_take_draft_ids_c(int32_t * ids, int32_t max_n) {
     return axera::dflash_bridge_take_draft_ids(ids, max_n);
 }
 
+static int32_t dflash_max_ctx_rows_c(void) {
+    return axera::dflash_bridge_max_ctx_rows();
+}
+
+static void dflash_set_skip_prefill_taps_c(int skip) {
+    axera::dflash_bridge_set_skip_prefill_taps(skip != 0);
+}
+
 static const ggml_axera_dflash g_axera_dflash = {
-    /* .active           = */ dflash_active_c,
-    /* .configure        = */ dflash_configure_c,
-    /* .zero_copy_taps   = */ dflash_zero_copy_taps_c,
-    /* .commit_context   = */ dflash_commit_context_c,
-    /* .seq_rm           = */ dflash_seq_rm_c,
-    /* .set_greedy_draft = */ dflash_set_greedy_draft_c,
-    /* .take_draft_ids   = */ dflash_take_draft_ids_c,
+    /* .active                = */ dflash_active_c,
+    /* .configure             = */ dflash_configure_c,
+    /* .zero_copy_taps        = */ dflash_zero_copy_taps_c,
+    /* .commit_context        = */ dflash_commit_context_c,
+    /* .seq_rm                = */ dflash_seq_rm_c,
+    /* .set_greedy_draft      = */ dflash_set_greedy_draft_c,
+    /* .take_draft_ids        = */ dflash_take_draft_ids_c,
+    /* .max_ctx_rows          = */ dflash_max_ctx_rows_c,
+    /* .set_skip_prefill_taps = */ dflash_set_skip_prefill_taps_c,
 };
 
 uint32_t axera_n_seq_max() {
@@ -781,7 +791,13 @@ static bool ggml_backend_axera_mmproj_host_weights(void) {
 // rows as outputs does not. Ask for one output row so the last reserve plan has the prompt graph's topology.
 static int ggml_backend_axera_sched_reserve_outputs(void) {
     const axera::manifest * m = axera::kernels();
-    return m && m->model == "qwen35_moe_sgl" ? 1 : 0;
+    if (!m || m->model != "qwen35_moe_sgl") {
+        return 0;
+    }
+    if (const char * e = std::getenv("GGML_AXERA_RESERVE_OUTS")) {
+        return std::max(1, std::atoi(e));
+    }
+    return m->has("decode.verify") ? 32 : 1;
 }
 
 static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const char * name) {

@@ -123,6 +123,20 @@ int main() {
     unsetenv("GGML_AXERA_DFLASH_NO_ZEROCOPY");
     assert(dflash_bridge_zero_copy_taps());
 
+    // 6. Non-tail prefill tap skip & max_ctx_rows runtime flags (zero graph-topology change)
+    assert(dflash_bridge_max_ctx_rows() == 0);
+    dflash_bridge_set_max_ctx_rows(512);
+    assert(dflash_bridge_max_ctx_rows() == 512);
+    assert(!dflash_bridge_skip_prefill_taps());
+    dflash_bridge_set_skip_prefill_taps(true);
+    assert(dflash_bridge_skip_prefill_taps());
+    dflash_bridge_set_skip_prefill_taps(false);
+    assert(!dflash_bridge_skip_prefill_taps());
+    dflash_bridge_set_skip_prefill_taps(true);
+    dflash_bridge_reset_for_test();
+    assert(!dflash_bridge_skip_prefill_taps());
+    assert(dflash_bridge_max_ctx_rows() == 0);
+
     dflash_bridge_unregister_draft();
     assert(!dflash_bridge_zero_copy_taps());
     printf("test-dflash-bridge: ALL PASS\n");

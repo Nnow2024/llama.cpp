@@ -32,7 +32,8 @@ struct bridge_state {
 
     std::vector<int32_t> target_layer_ids;
     int32_t              block_size   = 0;
-    int32_t              max_ctx_rows = 0;
+    int32_t              max_ctx_rows      = 0;
+    bool                 skip_prefill_taps = false;
 
     std::map<int32_t, slot_taps> slots;
 
@@ -141,6 +142,18 @@ int32_t dflash_bridge_max_ctx_rows() {
     auto & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     return s.max_ctx_rows;
+}
+
+void dflash_bridge_set_skip_prefill_taps(bool skip) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.skip_prefill_taps = skip;
+}
+
+bool dflash_bridge_skip_prefill_taps() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.skip_prefill_taps;
 }
 
 bool dflash_bridge_zero_copy_taps() {
@@ -350,8 +363,10 @@ void dflash_bridge_reset_for_test() {
     s.project_chunk_cb  = nullptr;
     s.seq_rm_cb         = nullptr;
     s.target_layer_ids.clear();
-    s.block_size = 0;
+    s.block_size   = 0;
+    s.max_ctx_rows = 0;
     s.slots.clear();
+    s.skip_prefill_taps = false;
     s.greedy_draft = false;
     s.draft_ids.clear();
 }

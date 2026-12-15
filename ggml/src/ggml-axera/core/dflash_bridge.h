@@ -51,6 +51,8 @@ std::vector<int32_t> dflash_bridge_target_layer_ids();
 int32_t dflash_bridge_block_size();
 void    dflash_bridge_set_max_ctx_rows(int32_t max_rows);
 int32_t dflash_bridge_max_ctx_rows();
+void    dflash_bridge_set_skip_prefill_taps(bool skip);
+bool    dflash_bridge_skip_prefill_taps();
 
 // True when Target -> Draft zero-copy CMM handoff is active and ready.
 bool dflash_bridge_zero_copy_taps();

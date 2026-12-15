@@ -88,6 +88,10 @@ typedef struct ggml_axera_dflash {
     void (*set_greedy_draft)(int enabled);
     // Take the B-1 greedy draft token IDs published by the immediately preceding dflash.draft NPU run.
     int  (*take_draft_ids)(int32_t * ids, int32_t max_n);
+    // Configured DFlash Draft KV sliding-window capacity in rows (0 if unlimited).
+    int32_t (*max_ctx_rows)(void);
+    // Runtime flag (zero graph topology change) to skip non-tail prefill tap copies/projections.
+    void (*set_skip_prefill_taps)(int skip);
 } ggml_axera_dflash;
 
 // One RGB HWC frame supplied by the host without a normalized F32 copy.  A vision kernel whose manifest input is
