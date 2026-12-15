@@ -429,20 +429,38 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
+    static const bool fast_seq_rm = []() {
+        const char * e = std::getenv("LLAMA_KV_FAST_SEQ_RM");
+        return !e || std::atoi(e) != 0;
+    }();
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
         uint32_t new_head = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
+        if (fast_seq_rm) {
+            const auto & sp = cells.seq_pos_get(seq_id);
+            std::vector<uint32_t> to_rm;
+            for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+                to_rm.push_back(it->second);
             }
-
-            if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
+            for (uint32_t i : to_rm) {
+                if (cells.seq_rm(i, seq_id) && i < new_head) {
                     new_head = i;
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+
+                if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
+                    if (new_head == cells.size()) {
+                        new_head = i;
+                    }
                 }
             }
         }
@@ -458,8 +476,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             auto & head  = v_heads[s];
 
             uint32_t new_head = cells.size();
+            const uint32_t i_beg = fast_seq_rm ? cells.used_min()    : 0;
+            const uint32_t i_end = fast_seq_rm ? cells.used_max_p1() : cells.size();
 
-            for (uint32_t i = 0; i < cells.size(); ++i) {
+            for (uint32_t i = i_beg; i < i_end; ++i) {
                 if (!cells.pos_in(i, p0, p1)) {
                     continue;
                 }
@@ -511,13 +531,28 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
+        static const bool fast_seq_ops = []() {
+            const char * e = std::getenv("LLAMA_KV_FAST_SEQ_RM");
+            return !e || std::atoi(e) != 0;
+        }();
+        if (fast_seq_ops) {
+            const auto & sp = cells.seq_pos_get(seq_id_src);
+            std::vector<uint32_t> to_cp;
+            for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
+                to_cp.push_back(it->second);
             }
-
-            if (cells.seq_has(i, seq_id_src)) {
+            for (uint32_t i : to_cp) {
                 cells.seq_add(i, seq_id_dst);
+            }
+        } else {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+
+                if (cells.seq_has(i, seq_id_src)) {
+                    cells.seq_add(i, seq_id_dst);
+                }
             }
         }
 
@@ -585,8 +620,10 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
     uint32_t new_head = cells.size();
+    const uint32_t i_beg_k = cells.used_min();
+    const uint32_t i_end_k = cells.used_max_p1();
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
+    for (uint32_t i = i_beg_k; i < i_end_k; ++i) {
         if (cells.seq_keep(i, seq_id)) {
             if (new_head == cells.size()) {
                 new_head = i;
@@ -631,7 +668,9 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
         return;
     }
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
+    const uint32_t i_beg_a = cells.used_min();
+    const uint32_t i_end_a = cells.used_max_p1();
+    for (uint32_t i = i_beg_a; i < i_end_a; ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
         }
@@ -678,7 +717,9 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
         return;
     }
 
-    for (uint32_t i = 0; i < cells.size(); ++i) {
+    const uint32_t i_beg_d = cells.used_min();
+    const uint32_t i_end_d = cells.used_max_p1();
+    for (uint32_t i = i_beg_d; i < i_end_d; ++i) {
         if (!cells.pos_in(i, p0, p1)) {
             continue;
         }
