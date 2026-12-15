@@ -1325,7 +1325,8 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
     }
     ver_rows = !ver.k ? 0 : ver_has_posn ? (int) (ver.k->in_bytes("positions") / sizeof(int32_t))
                                          : (int) (ver.k->in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
-    if (man.has("decode.batch") && axera_n_seq_max() > 1) {
+    const bool need_multi_slot = axera_n_seq_max() > 1 || (ver.k && ver.k->find_input("mamba_slots") >= 0);
+    if (man.has("decode.batch") && need_multi_slot) {
         const kernel & bk = man.get("decode.batch");
         bdec_rows         = (int) (bk.out_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
         bdec_max_slots    = (int) (bk.in_bytes(STATE_BANK[0]) / logical(STATE_BANK[0]));
@@ -1382,7 +1383,10 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
             vg.S                = S;
             vg.snap_contig      = vk.in_bytes("cqsnap0") == ngdn * (size_t) (ver_rows + 2) * (c1_b / ngdn / 3);
             vg.is_1blk          = vk.find_input("block_index") >= 0;
-            vg.in_kernel_conv   = vg.is_1blk || vk.in_bytes("du0") < 3000000;
+            const char * ikc_env = std::getenv("GGML_AXERA_IN_KERNEL_CONV");
+            const bool   ikc_on  = !ikc_env || std::atoi(ikc_env) != 0;
+            vg.in_kernel_conv    = ikc_on && (vg.is_1blk || vk.in_bytes("du0") < 3000000 || S == 1 ||
+                                              vk.desc->file.find("_full_fp32") != std::string::npos);
             vg.has_vtok         = vk.find_input("valid_tokens") >= 0;
             vg.X                = axera_cmm_alloc(x_b);
             vg.OUT              = axera_cmm_alloc(x_b);
@@ -3807,7 +3811,7 @@ ggml_status qwen35_moe_sgl::compute(ggml_cgraph * g) {
     const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
     const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
     GGML_ASSERT(k_idxs && k_idxs->type == GGML_TYPE_I64 && k_idxs->ne[0] == T && kqm);
-    const bool    multi_slot = axera_n_seq_max() > 1;
+    const bool    multi_slot = bdec.k != nullptr;
     const int64_t kv_stride  = axera_n_ctx_seq() > 0 ? (int64_t) axera_n_ctx_seq() : man.context;
     const kv_view kv(k_idxs, kqm, kv_stride, PG);
     if (!multi_slot) {
