@@ -781,7 +781,13 @@ static bool ggml_backend_axera_mmproj_host_weights(void) {
 // rows as outputs does not. Ask for one output row so the last reserve plan has the prompt graph's topology.
 static int ggml_backend_axera_sched_reserve_outputs(void) {
     const axera::manifest * m = axera::kernels();
-    return m && m->model == "qwen35_moe_sgl" ? 1 : 0;
+    if (!m || m->model != "qwen35_moe_sgl") {
+        return 0;
+    }
+    if (const char * e = std::getenv("GGML_AXERA_RESERVE_OUTS")) {
+        return std::max(1, std::atoi(e));
+    }
+    return m->has("decode.verify") ? 32 : 1;
 }
 
 static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const char * name) {

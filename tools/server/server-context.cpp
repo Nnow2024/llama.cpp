@@ -960,12 +960,13 @@ struct server_slot {
         }
 
         static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+        static const bool dflash_skip_prebuild = getenv("LLAMA_DFLASH_SKIP_PREBUILD") == nullptr || atoi(getenv("LLAMA_DFLASH_SKIP_PREBUILD")) != 0;
         if (dflash_adaptive && spec_dflash && window_mode) {
             const bool single_seq = llama_n_seq_max(ctx_tgt) == 1;
             if (!spec_gate_init) {
                 spec_gate_init = true;
                 spec_gate_on   = true;
-                if (single_seq) llama_set_prebuild_decode(ctx_tgt, false);
+                if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
             }
             if (spec_gate_locked) {
                 if (single_seq && spec_dflash_taps_on) {
@@ -975,7 +976,7 @@ struct server_slot {
                 }
                 return 0;
             }
-            if (single_seq) llama_set_prebuild_decode(ctx_tgt, false);
+            if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
         }
 
         // determine the max draft that fits the current slot state
