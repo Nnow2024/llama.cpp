@@ -659,6 +659,10 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
 static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel_desc & d);
 
 static bool is_lazy_role(const std::string & model_name, const std::string & role) {
+    if (model_name == "qwen38_27b") {
+        // the multi-concurrency kernels load only at -np > 1 (the -np 1 path never runs them)
+        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" || role == "lm_head.verify8";
+    }
     if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
         model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
         return false;

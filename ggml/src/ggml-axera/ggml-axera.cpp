@@ -496,9 +496,20 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
     const axera::manifest * m = axera::kernels();
     if (m && m->has("decode.batch")) {
         const auto & ins = m->kernels.at("decode.batch").in;
+        // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
+        // model's own GDN layer count from its prefill kernel
+        uint32_t gdn_layers = 30;
+        if (m->model == "qwen38_27b" && m->has("prefill")) {
+            for (const auto & d : m->kernels.at("prefill").in) {
+                if (d.name == "b0_attn_state_in" && !d.shape.empty() && d.shape[0] > 0) {
+                    gdn_layers = (uint32_t) d.shape[0];
+                    break;
+                }
+            }
+        }
         for (const auto & d : ins) {
             if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
-                return (uint32_t) (d.shape[0] / 30);
+                return (uint32_t) (d.shape[0] / gdn_layers);
             }
         }
         for (const auto & d : ins) {
