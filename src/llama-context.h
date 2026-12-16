@@ -169,6 +169,8 @@ struct llama_context {
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     void state_flush_backends();  // llama_state_seq_flush
+    void notify_backends_memory_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    void notify_backends_memory_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(
@@ -305,8 +307,8 @@ private:
 
     // opaque per-backend state (a backend whose adapter keeps its caches outside the llama.cpp tensors), appended to
     // the memory-module state so checkpoints restore it too
-    void state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags);
-    void state_read_backends (llama_io_read_i  & io, llama_state_seq_flags flags);
+    void state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags, llama_seq_id seq_id = -1);
+    void state_read_backends (llama_io_read_i  & io, llama_state_seq_flags flags, llama_seq_id seq_id = -1);
 
     //
     // members
