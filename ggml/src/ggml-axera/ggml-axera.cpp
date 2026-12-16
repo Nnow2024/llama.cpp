@@ -428,28 +428,41 @@ static bool ggml_backend_axera_pin_host_weights(void) {
 
 // llama.cpp's state API: an adapter with private CMM caches appends this opaque blob to a sequence state, so a
 // checkpoint / prompt-cache restore restores what the kernels read (KV pages, recurrent state, page restart point).
-static size_t ggml_backend_axera_state_size(ggml_backend_t backend, uint32_t flags) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    size_t size = 0;
-    if (ctx && ctx->model && (!(flags & axera::state_flags_partial_only) ||
-                              ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
-        size = ctx->model->state_size(flags);
-    }
-    return size;
-}
-
-static size_t ggml_backend_axera_state_write(ggml_backend_t backend, void * dst, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_size(ggml_backend_t backend, int32_t seq_id, uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
                                 !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
         return 0;
     }
-    return ctx->model->state_write(dst, size, flags);
+    return ctx->model->state_seq_size(seq_id, flags);
 }
 
-static size_t ggml_backend_axera_state_read(ggml_backend_t backend, const void * src, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_write(ggml_backend_t backend, int32_t seq_id, void * dst, size_t size, uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    return ctx && ctx->model ? ctx->model->state_read(src, size, flags) : 0;
+    if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
+                                !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+        return 0;
+    }
+    return ctx->model->state_seq_write(seq_id, dst, size, flags);
+}
+
+static size_t ggml_backend_axera_state_read(ggml_backend_t backend, int32_t seq_id, const void * src, size_t size, uint32_t flags) {
+    auto * ctx = (ggml_backend_axera_context *) backend->context;
+    return ctx && ctx->model ? ctx->model->state_seq_read(seq_id, src, size, flags) : 0;
+}
+
+static void ggml_backend_axera_memory_seq_rm(ggml_backend_t backend, int32_t seq_id, int32_t p0, int32_t p1) {
+    auto * ctx = (ggml_backend_axera_context *) backend->context;
+    if (ctx && ctx->model) {
+        ctx->model->memory_seq_rm(seq_id, p0, p1);
+    }
+}
+
+static void ggml_backend_axera_memory_seq_cp(ggml_backend_t backend, int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) {
+    auto * ctx = (ggml_backend_axera_context *) backend->context;
+    if (ctx && ctx->model) {
+        ctx->model->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
@@ -812,6 +825,12 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_state_read") == 0) {
         return (void *) ggml_backend_axera_state_read;
+    }
+    if (strcmp(name, "ggml_backend_memory_seq_rm") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_rm;
+    }
+    if (strcmp(name, "ggml_backend_memory_seq_cp") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_cp;
     }
     if (strcmp(name, "ggml_backend_state_flush") == 0) {
         return (void *) ggml_backend_axera_state_flush;
