@@ -25,6 +25,11 @@ struct model {
     virtual size_t state_size(uint32_t flags) const { (void) flags; return 0; }
     virtual size_t state_write(void * dst, size_t size, uint32_t flags) { (void) dst; (void) size; (void) flags; return 0; }
     virtual size_t state_read(const void * src, size_t size, uint32_t flags) { (void) src; (void) size; (void) flags; return 0; }
+    virtual size_t state_seq_size(int32_t seq_id, uint32_t flags) const { (void) seq_id; return state_size(flags); }
+    virtual size_t state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) { (void) seq_id; return state_write(dst, size, flags); }
+    virtual size_t state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) { (void) seq_id; return state_read(src, size, flags); }
+    virtual void memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) { (void) seq_id; (void) p0; (void) p1; }
+    virtual void memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) { (void) seq_id_src; (void) seq_id_dst; (void) p0; (void) p1; }
     virtual void state_flush() {}  // every deferred state_write is complete on return (any thread)
     virtual void state_commit(int64_t n_cells) { (void) n_cells; }
     // The state machine's result for the graph that just failed (axera::seq_status; 0: no miss). llama.cpp turns a

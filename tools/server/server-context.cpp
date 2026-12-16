@@ -5774,8 +5774,15 @@ private:
 
                 if (ret == LLAMA_DECODE_RET_SEQ_MISS) {
                     SRV_WRN("%s", "the model lost the sequence state for this batch; clearing the slot cache and replaying the prompt\n");
-                    // only the slots in this failed sub-batch: the rest of the logical batch is in the context too, but
-                    // their prompts are still sound and clearing them would throw away work for no reason
+                    bool has_prompt_slot = false;
+                    for (int i = off; i < off + batch.view.size(); ++i) {
+                        const int id_slot = batch.tokens[i].id_slot;
+                        if (id_slot >= 0 && (size_t) id_slot < slots.size() &&
+                            slots[id_slot].state != SLOT_STATE_GENERATING) {
+                            has_prompt_slot = true;
+                            break;
+                        }
+                    }
                     std::vector<bool> cleared(slots.size(), false);
                     for (int i = off; i < off + batch.view.size(); ++i) {
                         const int id_slot = batch.tokens[i].id_slot;
@@ -5784,6 +5791,11 @@ private:
                         }
                         cleared[id_slot] = true;
                         server_slot & slot = slots[id_slot];
+                        if (has_prompt_slot && slot.state == SLOT_STATE_GENERATING) {
+                            slot.i_batch = -1;
+                            slot.spec_i_batch.clear();
+                            continue;
+                        }
                         slot.prompt_clear();
                         slot.state       = SLOT_STATE_STARTED;
                         slot.i_batch     = -1;
