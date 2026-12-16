@@ -111,6 +111,7 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
     std::vector<mstep_t>    msteps;         // mixed.step.t128, then mixed.step
     axera_cmm               SLOT_ST[4];     // slot-major state / q / k / v pools (zeroed at init)
     std::vector<int64_t>    slot_cell;      // each slot's next cell (-1: the slot holds no sequence)
+    std::vector<int32_t>    slot_last_t;    // --kv-unified: last temporal M-RoPE position seen per slot (-1: none)
     int                     bdec_rows = 0, bdec_max_slots = 0, bdec_is_1blk = 0;
     int                     ng = 0, na = 0;  // delta-net layers / attention layers (of all L)
 
@@ -577,15 +578,23 @@ void qwen38_27b::init_multislot() {
         bdec.out.push_back(axera_io(d.name == "output" ? BOUT : BX, d.bytes));
     }
     slot_cell.assign((size_t) bdec_max_slots, -1);  // no slot holds a sequence yet
+    slot_last_t.assign((size_t) bdec_max_slots, -1);
+    // Default to 128-row mixed.step.t128: the 256-row mixed.step kernel currently corrupts outputs on >128-token
+    // prompts (both text and image), whereas t128 chunks arbitrarily long prompts cleanly.
+    const int max_mstep_rows = env_int("GGML_AXERA_MIXED_MAX_ROWS", 128);
     for (const char * role : { "mixed.step.t128", "mixed.step" }) {
         if (!man.has(role)) {
             continue;
         }
         const kernel & mk = man.get(role);
+        const int      mrows = (int) (mk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
+        if (max_mstep_rows > 0 && mrows > max_mstep_rows) {
+            continue;
+        }
         msteps.emplace_back();
         mstep_t & ms = msteps.back();
         ms.c.k      = &mk;
-        ms.rows     = (int) (mk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
+        ms.rows     = mrows;
         ms.cap      = (int) (mk.in_bytes("mamba_slots") / sizeof(int32_t));
         ms.is_1blk  = mk.find_input("block_index") >= 0;
         ms.X        = axera_cmm_alloc(mk.in_bytes("x"));
@@ -880,40 +889,68 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
                        !!k_idxs, !!kqm);
         return GGML_STATUS_FAILED;
     }
-    // --kv-unified: every token's cell is its position (axera_n_ctx_seq strides the slots' page ranges)
+    // --kv-unified: one shared llama.cpp KV cache, so a slot's llama.cpp cells (k_idxs) are not guaranteed to be
+    // contiguous across ubatches or even within a single ubatch when other slots allocate cells in between. The
+    // adapter owns its own per-slot KV pages and tracks each slot's sequence length in slot_cell[]. A new sequence
+    // starts when its first token's M-RoPE position is (0, 0, 0); continuations advance from slot_cell[sl] as long
+    // as the temporal M-RoPE axis does not rewind.
     const int64_t   ctx_seq = (int64_t) axera_n_ctx_seq();
     const kv_view   kv(k_idxs, kqm, ctx_seq > 0 ? ctx_seq : man.context, PG);
     const int64_t   pages_per_slot = kv_pages / (int64_t) axera_n_seq_max();  // a slot's page range
     const int32_t * sids           = axera_ubatch_seq_ids(T);
     auto            slot_of = [&](int t) -> int { return sids ? (int) sids[t] : (int) kv.stream_of(t); };
-    auto            cell_of = [&](int t) -> int64_t { return ctx_seq > 0 ? (int64_t) ((const int32_t *) inp_pos->data)[t] : kv.cell_of(t); };
-    // 1. the rows -> runs: a run is one sequence's rows with consecutive cells
+    std::vector<int32_t> p4((size_t) T * 4);  // the rows' M-RoPE positions (the kernels' rope)
+    llm_positions(inp_pos, T, p4);
+    auto is_seq_start = [&](int t) -> bool {
+        return p4[(size_t) t * 4] == 0 && p4[(size_t) t * 4 + 1] == 0 && p4[(size_t) t * 4 + 2] == 0;
+    };
+    // 1. the rows -> runs: a run is one sequence's contiguous rows
     std::vector<slot_run> runs;
+    std::vector<int64_t>  cur_cell = slot_cell;
+    std::vector<int32_t>  cur_pos  = slot_last_t;
     for (int i = 0; i < T;) {
-        const int     sl = slot_of(i);
-        const int64_t ci = cell_of(i);
-        int           j  = i + 1;
-        while (j < T && slot_of(j) == sl && cell_of(j) == ci + (j - i)) {
-            ++j;
-        }
-        runs.push_back({ sl, i, j - i, ci });
-        i = j;
-    }
-    // a run that does not continue where its slot left off makes the caller rewind from a saved state
-    // 2. every run must continue where its slot left off (else the caller rewinds from a saved state)
-    for (const auto & run : runs) {
-        if (run.c0 > 0) {
-            const bool ok = slot_cell[(size_t) run.slot] == run.c0;
-            if (!ok) {
+        const int sl = slot_of(i);
+        int       j  = i + 1;
+        if (ctx_seq > 0) {
+            while (j < T && slot_of(j) == sl && !is_seq_start(j)) {
+                ++j;
+            }
+            int64_t ci;
+            if (is_seq_start(i)) {
+                ci = 0;
+            } else if (cur_cell[(size_t) sl] < 0 || p4[(size_t) i * 4] < cur_pos[(size_t) sl]) {
                 last_seq_status = (int) SEQ_MISS;
                 return GGML_STATUS_FAILED;
+            } else {
+                ci = cur_cell[(size_t) sl];
             }
+            runs.push_back({ sl, i, j - i, ci });
+            cur_cell[(size_t) sl] = ci + (j - i);
+            cur_pos[(size_t) sl]  = p4[(size_t) (j - 1) * 4];
+        } else {
+            const int64_t ci = kv.cell_of(i);
+            while (j < T && slot_of(j) == sl && kv.cell_of(j) == ci + (j - i)) {
+                ++j;
+            }
+            runs.push_back({ sl, i, j - i, ci });
+        }
+        i = j;
+    }
+    // 2. every run must continue where its slot left off (else the caller rewinds from a saved state)
+    {
+        std::vector<int64_t> exp_cell = slot_cell;
+        for (const auto & run : runs) {
+            if (run.c0 > 0) {
+                if (exp_cell[(size_t) run.slot] != run.c0) {
+                    last_seq_status = (int) SEQ_MISS;
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            exp_cell[(size_t) run.slot] = run.c0 + run.len;
         }
     }
     last_seq_status = 0;
     // the batch's rows as bf16 (mixed_step_chunk and batch_decode_chunk read them f32 -> bf16 themselves)
-    std::vector<int32_t> p4((size_t) T * 4);
-    llm_positions(inp_pos, T, p4);
     const float *   xf     = (const float *) x0->data;
     const size_t    xf_nb1 = (size_t) x0->nb[1];
     // the output rows the graph wants the logits of
@@ -1078,11 +1115,15 @@ ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, c
             head.run(g, names, h, T, nullptr, nullptr, &out_rows);
         }
     }
+    if (ctx_seq > 0) {
+        slot_last_t = cur_pos;
+    }
     const bool warmup = names.find("inp_mixed_slots_dummy");
     if (warmup) {  // the warm-up sequence must not make the first real prompt clear the state
         seq->forget();
         seq_state_load(nullptr);
         slot_cell.assign((size_t) bdec_max_slots, -1);
+        slot_last_t.assign((size_t) bdec_max_slots, -1);
     }
     return GGML_STATUS_SUCCESS;
 }
