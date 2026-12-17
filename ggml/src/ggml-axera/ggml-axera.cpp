@@ -121,6 +121,56 @@ bool dummy_active() { return axera_dummy; }
 // the other contexts report no backend state. Restores follow the blob's own count, so they do not consult this map.
 static std::mutex                                     axera_state_owner_mu;
 static std::map<const axera::model *, ggml_backend_t> axera_state_owner;
+static std::vector<std::weak_ptr<axera::model>>       axera_live_models;
+
+static void axera_register_model(const std::shared_ptr<axera::model> & m) {
+    if (!m) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(axera_state_owner_mu);
+    bool found = false;
+    for (auto it = axera_live_models.begin(); it != axera_live_models.end();) {
+        auto sp = it->lock();
+        if (!sp) {
+            it = axera_live_models.erase(it);
+        } else {
+            if (sp.get() == m.get()) {
+                found = true;
+            }
+            ++it;
+        }
+    }
+    if (!found) {
+        axera_live_models.push_back(m);
+    }
+}
+
+static std::vector<std::shared_ptr<axera::model>> axera_snapshot_models() {
+    std::vector<std::shared_ptr<axera::model>> out;
+    std::lock_guard<std::mutex> lock(axera_state_owner_mu);
+    for (auto it = axera_live_models.begin(); it != axera_live_models.end();) {
+        auto sp = it->lock();
+        if (!sp) {
+            it = axera_live_models.erase(it);
+        } else {
+            out.push_back(std::move(sp));
+            ++it;
+        }
+    }
+    return out;
+}
+
+static void ggml_backend_axera_notify_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) {
+    for (const auto & m : axera_snapshot_models()) {
+        m->on_seq_rm(seq_id, p0, p1);
+    }
+}
+
+static void ggml_backend_axera_notify_seq_keep(int32_t seq_id) {
+    for (const auto & m : axera_snapshot_models()) {
+        m->on_seq_keep(seq_id);
+    }
+}
 
 static bool ggml_backend_axera_state_owner(ggml_backend_t backend, const axera::model * model) {
     std::lock_guard<std::mutex> lock(axera_state_owner_mu);
@@ -148,6 +198,7 @@ static enum ggml_status ggml_backend_axera_graph_compute(ggml_backend_t backend,
     const auto                                   t0 = std::chrono::steady_clock::now();
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
     }
     enum ggml_status st;
     {
@@ -755,6 +806,7 @@ static void ggml_backend_axera_prewarm_graph(ggml_backend_t backend, struct ggml
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
     }
     ctx->model->prewarm(g);
 }
@@ -878,6 +930,12 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_set_n_ctx") == 0) {
         return (void *) ggml_backend_axera_set_n_ctx;
+    }
+    if (strcmp(name, "ggml_backend_axera_notify_seq_rm") == 0) {
+        return (void *) ggml_backend_axera_notify_seq_rm;
+    }
+    if (strcmp(name, "ggml_backend_axera_notify_seq_keep") == 0) {
+        return (void *) ggml_backend_axera_notify_seq_keep;
     }
     if (strcmp(name, "ggml_backend_get_n_ctx") == 0) {
         return (void *) axera_n_ctx;

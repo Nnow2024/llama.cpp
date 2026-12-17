@@ -40,6 +40,8 @@ struct model {
     // one-time host work for a graph that a later compute will run (llama.cpp can hand the next graph over before
     // its first token, e.g. a decode graph built while the prompt's call is still open: no output is produced here)
     virtual void prewarm(ggml_cgraph * g) { GGML_UNUSED(g); }
+    virtual void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) { (void) seq_id; (void) p0; (void) p1; }
+    virtual void on_seq_keep(int32_t seq_id) { (void) seq_id; }
 };
 
 // the adapter of the manifest's model; aborts for a model this backend has no adapter for
