@@ -149,8 +149,10 @@ class qwen35_moe_sgl final : public model, public seq_model {
     const axera_cmm *                bdec_out = nullptr;
     int                              bdec_rows = 0, bdec_max_slots = 0;
     std::vector<int64_t>             slot_cell;
-    std::vector<std::vector<int32_t>> slot_pages;   // [slot][logical_page] -> physical_page in [0, kv_pool_pages)
-    std::vector<int8_t>              page_owner;    // [kv_pool_pages]: -1 = free, else owning slot
+    std::vector<std::vector<int32_t>> slot_pages;      // [slot][logical_page] -> physical_page in [0, kv_pool_pages)
+    std::vector<int8_t>              page_owner;       // [kv_pool_pages]: -1 = free, else owning slot
+    std::vector<int>                 slot_need_buf;    // pre-allocated [bdec_max_slots] scratch (no hot-path alloc)
+    std::vector<uint8_t>             slot_reset_buf;   // pre-allocated [bdec_max_slots] scratch (no hot-path alloc)
     const std::vector<int32_t> *     prefill_pages        = nullptr;
     int                              indices_loaded_slot  = -1;
     int                              indices_loaded_pages = 0;
@@ -1404,6 +1406,8 @@ void qwen35_moe_sgl::init(const std::map<std::string, ggml_tensor *> & t, const 
         slot_ver.resize((size_t) bdec_max_slots);
         slot_pages.assign((size_t) bdec_max_slots, {});
         page_owner.assign((size_t) kv_pool_pages, -1);
+        slot_need_buf.assign((size_t) bdec_max_slots, 0);
+        slot_reset_buf.assign((size_t) bdec_max_slots, 0);
         indices_loaded_slot  = -1;
         indices_loaded_pages = 0;
         GGML_LOG_INFO("axera qwen35_moe_sgl: multi-slot batch decode rows=%d max_slots=%d (slot state %.2f GiB)\n",
@@ -3162,20 +3166,23 @@ bool qwen35_moe_sgl::slot_ensure_pages(int slot, int need_pages) {
             run_len = 0;
         }
     }
-    // 3. Fallback: gather scattered free pages.
-    std::vector<int32_t> picked;
-    picked.reserve((size_t) add);
-    for (int p = 0; p < cap && (int) picked.size() < add; ++p) {
+    // 3. Fallback: two-pass scattered allocation (no temporary heap allocation).
+    int free_cnt = 0;
+    for (int p = 0; p < cap && free_cnt < add; ++p) {
         if (page_owner[(size_t) p] == -1) {
-            picked.push_back(p);
+            ++free_cnt;
         }
     }
-    if ((int) picked.size() < add) {
+    if (free_cnt < add) {
         return false;
     }
-    for (int32_t p : picked) {
-        page_owner[(size_t) p] = (int8_t) slot;
-        sp.push_back(p);
+    int taken = 0;
+    for (int p = 0; p < cap && taken < add; ++p) {
+        if (page_owner[(size_t) p] == -1) {
+            page_owner[(size_t) p] = (int8_t) slot;
+            sp.push_back(p);
+            ++taken;
+        }
     }
     if (indices_loaded_slot == slot) {
         indices_loaded_slot = -1;
@@ -4343,8 +4350,10 @@ ggml_status qwen35_moe_sgl::compute(ggml_cgraph * g) {
                 ++free_pages;
             }
         }
-        std::vector<int>     slot_need_pages((size_t) bdec_max_slots, 0);
-        std::vector<uint8_t> slot_reset_flag((size_t) bdec_max_slots, 0);
+        std::fill(slot_need_buf.begin(), slot_need_buf.end(), 0);
+        std::fill(slot_reset_buf.begin(), slot_reset_buf.end(), 0);
+        auto & slot_need_pages = slot_need_buf;
+        auto & slot_reset_flag = slot_reset_buf;
         for (const auto & run : runs) {
             if (run.slot < 0 || run.slot >= bdec_max_slots || run.c0 < 0 ||
                 (run.c0 + run.len + PG - 1) / PG > kv_pool_pages) {
