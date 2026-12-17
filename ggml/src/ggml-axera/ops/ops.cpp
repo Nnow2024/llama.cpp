@@ -1287,7 +1287,17 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
         }
     } else {
         if (full_rows > 0) {
-            dctx->invalidate(logits->data, (size_t) full_rows * N * sizeof(float));
+            static const bool par_inv = [] {
+                const char * e = std::getenv("GGML_AXERA_PAR_INVALIDATE");
+                return !e || std::atoi(e) != 0;
+            }();
+            if (par_inv && full_rows >= 2) {
+                axera_host_pool().run(full_rows, [&](int64_t r) {
+                    dctx->invalidate((char *) logits->data + (size_t) r * logits->nb[1], (size_t) N * sizeof(float));
+                });
+            } else {
+                dctx->invalidate(logits->data, (size_t) full_rows * N * sizeof(float));
+            }
         }
         if (!published) {
             dctx->clean_p     = (float *) logits->data;
