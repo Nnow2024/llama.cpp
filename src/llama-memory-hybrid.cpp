@@ -205,9 +205,30 @@ bool llama_memory_hybrid::can_seq_rm_partial() const {
     return mem_recr->can_seq_rm_partial();
 }
 
+static void axera_hybrid_notify_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) {
+    static auto * fn = []() {
+        auto * reg = ggml_backend_reg_by_name("AXERA");
+        return reg ? (void (*)(int32_t, int32_t, int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_notify_seq_rm") : nullptr;
+    }();
+    if (fn) {
+        fn(seq_id, p0, p1);
+    }
+}
+
+static void axera_hybrid_notify_seq_keep(int32_t seq_id) {
+    static auto * fn = []() {
+        auto * reg = ggml_backend_reg_by_name("AXERA");
+        return reg ? (void (*)(int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_notify_seq_keep") : nullptr;
+    }();
+    if (fn) {
+        fn(seq_id);
+    }
+}
+
 void llama_memory_hybrid::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);
+    axera_hybrid_notify_seq_rm(-1, -1, -1);
 }
 
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -216,7 +237,13 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    if (!mem_attn->seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
+    if (seq_id < 0 || (p0 <= 0 && p1 < 0)) {
+        axera_hybrid_notify_seq_rm((int32_t) seq_id, (int32_t) p0, (int32_t) p1);
+    }
+    return true;
 }
 
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -227,6 +254,7 @@ void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
+    axera_hybrid_notify_seq_keep((int32_t) seq_id);
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
