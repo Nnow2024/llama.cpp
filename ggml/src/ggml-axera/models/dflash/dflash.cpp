@@ -249,15 +249,17 @@ struct dflash_model final : model {
     }
 
 
-    // Pack one DFlash2 layer conv projection [512, H] with (core=4, side=2, tap=2, g=32) row permutation -> NVFP4.
+    // Pack one DFlash2 layer conv projection [4*G, H] with (core=4, side=2, tap=2, g=G/4) row permutation -> NVFP4.
     void pack_dflash2_conv_proj(const ggml_tensor * w, int li, const std::string & qn, const std::string & sn,
                                 const std::string & zn, size_t q_bytes, size_t s_bytes, size_t z_bytes) {
         const int64_t K = w->ne[0];
         const int64_t N = ggml_nrows(w);
-        GGML_ASSERT(N == 512 && K == H);
-        const size_t ql = q_bytes / (size_t) L;
-        const size_t sl = s_bytes / (size_t) L;
-        const size_t zl = z_bytes / (size_t) L;
+        GGML_ASSERT(K == H && N > 0 && N % 16 == 0);
+        const int    G   = (int) (N / 4);
+        const int    GPC = G / 4;
+        const size_t ql  = q_bytes / (size_t) L;
+        const size_t sl  = s_bytes / (size_t) L;
+        const size_t zl  = z_bytes / (size_t) L;
         GGML_ASSERT((size_t) N * (size_t) (K / 2) == ql);
         GGML_ASSERT((size_t) N * (size_t) (K / 16) == sl);
 
@@ -266,9 +268,9 @@ struct dflash_model final : model {
         for (int c = 0; c < 4; ++c) {
             for (int sd = 0; sd < 2; ++sd) {
                 for (int tp = 0; tp < 2; ++tp) {
-                    for (int g = 0; g < 32; ++g) {
-                        const int src_r = (sd * 2 + tp) * 128 + c * 32 + g;
-                        const int dst_r = c * 128 + sd * 64 + tp * 32 + g;
+                    for (int g = 0; g < GPC; ++g) {
+                        const int src_r = (sd * 2 + tp) * G + c * GPC + g;
+                        const int dst_r = c * G + sd * (2 * GPC) + tp * GPC + g;
                         memcpy(perm.data() + (size_t) dst_r * K, orig.data() + (size_t) src_r * K,
                                (size_t) K * sizeof(float));
                     }
