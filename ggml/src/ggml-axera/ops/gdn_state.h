@@ -34,7 +34,8 @@ struct gdn_prefill_opts {
     bool lastlen2  = false;  // last_page_len has two entries
     // a multi-slot adapter's (qwen38_27b at -np > 1) page range: the prefill kernel then reads and writes the pages
     // of its slot (0: the pools' first pages, every other adapter)
-    int64_t page_base = 0;
+    int64_t                      page_base = 0;
+    const std::vector<int32_t> * pages     = nullptr;  // dynamic per-slot physical page table (overrides page_base)
     // a merged head: before a page's calls (rows r0 .., v valid) / before each call (then run one by one) / after them
     std::function<void(int r0, int v)> page_begin;
     std::function<void(size_t k, bool last)> each;
