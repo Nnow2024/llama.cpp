@@ -13,6 +13,7 @@
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -223,6 +224,9 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    if (model.hparams.dsv4_external_weights && cparams.n_rs_seq == 0) {
+        cparams.n_rs_seq = 8;
+    }
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -1895,6 +1899,12 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
     if (!enabled || (!prebuild_decode && n_tokens == 1) || !mctx || cparams.warmup || cparams.embeddings) {
         return no(!enabled ? "disabled" : (!prebuild_decode && n_tokens == 1) ? "disabled by caller" : !mctx ? "no memory context" :
                   cparams.warmup ? "warmup" : "embeddings");
+    }
+
+    // llama_kv_cache_dsv4 rejects bounded seq_rm(seq, p0, p1 >= 0) and partial rollback when n_rs_seq == 0;
+    // applying a dummy decode cell here would leave pos_max advanced by +1 and fail the next real batch.
+    if (dynamic_cast<const llama_kv_cache_dsv4 *>(memory.get()) != nullptr) {
+        return no("dsv4 memory");
     }
 
     llama_batch_ext nb(this);

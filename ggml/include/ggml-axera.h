@@ -94,6 +94,26 @@ typedef struct ggml_axera_dflash {
     void (*set_skip_prefill_taps)(int skip);
 } ggml_axera_dflash;
 
+// Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),
+// fetched through the registry proc address "ggml_backend_axera_dspark_draft"; NULL when unavailable.
+typedef struct ggml_axera_dspark_draft {
+    int  (*available)(void);
+    int  (*draft)(int32_t seq_id, const int32_t * prompt_tokens, int32_t n_prompt,
+                  int32_t anchor_token, int32_t anchor_pos, int32_t n_max,
+                  int32_t * out_drafts);
+    void (*on_accept)(int32_t seq_id, int32_t n_accepted);
+    void (*on_reset)(int32_t seq_id, int32_t pos_from);
+    void (*draft_batch)(int32_t n_seqs,
+                        const int32_t * seq_ids,
+                        const int32_t * const * prompt_tokens,
+                        const int32_t * n_prompts,
+                        const int32_t * anchor_tokens,
+                        const int32_t * anchor_pos,
+                        const int32_t * n_max_per_seq,
+                        int32_t * const * out_drafts,
+                        int32_t * out_n_drafts);
+} ggml_axera_dspark_draft;
+
 // One RGB HWC frame supplied by the host without a normalized F32 copy.  A vision kernel whose manifest input is
 // U8 `frames` [2, H, W, 3] consumes these directly; other adapters ignore them.
 typedef struct ggml_axera_raw_frame {

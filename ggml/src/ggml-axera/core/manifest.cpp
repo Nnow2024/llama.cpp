@@ -1,6 +1,7 @@
 // Axera NPU backend core: the kernel directory's manifest.json and its kernels
 
 #include "manifest.h"
+#include "../models/deepseek_v4_1_flash/dsv41_plan.h"
 
 #include <algorithm>
 #include <atomic>
@@ -89,8 +90,8 @@ struct async_call {
         const auto & bufs = o ? out : in;
         for (size_t i = 0; i < bufs.size(); ++i) {
             const AX_ENGINE_IOMETA_T & mt = o ? k.info->pOutputs[i] : k.info->pInputs[i];
-            fprintf(stderr, "axera: %s 0x%x: %s %zu %s: %u bytes (bound %u at phy 0x%llx)\n", api, ret, o ? "output" : "input",
-                    i, mt.pName, mt.nSize, bufs[i].nSize, (unsigned long long) bufs[i].phyAddr);
+            fprintf(stderr, "axera: %s 0x%x: %s %zu %s: %llu bytes (bound %llu at phy 0x%llx)\n", api, ret, o ? "output" : "input",
+                    i, mt.pName, (unsigned long long) mt.nSize, (unsigned long long) bufs[i].nSize, (unsigned long long) bufs[i].phyAddr);
         }
     }
     GGML_ABORT("axera: %s: kernel %s failed (%s 0x%x)\n", what, k.desc->role.c_str(), api, ret);
@@ -844,14 +845,14 @@ static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel
         for (uint32_t i = 0; i < k->info->nInputSize; ++i) {
             const char * mn = i < d.in.size() ? d.in[i].name.c_str() : "<none>";
             const uint64_t mb = i < d.in.size() ? d.in[i].bytes : 0;
-            fprintf(stderr, "axera: in[%u] engine %s %u | manifest %s %llu\n", i,
-                    k->info->pInputs[i].pName, k->info->pInputs[i].nSize, mn, (unsigned long long) mb);
+            fprintf(stderr, "axera: in[%u] engine %s %llu | manifest %s %llu\n", i,
+                    k->info->pInputs[i].pName, (unsigned long long) k->info->pInputs[i].nSize, mn, (unsigned long long) mb);
         }
         for (uint32_t i = 0; i < k->info->nOutputSize; ++i) {
             const char * mn = i < d.out.size() ? d.out[i].name.c_str() : "<none>";
             const uint64_t mb = i < d.out.size() ? d.out[i].bytes : 0;
-            fprintf(stderr, "axera: out[%u] engine %s %u | manifest %s %llu\n", i,
-                    k->info->pOutputs[i].pName, k->info->pOutputs[i].nSize, mn, (unsigned long long) mb);
+            fprintf(stderr, "axera: out[%u] engine %s %llu | manifest %s %llu\n", i,
+                    k->info->pOutputs[i].pName, (unsigned long long) k->info->pOutputs[i].nSize, mn, (unsigned long long) mb);
         }
         GGML_ABORT("axera: kernel %s (%s): its IO is not the manifest's\n", d.role.c_str(), path.c_str());
     }
@@ -873,6 +874,16 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     m->context = j.at("context").get<int64_t>();
     m->cores   = j.at("cores").get<int>();
     m->phases  = j.value("phases", 4);
+    if (j.contains("multichip")) {
+        const auto & mcj = j.at("multichip");
+        m->mc.world      = mcj.value("world", 1);
+        m->mc.tp         = mcj.value("tp", 1);
+        m->mc.ep         = mcj.value("ep", 1);
+        m->mc.comm_mode  = mcj.value("comm", std::string(m->mc.world > 1 ? "inproc" : "none"));
+        if (mcj.contains("rank_dirs")) {
+            m->mc.rank_dirs = mcj.at("rank_dirs").get<std::vector<std::string>>();
+        }
+    }
     for (const auto & [kind, ps] : j.at("params").items()) {
         for (const auto & [name, p] : ps.items()) {
             param_desc d;
@@ -930,6 +941,11 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     // AXERA_KERNEL_LOAD_THREADS=1 goes back to one at a time.
     const char * lt = std::getenv("AXERA_KERNEL_LOAD_THREADS");
     const int    nt = lt ? std::max(1, std::atoi(lt)) : 8;
+    if (m->mc.world > 1) {
+        GGML_LOG_INFO("axera: %s: multi-chip model %s (world=%d), deferring %zu kernels to AXCL rank engine\n",
+                      dir.c_str(), m->model.c_str(), m->mc.world, m->kernels.size());
+        return m;
+    }
     std::vector<const kernel_desc *> order;
     for (const auto & [role, d] : m->kernels) {
         if (is_lazy_role(m->model, role)) {
@@ -969,16 +985,71 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     return m;
 }
 
+bool axcl_multichip_env_active() {
+    const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+    if (aot && aot[0]) {
+        return true;
+    }
+    const char * w = std::getenv("GGML_AXERA_MC_WORLD");
+    return w && std::atoi(w) > 1;
+}
+
+static std::unique_ptr<manifest> load_aot_manifest_stub(const std::string & aot_path, const char * dir_env) {
+    const char * w_env = std::getenv("GGML_AXERA_MC_WORLD");
+    const int    world = (w_env && std::atoi(w_env) > 0) ? std::atoi(w_env) : 4;
+
+    dsv41_aot_manifest aot;
+    if (!dsv41_load_aot_manifest_file(aot_path, world, aot)) {
+        GGML_LOG_ERROR("axera: failed to parse GGML_AXERA_AOT_MANIFEST=%s\n", aot_path.c_str());
+        return nullptr;
+    }
+    auto m               = std::make_unique<manifest>();
+    m->model             = "deepseek_v4_1_flash";
+    m->aot_manifest_path = aot_path;
+    m->context           = aot.context_len > 0 ? aot.context_len : 4096;
+    m->cores             = 4;
+    m->mc.world          = world;
+    m->mc.tp             = world;
+    m->mc.ep             = world;
+    m->mc.comm_mode      = "axccl";
+    if (dir_env && dir_env[0]) {
+        m->dir = dir_env;
+    } else {
+        const size_t slash = aot_path.find_last_of('/');
+        m->dir             = (slash != std::string::npos) ? aot_path.substr(0, slash) : ".";
+    }
+    for (const auto & [role, file] : aot.shared_roles) {
+        kernel_desc kd;
+        kd.role          = role;
+        kd.file          = file;
+        m->kernels[role] = std::move(kd);
+    }
+    GGML_LOG_INFO("axera: loaded Strict-AOT manifest %s (entries=%d, world=%d, context=%lld, dspark_v2=%d)\n",
+                  aot_path.c_str(), aot.mapped_entries, world, (long long) m->context, (int) aot.dspark_v2);
+    return m;
+}
+
 const manifest * kernels() {
     static std::once_flag            once;
     static std::unique_ptr<manifest> m;
     std::call_once(once, [] {
+        const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+        const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
+        if (aot && aot[0]) {
+            m = load_aot_manifest_stub(aot, dir);
+            return;
+        }
+        if (axcl_multichip_env_active()) {
+            if (dir && dir[0]) {
+                m = load_manifest(dir);
+            }
+            return;
+        }
         if (!axera_runtime_init()) {
             return;
         }
-        const char * e = std::getenv("GGML_AXERA_KERNEL_DIR");
-        if (e && e[0]) {
-            m = load_manifest(e);
+        if (dir && dir[0]) {
+            m = load_manifest(dir);
         }
     });
     return m.get();
