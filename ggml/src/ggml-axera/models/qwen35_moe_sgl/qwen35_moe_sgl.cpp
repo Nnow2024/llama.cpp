@@ -3434,10 +3434,34 @@ void qwen35_moe_sgl::mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req>
 void qwen35_moe_sgl::slot_decode_one(int slot, int64_t c, const ggml_bf16_t * xb,
                                      const float * xf, const int32_t * toks, const int32_t * p4, float * h_out) {
     kv_touch_slot_pages(slot, c, 1);
+    static const bool slot_dec_tier = [] {
+        const char * e = std::getenv("GGML_AXERA_SLOT_DEC_TIER");
+        return !e || std::atoi(e) != 0;
+    }();
+    call * dc = &dec;
+    const std::array<int, 4> * ds = &dec_state;
+    const int need_pages = (int) ((c + PG) / PG);
+    if (slot_dec_tier && !dec_more.empty()) {
+        int32_t max_phys = -1;
+        const auto & sp = slot_pages[(size_t) slot];
+        const int lim = std::min<int>(need_pages, (int) sp.size());
+        for (int i = 0; i < lim; ++i) {
+            if (sp[(size_t) i] > max_phys) {
+                max_phys = sp[(size_t) i];
+            }
+        }
+        for (auto & d : dec_more) {
+            if (d.pages >= need_pages && max_phys < d.pages) {
+                dc = &d.c;
+                ds = &d.state;
+                break;
+            }
+        }
+    }
     for (int k = 0; k < 4; ++k) {
-        if (dec_state[k] >= 0) {
-            const size_t bytes   = logical(STATE_BANK[k]);
-            dec.in[dec_state[k]] = axera_io(SLOT_ST[k].get(), (char *) SLOT_ST[k]->vir + (size_t) slot * bytes, bytes);
+        if ((*ds)[k] >= 0) {
+            const size_t bytes = logical(STATE_BANK[k]);
+            dc->in[(*ds)[k]]   = axera_io(SLOT_ST[k].get(), (char *) SLOT_ST[k]->vir + (size_t) slot * bytes, bytes);
         }
     }
     dec_state_dirty = true;
@@ -3453,14 +3477,14 @@ void qwen35_moe_sgl::slot_decode_one(int slot, int64_t c, const ggml_bf16_t * xb
         ((int32_t *) DPOS->vir)[a] = p4[a];
     }
     DPOS->flush();
-    sync_indices_for_slot(slot, (int) ((c + PG) / PG));
+    sync_indices_for_slot(slot, need_pages);
     prefill_pages = &slot_pages[(size_t) slot];
     paging(c, c);
     prefill_pages = nullptr;
     META->flush(META->vir, META_VALID);
     {
         axera_timer tl("layers (decode slot)");
-        dec.k->run(dec.in, dec.out, "decode (slot)");
+        dc->k->run(dc->in, dc->out, "decode (slot)");
     }
     slot_cell[slot] = c + 1;
     if (h_out) {
