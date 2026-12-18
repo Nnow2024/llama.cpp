@@ -545,12 +545,12 @@ void axera_mem_trace(const char * ev, const char * tag, uint64_t phy, size_t siz
 // Call the 64-bit ABI when the request needs it; the old 32-bit entry points
 // read the low half of the same register, so smaller requests stay as they are.
 namespace {
-using ax_sys_alloc64_fn = AX_S32 (*)(AX_U64 *, AX_VOID **, uint64_t, AX_U32, const AX_S8 *);
+using ax_sys_alloc64_fn = AX_S32 (*)(AX_U64 *, AX_VOID **, AX_U64, AX_U32, const AX_S8 *);
 
 AX_S32 axera_sys_alloc(AX_U64 * phy, AX_VOID ** vir, size_t size, AX_U32 align, const AX_S8 * token, bool cached) {
     if (size > UINT32_MAX) {
-        auto fn = (ax_sys_alloc64_fn) (cached ? AX_SYS_MemAllocCached : AX_SYS_MemAlloc);
-        return fn(phy, vir, (uint64_t) size, align, token);
+        auto fn = reinterpret_cast<ax_sys_alloc64_fn>(reinterpret_cast<void *>(cached ? AX_SYS_MemAllocCached : AX_SYS_MemAlloc));
+        return fn(phy, vir, (AX_U64) size, align, token);
     }
     return cached ? AX_SYS_MemAllocCached(phy, vir, (AX_U32) size, align, token)
                   : AX_SYS_MemAlloc(phy, vir, (AX_U32) size, align, token);

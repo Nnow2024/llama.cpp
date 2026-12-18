@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -48,7 +49,7 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,               hparams.dsv4_hc_mult);
     ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
     ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,             hparams.dsv4_hc_eps);
-    ml.get_key(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count);
+    ml.get_key(LLM_KV_HASH_LAYER_COUNT,                     hparams.dsv4_hash_layer_count, false);
 
     hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
 
@@ -59,6 +60,44 @@ void llama_model_deepseek4::load_arch_hparams(llama_model_loader & ml) {
     }
     GGML_ASSERT(n_compress_ratios <= LLAMA_MAX_LAYERS);
     ml.get_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios);
+
+    std::vector<uint32_t> kv_src_ids;
+    std::vector<uint32_t> idx_src_ids;
+    ml.get_arr(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,           kv_src_ids,                          false);
+    ml.get_arr(LLM_KV_ATTENTION_INDEX_SOURCE_LAYERS,        idx_src_ids,                         false);
+    uint32_t cand_src_layer = 0;
+    if (ml.get_key(LLM_KV_ATTENTION_CANDIDATE_SOURCE_LAYER, cand_src_layer, false)) {
+        hparams.dsv4_candidate_source_layer = (int32_t) cand_src_layer;
+    }
+
+    for (uint32_t il : kv_src_ids) {
+        if (il < LLAMA_MAX_LAYERS) hparams.dsv4_kv_source_mask.set(il);
+    }
+    for (uint32_t il : idx_src_ids) {
+        if (il < LLAMA_MAX_LAYERS) hparams.dsv4_index_source_mask.set(il);
+    }
+
+    ml.get_key(LLM_KV_EXTERNAL_WEIGHTS, hparams.dsv4_external_weights, false);
+    if (const char * e = std::getenv("LLAMA_DSV41_SHELL_GGUF")) {
+        hparams.dsv4_external_weights = (std::atoi(e) != 0);
+    } else if (!hparams.dsv4_external_weights) {
+        const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+        if (aot && aot[0] && ml.get_weight("blk.0.attn_norm.weight") == nullptr) {
+            hparams.dsv4_external_weights = true;
+        }
+    }
+
+    if (hparams.is_dsv41_flash()) {
+        if (hparams.dsv4_kv_source_mask.none() && hparams.n_layer() == 40) {
+            for (uint32_t il : { 2u, 8u, 14u, 20u }) hparams.dsv4_kv_source_mask.set(il);
+        }
+        if (hparams.dsv4_index_source_mask.none() && hparams.n_layer() == 40) {
+            for (uint32_t il : { 2u, 8u, 14u, 20u, 24u, 28u, 32u, 36u }) hparams.dsv4_index_source_mask.set(il);
+        }
+        if (hparams.dsv4_candidate_source_layer < 0 && hparams.n_layer() == 40) {
+            hparams.dsv4_candidate_source_layer = 20;
+        }
+    }
 
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
     if (hparams.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
@@ -97,6 +136,13 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
+    if (hparams.dsv4_external_weights) {
+        tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+        output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd},          TENSOR_NOT_REQUIRED);
+        output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+        return;
+    }
+
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
@@ -130,7 +176,7 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
         layer.hc_ffn_scale  = create_tensor(tn(LLM_TENSOR_HC_FFN_SCALE,  "weight", i), {3}, flags);
 
         const int64_t ratio = hparams.dsv4_compress_ratios[i];
-        if (ratio != 0) {
+        if (ratio == 4 || ratio == 128) {
             const int64_t coff = ratio == 4 ? 2 : 1;
 
             layer.attn_comp_wkv   = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WKV,   "weight", i), {n_embd, coff * n_embd_head}, flags);
@@ -148,9 +194,28 @@ void llama_model_deepseek4::load_arch_tensors(llama_model_loader & ml) {
                 layer.indexer_comp_wgate = create_tensor(tn(LLM_TENSOR_INDEXER_COMPRESSOR_WGATE, "weight", i), {n_embd, 2 * n_embd_indexer}, flags);
                 layer.indexer_comp_ape   = create_tensor(tn(LLM_TENSOR_INDEXER_COMPRESSOR_APE,   "weight", i), {2 * n_embd_indexer, ratio}, flags);
                 layer.indexer_comp_norm  = create_tensor(tn(LLM_TENSOR_INDEXER_COMPRESSOR_NORM,  "weight", i), {n_embd_indexer}, flags);
-            } else if (ratio != 128) {
-                throw std::runtime_error("DeepSeek-V4 loader only supports compression ratios 0, 4, and 128");
             }
+        } else if (ratio == 2 || ratio == 1) {
+            const bool is_kv_src  = hparams.dsv41_is_kv_source((uint32_t) i);
+            const bool is_idx_src = hparams.dsv41_is_index_source((uint32_t) i);
+            if (is_kv_src) {
+                layer.attn_comp_wkv = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WKV, "weight", i), {n_embd, n_embd_head}, flags);
+                if (ratio == 2) {
+                    layer.attn_comp_wgate = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_WGATE, "weight", i), {n_embd, n_embd_head}, flags);
+                }
+                layer.attn_comp_norm = create_tensor(tn(LLM_TENSOR_ATTN_COMPRESSOR_NORM, "weight", i), {n_embd_head}, flags);
+            }
+            if (is_idx_src) {
+                const int64_t n_embd_indexer = hparams.indexer_head_size;
+                layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, hparams.indexer_n_head}, flags);
+                layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {q_lora_rank, hparams.indexer_n_head * n_embd_indexer}, flags);
+                if (is_kv_src) {
+                    layer.indexer_attn_k = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K, "weight", i), {n_embd_head, n_embd_indexer}, flags);
+                    layer.indexer_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {n_embd_indexer}, flags);
+                }
+            }
+        } else if (ratio != 0) {
+            throw std::runtime_error("DeepSeek-V4 loader only supports compression ratios 0, 1, 2, 4, and 128");
         }
 
         layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, flags);
@@ -1221,6 +1286,44 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
 
 llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params) {
+    if (hparams.dsv4_external_weights && model.layers[0].attn_norm == nullptr) {
+        // Lightweight thin-shell graph for external-weights NPU backends (e.g., 4xAX8860 Strict-AOT):
+        // passes inp_tokens, inp_embd, inp_pos, inp_out_ids, attn_norm-0, and result_output with ~6 nodes.
+        auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+        cb(inp->tokens, "inp_tokens", -1);
+        ggml_set_input(inp->tokens);
+        res->t_inp_tokens = inp->tokens;
+
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, ubatch.n_tokens);
+        cb(inp->embd, "inp_embd", -1);
+        ggml_set_input(inp->embd);
+        ggml_tensor * embd_in = inp->embd;
+        res->add_input(std::move(inp));
+
+        ggml_tensor * inp_pos     = build_inp_pos();
+        ggml_tensor * inp_out_ids = build_inp_out_ids();
+        // Anchor inp_tokens & inp_pos as GGML_OP_VIEW nodes so ggml_backend_sched keeps both
+        // inputs in the external-weights backend split and graph_names::of(g) indexes them.
+        ggml_tensor * tok_anchor = ggml_view_1d(ctx0, res->t_inp_tokens, ubatch.n_tokens, 0);
+        ggml_tensor * pos_anchor = ggml_view_1d(ctx0, inp_pos,           ubatch.n_tokens, 0);
+        cb(tok_anchor, "inp_tokens_view", -1);
+        cb(pos_anchor, "inp_pos_view",    -1);
+        ggml_build_forward_expand(gf, tok_anchor);
+        ggml_build_forward_expand(gf, pos_anchor);
+
+        ggml_tensor * cur = ggml_rms_norm(ctx0, embd_in, hparams.f_norm_rms_eps);
+        cb(cur, "attn_norm", 0);
+
+        ggml_tensor * out_cur = inp_out_ids ? ggml_get_rows(ctx0, cur, inp_out_ids) : cur;
+        ggml_tensor * row0    = ggml_view_2d(ctx0, out_cur, 1, n_outputs, out_cur->nb[1], 0);
+        ggml_tensor * logits  = ggml_repeat_4d(ctx0, row0, model.vocab.n_tokens(), n_outputs, 1, 1);
+        cb(logits, "result_output", -1);
+        res->t_logits = logits;
+        ggml_build_forward_expand(gf, logits);
+        return;
+    }
+
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);

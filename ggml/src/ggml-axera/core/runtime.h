@@ -100,6 +100,7 @@ struct ggml_backend_axera_buffer_context {
     size_t size = 0;
     bool   nc   = false;  // non-cacheable: no cache maintenance (host writes only)
     bool   view = false;  // a range of another buffer (axera_cmm_view): not freed
+    bool   host_alloc = false;  // host RAM fallback (AXCL multi-chip mode): freed via std::free
     // a range the NPU wrote and the host invalidated in the current graph (axera_graph_epoch): read back without cache
     // maintenance (the logits, 1 MB per token)
     mutable const void * clean_p     = nullptr;
@@ -108,25 +109,29 @@ struct ggml_backend_axera_buffer_context {
 
     ~ggml_backend_axera_buffer_context() {
         if (vir && !view) {
-            if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
-                AX_SYS_MflushCache(phy, vir, (AX_U32) size);
-                AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
+            if (host_alloc) {
+                std::free(vir);
+            } else {
+                if (!nc && size) {  // no dirty line of ours may reach the memory after its next owner (the engine) writes it
+                    AX_SYS_MflushCache(phy, vir, (AX_U32) size);
+                    AX_SYS_MinvalidateCache(phy, vir, (AX_U32) size);
+                }
+                axera_mem_trace("free", nc ? "nc" : "c", phy, size);
+                AX_SYS_MemFree(phy, vir);
             }
-            axera_mem_trace("free", nc ? "nc" : "c", phy, size);
-            AX_SYS_MemFree(phy, vir);
         }
     }
 
     AX_U64 phy_of(const void * p) const { return phy + ((const char *) p - (const char *) vir); }
 
     void flush(void * p, size_t n) const {
-        if (n && !nc) {
+        if (n && !nc && !host_alloc) {
             AX_SYS_MflushCache(phy_of(p), p, (AX_U32) n);
         }
     }
 
     void invalidate(void * p, size_t n) const {
-        if (n && !nc) {
+        if (n && !nc && !host_alloc) {
             AX_SYS_MinvalidateCache(phy_of(p), p, (AX_U32) n);
         }
     }

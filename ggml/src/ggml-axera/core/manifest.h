@@ -114,11 +114,21 @@ class axera_npu_batch {
     static void worker_main(impl * p);
 };
 
+struct multichip_desc {
+    int                      world     = 1;  // 1: single-chip AX_ENGINE; >1: multi-chip AXCL/NeuLink
+    int                      tp        = 1;
+    int                      ep        = 1;
+    std::string              comm_mode = "none";
+    std::vector<std::string> rank_dirs;      // optional rank_0..rank_{W-1} subdirectories
+};
+
 struct manifest {
     std::string dir, model;
+    std::string aot_manifest_path;  // optional Strict-AOT tri-bucket manifest (GGML_AXERA_AOT_MANIFEST)
     int64_t     context = 0;
     int         cores   = 0;
-    int         phases  = 4;  // prefill weight-bank groups (Qwen3: 4 by default, 2 for the 8B bank)
+    int         phases  = 4;
+    multichip_desc mc;  // multi-chip topology (world=1 for single-chip manifests)  // prefill weight-bank groups (Qwen3: 4 by default, 2 for the 8B bank)
     std::map<std::string, std::map<std::string, param_desc>> params;  // layer kind -> parameter -> description
     std::map<std::string, kernel_desc>                       kernels;  // role -> description
 
@@ -139,6 +149,9 @@ struct manifest {
 
 // the manifest of GGML_AXERA_KERNEL_DIR, its kernels loaded; nullptr if the variable is unset or the directory has no
 // manifest.json
+// True when running in multi-chip AXCL mode (GGML_AXERA_AOT_MANIFEST set or GGML_AXERA_MC_WORLD > 1).
+bool axcl_multichip_env_active();
+
 const manifest * kernels();
 
 }  // namespace axera

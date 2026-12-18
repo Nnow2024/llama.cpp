@@ -6,6 +6,7 @@
 #include "models/model.h"
 #include "core/argmax_state.h"
 #include "core/dflash_bridge.h"
+#include "models/deepseek_v4_1_flash/dsv41_plan.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -256,7 +257,7 @@ static ggml_guid_t ggml_backend_axera_guid(void) {
     return &guid;
 }
 ggml_backend_t ggml_backend_axera_init(void) {
-    if (!axera_runtime_init()) {
+    if (!axera::axcl_multichip_env_active() && !axera_runtime_init()) {
         return nullptr;
     }
     return new ggml_backend{
@@ -285,6 +286,12 @@ static const char * ggml_backend_axera_device_get_description(ggml_backend_dev_t
 }
 
 static void ggml_backend_axera_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    if (axera::axcl_multichip_env_active()) {
+        // Multi-chip AXCL device memory is managed per-rank by mc_device_runtime (not single-chip CMM).
+        *free  = (size_t) 64ULL << 30;
+        *total = (size_t) 64ULL << 30;
+        return;
+    }
     axera_cmm_memory(free, total);
     GGML_UNUSED(dev);
 }
@@ -438,9 +445,18 @@ static const char * ggml_backend_axera_reg_get_name(ggml_backend_reg_t reg) {
 }
 
 static size_t ggml_backend_axera_reg_get_device_count(ggml_backend_reg_t reg) {
-    // This build exists to run models on the AX8860 NPU: a CPU run is never what was meant, so a missing or unusable
-    // kernel directory, or an NPU runtime that fails to start, is an error, never a silent CPU fallback. (A kernel file
-    // the manifest names but the directory lacks already aborts in the loader.)
+    // Multi-chip AXCL mode (GGML_AXERA_AOT_MANIFEST or GGML_AXERA_MC_WORLD > 1): bypass single-chip AX_SYS/AX_ENGINE.
+    if (axera::axcl_multichip_env_active()) {
+        if (!axera::kernels()) {
+            const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+            const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
+            axera_config_error("axera: multi-chip AXCL manifest load failed (GGML_AXERA_AOT_MANIFEST=%s, "
+                               "GGML_AXERA_KERNEL_DIR=%s)\n",
+                               aot ? aot : "", dir ? dir : "");
+        }
+        return 1;
+    }
+    // Single-chip AX8860 path: unchanged.
     const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
     if (!dir || !dir[0]) {
         axera_config_error("axera: GGML_AXERA_KERNEL_DIR is not set; set it to the package's kernels directory "
@@ -557,6 +573,15 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 }
 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
+    if (axera::axcl_multichip_env_active()) {
+        if (const char * e = std::getenv("GGML_AXERA_MAX_SLOTS")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 8) {
+                return (uint32_t) v;
+            }
+        }
+        return 8u;
+    }
     const axera::manifest * m = axera::kernels();
     if (m && m->has("decode.batch")) {
         const auto & ins = m->kernels.at("decode.batch").in;
@@ -945,6 +970,9 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_dflash") == 0) {
         return (void *) &g_axera_dflash;
+    }
+    if (strcmp(name, "ggml_backend_axera_dspark_draft") == 0) {
+        return (void *) axera::dsv41_dspark_draft_c_api();
     }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;
