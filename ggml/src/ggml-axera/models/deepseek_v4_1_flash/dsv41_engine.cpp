@@ -1,0 +1,5375 @@
+#include "dsv41_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace axera {
+
+namespace {
+
+std::string join_path(const std::string & a, const std::string & b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    if (a.back() == '/') return a + b;
+    return a + "/" + b;
+}
+
+}  // namespace
+
+dsv41_engine_config dsv41_engine_config_from_aot_manifest(const dsv41_aot_manifest & aot,
+                                                          const std::string &        cache_dir,
+                                                          int                        world,
+                                                          bool                       prefer_axcl) {
+    dsv41_engine_config cfg;
+    cfg.world            = std::max(1, world);
+    cfg.dir              = cache_dir;
+    cfg.prefer_axcl      = prefer_axcl;
+    cfg.enable_tribucket = dsv41_tribucket_enabled();
+    cfg.lm_head_fmt      = dsv41_resolve_lm_head_fmt_from_env();
+    cfg.precision        = dsv41_resolve_precision_from_env();
+    cfg.role_files       = aot.shared_roles;
+    cfg.rank_role_files.resize((size_t) cfg.world);
+    for (int r = 0; r < cfg.world; ++r) {
+        if (r < (int) aot.rank_roles.size()) {
+            cfg.rank_role_files[(size_t) r] = aot.rank_roles[(size_t) r];
+        }
+    }
+    return cfg;
+}
+
+dsv41_engram_hot_cache::dsv41_engram_hot_cache(size_t capacity_pow2, size_t row_elems)
+    : row_elems_(row_elems) {
+    size_t cap = 64;
+    while (cap < capacity_pow2) cap <<= 1;
+    mask_ = cap - 1;
+    tags_.assign(cap, 0);
+    valid_.assign(cap, 0);
+    data_.assign(cap * row_elems_, 0);
+}
+
+const uint16_t * dsv41_engram_hot_cache::lookup(uint64_t key) {
+    const size_t idx = (size_t) (key * 11400714819323198485ULL) & mask_;
+    if (valid_[idx] && tags_[idx] == key) {
+        ++hits_;
+        return data_.data() + idx * row_elems_;
+    }
+    ++misses_;
+    return nullptr;
+}
+
+void dsv41_engram_hot_cache::insert(uint64_t key, const uint16_t * row_bf16) {
+    const size_t idx = (size_t) (key * 11400714819323198485ULL) & mask_;
+    tags_[idx]  = key;
+    valid_[idx] = 1;
+    std::memcpy(data_.data() + idx * row_elems_, row_bf16, row_elems_ * sizeof(uint16_t));
+}
+
+dsv41_rank_engine::~dsv41_rank_engine() {
+    release();
+}
+
+bool dsv41_rank_engine::init(const dsv41_engine_config & cfg) {
+    release();
+    cfg_ = cfg;
+    if (cfg_.world <= 0) cfg_.world = 1;
+    if (cfg_.hidden <= 0) cfg_.hidden = DSV41_HIDDEN;
+    if (cfg_.vocab_size <= 0) cfg_.vocab_size = 129280;
+    use_tribucket_ = cfg_.enable_tribucket && dsv41_tribucket_enabled();
+
+    if (!rt_.init(cfg_.world, cfg_.prefer_axcl && cfg_.world > 1)) {
+        return false;
+    }
+
+    kernels_.resize(cfg_.world);
+    for (int s = 0; s <= DSV41_SHARED_BANK; ++s) {
+        bufs_[(size_t) s].assign(cfg_.world, {});
+        slot_bucket_plans_[(size_t) s].assign(cfg_.world, {});
+    }
+    kv_all_.assign(cfg_.world, {});
+    kv_pools_.assign(cfg_.world, {});
+    slot_verify_carry_.assign(cfg_.world, {});
+    slot_carry_state_.fill({});
+    batched_plans_.assign(cfg_.world, {});
+    weights_.clear();
+    weights_.resize(cfg_.world);
+    mtp_bufs_.assign(cfg_.world, {});
+    mtp_plans_.assign(cfg_.world, {});
+    mtp_bat_bufs_.assign(cfg_.world, {});
+    mtp_bat_plans_.assign(cfg_.world, {});
+    mtp_bat8_bufs_.assign(cfg_.world, {});
+    mtp_bat8_plans_.assign(cfg_.world, {});
+    mtp_logits_host_.assign(cfg_.world, {});
+    mtp_bat_logits_host_.assign(cfg_.world, {});
+    mtp_bat8_logits_host_.assign(cfg_.world, {});
+    for (int sl = 0; sl < DSV41_MAX_SLOTS; ++sl) {
+        for (int ln = 0; ln < 4; ++ln) {
+            iso_lane_attn_plans_[(size_t) sl][(size_t) ln].assign((size_t) cfg_.world, {});
+        }
+        mtp_win_pos_host_[(size_t) sl].fill(-1);
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            mtp_win_kv_host_[(size_t) sl][(size_t) st].assign((size_t) DSV41_DSPARK_WIN_SIZE * 512u, 0);
+            mtp_win_val_host_[(size_t) sl][(size_t) st].assign((size_t) DSV41_DSPARK_WIN_SIZE, 0);
+        }
+    }
+    ar_host_buf_.assign(cfg_.world, {});
+    active_slot_  = 0;
+    max_kv_slots_ = 1;
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        const std::string rank_dir =
+            (r < (int) cfg_.rank_dirs.size() && !cfg_.rank_dirs[r].empty())
+                ? join_path(cfg_.dir, cfg_.rank_dirs[r])
+                : cfg_.dir;
+        for (const auto & [role, file] : cfg_.role_files) {
+            mc_kernel_handle h;
+            if (rt_.load_kernel(r, role, join_path(rank_dir, file), h)) {
+                kernels_[r][role] = std::move(h);
+            }
+        }
+        if (r < (int) cfg_.rank_role_files.size()) {
+            for (const auto & [role, file] : cfg_.rank_role_files[(size_t) r]) {
+                mc_kernel_handle h;
+                if (rt_.load_kernel(r, role, join_path(rank_dir, file), h)) {
+                    kernels_[r][role] = std::move(h);
+                }
+            }
+        }
+    }
+
+    rebuild_dispatch_table();
+    ready_ = true;
+    return true;
+}
+
+void dsv41_rank_engine::rebuild_dispatch_table() {
+    resolved_.assign(cfg_.world, {});
+    for (int r = 0; r < cfg_.world; ++r) {
+        auto & t = resolved_[r];
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            const std::string pfx = dsv41_layer_role_prefix(dsv41_describe_layer(l).mode);
+            const auto * ver4     = find_kernel(r, pfx + "_ver4");
+            const auto * pre      = find_kernel(r, pfx + "_pre");
+            const auto * vtp4     = find_kernel(r, pfx + "_ver_tp4");
+            const auto * ptp4     = find_kernel(r, pfx + "_pre_tp4");
+            t.attn_ver_dp4[l]     = ver4;
+            t.attn_pre_dp4[l]     = pre;
+            t.attn_ver_tp4[l]     = vtp4 ? vtp4 : ver4;
+            t.attn_pre_tp4[l]     = ptp4 ? ptp4 : pre;
+
+            const std::string bat_pfx = (pfx.rfind("attn_", 0) == 0)
+                ? ("attn_batched_" + pfx.substr(5))
+                : ("attn_batched_" + pfx);
+            for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+                const std::string sfx         = "_t" + std::to_string(DSV41_BUCKET_ROWS[bi]);
+                t.attn_bucket[bi][l]          = find_kernel(r, pfx + sfx);
+                t.attn_batched_bucket[bi][l]  = find_kernel(r, bat_pfx + sfx);
+            }
+        }
+        bool any_bucket = false;
+        for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+            const std::string sfx  = "_t" + std::to_string(DSV41_BUCKET_ROWS[bi]);
+            t.attn_batched_carry_full[bi] = find_kernel(r, "attn_batched_carry_full" + sfx);
+            t.moe_bucket[bi]              = find_kernel(r, "moe" + sfx);
+            t.lm_head_bucket[bi]          = find_kernel(r, "lm_head_fused" + sfx);
+            t.lm_head_bucket_mxfp8[bi]    = find_kernel(r, "lm_head_fused_mxfp8" + sfx);
+            t.dspark_main_proj[bi]        = find_kernel(r, "dspark_main_proj" + sfx);
+            if (t.attn_bucket[bi][0] || t.attn_batched_bucket[bi][0] || t.moe_bucket[bi]) {
+                any_bucket = true;
+            }
+        }
+        t.has_tribucket              = any_bucket;
+        t.dspark_mtp_attn            = find_kernel(r, "dspark_mtp_attn_t8");
+        t.dspark_mtp_moe             = find_kernel(r, "mtp_moe_t8");
+        t.dspark_mtp_head_fused      = find_kernel(r, "mtp_head_fused_t8");
+        t.dspark_mtp_head_mxfp8      = find_kernel(r, "mtp_head_mxfp8_t8");
+        t.dspark_mtp_attn_batched    = find_kernel(r, "dspark_mtp_attn_batched_t32");
+        t.dspark_mtp_moe_t32         = find_kernel(r, "mtp_moe_t32");
+        t.dspark_mtp_head_fused_t32  = find_kernel(r, "mtp_head_fused_t32");
+        t.dspark_mtp_head_mxfp8_t32  = find_kernel(r, "mtp_head_mxfp8_t32");
+        t.dspark_mtp_attn_batched8   = find_kernel(r, "dspark_mtp_attn_batched8_t64");
+        t.dspark_mtp_moe_t64         = find_kernel(r, "mtp_moe_t64");
+        t.dspark_mtp_head_fused_t64  = find_kernel(r, "mtp_head_fused_t64");
+        t.dspark_mtp_head_mxfp8_t64  = find_kernel(r, "mtp_head_mxfp8_t64");
+        t.dspark_draft          = find_kernel(r, "dspark.draft");
+        if (!t.dspark_draft) t.dspark_draft = t.dspark_mtp_attn;
+        t.engram_fused          = find_kernel(r, "engram_fused");
+        if (!t.engram_fused) t.engram_fused = find_kernel(r, "engram");
+        t.lm_head_fused         = find_kernel(r, "lm_head_fused");
+        t.finish_res            = find_kernel(r, "finish_res");
+        t.lm_head               = find_kernel(r, "lm_head");
+        t.ced_project           = find_kernel(r, "ced_kv_proj");
+        t.dspark_seed           = find_kernel(r, "dspark.seed");
+    }
+}
+
+void dsv41_rank_engine::release() {
+    if (!ready_) {
+        return;
+    }
+    for (int r = 0; r < (int) kernels_.size(); ++r) {
+        for (auto & [role, h] : kernels_[r]) {
+            rt_.unload_kernel(h);
+        }
+    }
+    auto free_mtp_buf_vec = [&](std::vector<dsv41_mtp_rank_buffers> & vec) {
+        for (int r = (int) vec.size() - 1; r >= 0; --r) {
+            auto & mb = vec[(size_t) r];
+            if (!mb.allocated) continue;
+            rt_.free(mb.logits_out);
+            for (int st = DSV41_DSPARK_MTP_STAGES - 1; st >= 0; --st) {
+                rt_.free(mb.window_valid[(size_t) st]);
+                rt_.free(mb.window_kv[(size_t) st]);
+            }
+            rt_.free(mb.sin);
+            rt_.free(mb.cos);
+            rt_.free(mb.valid_mask);
+            rt_.free(mb.mhc_comb_b);
+            rt_.free(mb.mhc_comb_a);
+            rt_.free(mb.mhc_post_b);
+            rt_.free(mb.mhc_post_a);
+            rt_.free(mb.mhc_pre_b);
+            rt_.free(mb.mhc_pre_a);
+            rt_.free(mb.ar_recv);
+            rt_.free(mb.moe_partial);
+            rt_.free(mb.attn_full);
+            rt_.free(mb.residual_alt);
+            rt_.free(mb.residual);
+            mb.allocated = false;
+        }
+        vec.clear();
+    };
+    free_mtp_buf_vec(mtp_bat8_bufs_);
+    mtp_bat8_plans_.clear();
+    mtp_bat8_logits_host_.clear();
+    free_mtp_buf_vec(mtp_bat_bufs_);
+    mtp_bat_plans_.clear();
+    mtp_bat_logits_host_.clear();
+    free_mtp_buf_vec(mtp_bufs_);
+    mtp_plans_.clear();
+    mtp_logits_host_.clear();
+    mtp_aux_ = {};
+    for (int s = DSV41_SHARED_BANK; s >= 0; --s) {
+        for (auto & b : bufs_[s]) {
+            if (b.pinned_engram) {
+                rt_.free_pinned_host(b.pinned_engram);
+                b.pinned_engram = nullptr;
+                b.pinned_bytes  = 0;
+            }
+            for (int fi = 2; fi >= 0; --fi) {
+                rt_.free(b.verify_carry[(size_t) fi]);
+            }
+            rt_.free(b.lm_argmax);
+            rt_.free(b.lm_max_val);
+            rt_.free(b.engram_feat);
+            rt_.free(b.logits_shard);
+            rt_.free(b.dspark_seed);
+            rt_.free(b.dspark_taps);
+            rt_.free(b.ced_idx);
+            rt_.free(b.ced_kv);
+            rt_.free(b.valid_mask);
+            rt_.free(b.blocks);
+            rt_.free(b.selected);
+            for (int ri = 2; ri >= 0; --ri) {
+                rt_.free(b.meta_r[(size_t) ri].csin);
+                rt_.free(b.meta_r[(size_t) ri].ccos);
+                rt_.free(b.meta_r[(size_t) ri].sin);
+                rt_.free(b.meta_r[(size_t) ri].cos);
+                rt_.free(b.meta_r[(size_t) ri].main_write_dest);
+                rt_.free(b.meta_r[(size_t) ri].pair_b_idx);
+                rt_.free(b.meta_r[(size_t) ri].pair_a_idx);
+                rt_.free(b.meta_r[(size_t) ri].main_base);
+                rt_.free(b.meta_r[(size_t) ri].swa_write_dest);
+                rt_.free(b.meta_r[(size_t) ri].swa_base);
+                rt_.free(b.meta_r[(size_t) ri].block_counts);
+                rt_.free(b.meta_r[(size_t) ri].ends);
+                rt_.free(b.meta_r[(size_t) ri].slots);
+                rt_.free(b.meta_r[(size_t) ri].valid_lengths);
+                rt_.free(b.meta_r[(size_t) ri].positions);
+            }
+            rt_.free(b.mhc_comb_b);
+            rt_.free(b.mhc_comb_a);
+            rt_.free(b.mhc_post_b);
+            rt_.free(b.mhc_post_a);
+            rt_.free(b.mhc_pre_b);
+            rt_.free(b.mhc_pre_a);
+            rt_.free(b.tmp_x);
+            rt_.free(b.ar_recv);
+            rt_.free(b.moe_partial);
+            rt_.free(b.attn_full);
+            rt_.free(b.attn_local);
+            rt_.free(b.residual_alt);
+            rt_.free(b.residual);
+            b.cap_rows = 0;
+        }
+        bufs_[s].clear();
+    }
+    for (int r = (int) weights_.size() - 1; r >= 0; --r) {
+        weights_[(size_t) r].free_all(rt_);
+    }
+    weights_.clear();
+    for (int r = (int) slot_verify_carry_.size() - 1; r >= 0; --r) {
+        for (int sl = DSV41_MAX_SLOTS - 1; sl >= 0; --sl) {
+            for (int fi = 2; fi >= 0; --fi) {
+                rt_.free(slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi]);
+            }
+        }
+    }
+    slot_verify_carry_.clear();
+    slot_carry_state_.fill({});
+    auto free_kv_pool_entry = [&](dsv41_persistent_kv_pool & kp) {
+        if (!kp.allocated) return;
+        for (int l = DSV41_LAYERS - 1; l >= 0; --l) {
+            auto & e = kp.layers[l];
+            if (e.owns_main) {
+                rt_.free(e.index_scale);
+                rt_.free(e.index);
+                rt_.free(e.main_scale);
+                rt_.free(e.main);
+                rt_.free(e.carry_pool);
+            } else {
+                e.index_scale = {};
+                e.index       = {};
+                e.main_scale  = {};
+                e.main        = {};
+                e.carry_pool  = {};
+            }
+            rt_.free(e.carry);
+            if (e.owns_swa) {
+                rt_.free(e.swa_scale);
+                rt_.free(e.swa);
+            } else {
+                e.swa_scale = {};
+                e.swa       = {};
+            }
+        }
+        kp.allocated = false;
+    };
+    for (auto & rank_slots : kv_pools_) {
+        for (int sl = (int) rank_slots.size() - 1; sl >= 0; --sl) {
+            free_kv_pool_entry(rank_slots[(size_t) sl]);
+        }
+    }
+    kv_pools_.clear();
+    for (int r = (int) kv_all_.size() - 1; r >= 0; --r) {
+        free_kv_pool_entry(kv_all_[(size_t) r]);
+    }
+    kv_all_.clear();
+    max_kv_slots_ = 1;
+    for (auto & sp : slot_bucket_plans_) sp.clear();
+    batched_plans_.clear();
+    for (auto & sl_arr : iso_lane_attn_plans_) {
+        for (auto & ln_vec : sl_arr) ln_vec.clear();
+    }
+    mtp_commit_bf16_.clear();
+    mtp_commit_f32_.clear();
+    mtp_commit_raw_kv_.clear();
+    ar_host_buf_.clear();
+    kernels_.clear();
+    resolved_.clear();
+    rt_.finalize();
+    active_slot_ = 0;
+    ready_       = false;
+}
+
+void dsv41_rank_engine::ensure_buffers(int rows) {
+    if (rows <= 0) return;
+    ensure_buffers_for_bank(0, rows);
+    if (cfg_.double_buf) {
+        ensure_buffers_for_bank(1, rows);
+    }
+}
+
+void dsv41_rank_engine::ensure_buffers_for_bank(int bank, int rows) {
+    if (rows <= 0) return;
+    const int    s           = std::clamp(bank, 0, DSV41_SHARED_BANK);
+    const int    world       = cfg_.world;
+    const int    local_rows  = std::max(1, (rows + world - 1) / world);
+    const int    vocab_shard = (cfg_.vocab_size + world - 1) / world;
+    const size_t h_bytes     = (size_t) cfg_.hidden * sizeof(uint16_t);
+
+    {
+        for (int r = 0; r < world; ++r) {
+            auto & b = bufs_[(size_t) s][(size_t) r];
+            if (b.cap_rows >= rows && b.meta_r[1].slots.bytes >= (size_t) std::max(kv_slots_cap_, rows) * sizeof(int32_t)) {
+                continue;
+            }
+            if (r < (int) slot_bucket_plans_[(size_t) s].size()) {
+                for (auto & bp : slot_bucket_plans_[(size_t) s][(size_t) r]) bp.ready = false;
+            }
+            if (s == DSV41_SHARED_BANK) {
+                if (r < (int) batched_plans_.size()) {
+                    for (auto & bp : batched_plans_[(size_t) r]) bp.ready = false;
+                }
+                for (int sl = 0; sl < DSV41_MAX_SLOTS; ++sl) {
+                    for (int ln = 0; ln < 4; ++ln) {
+                        if (r < (int) iso_lane_attn_plans_[(size_t) sl][(size_t) ln].size()) {
+                            for (auto & lp : iso_lane_attn_plans_[(size_t) sl][(size_t) ln][(size_t) r]) lp.ready = false;
+                        }
+                    }
+                }
+            } else if (s >= 0 && s < DSV41_MAX_SLOTS) {
+                for (int ln = 0; ln < 4; ++ln) {
+                    if (r < (int) iso_lane_attn_plans_[(size_t) s][(size_t) ln].size()) {
+                        for (auto & lp : iso_lane_attn_plans_[(size_t) s][(size_t) ln][(size_t) r]) lp.ready = false;
+                    }
+                }
+            }
+            if (b.pinned_engram) {
+                rt_.free_pinned_host(b.pinned_engram);
+                b.pinned_engram = nullptr;
+                b.pinned_bytes  = 0;
+            }
+            for (int fi = 2; fi >= 0; --fi) {
+                rt_.free(b.verify_carry[(size_t) fi]);
+            }
+            rt_.free(b.lm_argmax);
+            rt_.free(b.lm_max_val);
+            rt_.free(b.engram_feat);
+            rt_.free(b.logits_shard);
+            rt_.free(b.dspark_seed);
+            rt_.free(b.dspark_taps);
+            rt_.free(b.ced_idx);
+            rt_.free(b.ced_kv);
+            rt_.free(b.valid_mask);
+            rt_.free(b.blocks);
+            rt_.free(b.selected);
+            for (int ri = 2; ri >= 0; --ri) {
+                rt_.free(b.meta_r[(size_t) ri].csin);
+                rt_.free(b.meta_r[(size_t) ri].ccos);
+                rt_.free(b.meta_r[(size_t) ri].sin);
+                rt_.free(b.meta_r[(size_t) ri].cos);
+                rt_.free(b.meta_r[(size_t) ri].main_write_dest);
+                rt_.free(b.meta_r[(size_t) ri].pair_b_idx);
+                rt_.free(b.meta_r[(size_t) ri].pair_a_idx);
+                rt_.free(b.meta_r[(size_t) ri].main_base);
+                rt_.free(b.meta_r[(size_t) ri].swa_write_dest);
+                rt_.free(b.meta_r[(size_t) ri].swa_base);
+                rt_.free(b.meta_r[(size_t) ri].block_counts);
+                rt_.free(b.meta_r[(size_t) ri].ends);
+                rt_.free(b.meta_r[(size_t) ri].slots);
+                rt_.free(b.meta_r[(size_t) ri].valid_lengths);
+                rt_.free(b.meta_r[(size_t) ri].positions);
+            }
+            rt_.free(b.mhc_comb_b);
+            rt_.free(b.mhc_comb_a);
+            rt_.free(b.mhc_post_b);
+            rt_.free(b.mhc_post_a);
+            rt_.free(b.mhc_pre_b);
+            rt_.free(b.mhc_pre_a);
+            rt_.free(b.tmp_x);
+            rt_.free(b.ar_recv);
+            rt_.free(b.moe_partial);
+            rt_.free(b.attn_full);
+            rt_.free(b.attn_local);
+            rt_.free(b.residual_alt);
+            rt_.free(b.residual);
+
+            const size_t res_bytes  = (size_t) rows * DSV41_HC_STREAMS * h_bytes;
+            const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+            const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+            const size_t rot_bytes  = (size_t) rows * 64u * sizeof(float);
+            const size_t eng_bytes  = (size_t) rows * 6144u * sizeof(uint16_t);
+            const int    tap_rows   = std::max(rows, 5);
+
+            b.residual      = rt_.alloc(r, res_bytes);
+            b.residual_alt  = rt_.alloc(r, res_bytes);
+            b.attn_local    = rt_.alloc(r, (size_t) local_rows * h_bytes);
+            b.attn_full     = rt_.alloc(r, (size_t) rows * h_bytes);
+            b.moe_partial   = rt_.alloc(r, (size_t) rows * h_bytes);
+            b.ar_recv       = rt_.alloc(r, (size_t) rows * h_bytes);
+            b.tmp_x         = rt_.alloc(r, (size_t) rows * h_bytes);
+            b.mhc_pre_a     = rt_.alloc(r, pre_bytes);
+            b.mhc_pre_b     = rt_.alloc(r, pre_bytes);
+            b.mhc_post_a    = rt_.alloc(r, pre_bytes);
+            b.mhc_post_b    = rt_.alloc(r, pre_bytes);
+            b.mhc_comb_a    = rt_.alloc(r, comb_bytes);
+            b.mhc_comb_b    = rt_.alloc(r, comb_bytes);
+            const size_t slots_cap = (size_t) std::max(kv_slots_cap_, rows);
+            for (int ri = 0; ri < 3; ++ri) {
+                auto & m        = b.meta_r[(size_t) ri];
+                m.positions     = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.valid_lengths = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.slots         = rt_.alloc(r, slots_cap * sizeof(int32_t));
+                {
+                    std::vector<int32_t> init_slots(slots_cap, 0);
+                    if (rt_.kind() == mc_backend_kind::AXCL) { rt_.memcpy_h2d(r, m.slots.ptr, init_slots.data(), init_slots.size() * sizeof(int32_t), false); } else if (m.slots.ptr) { std::memcpy(m.slots.ptr, init_slots.data(), init_slots.size() * sizeof(int32_t)); }
+                }
+                m.ends            = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.block_counts    = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.swa_base        = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.swa_write_dest  = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.main_base       = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.pair_a_idx      = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.pair_b_idx      = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.main_write_dest = rt_.alloc(r, (size_t) rows * sizeof(int32_t));
+                m.cos             = rt_.alloc(r, rot_bytes);
+                m.sin             = rt_.alloc(r, rot_bytes);
+                m.ccos            = rt_.alloc(r, rot_bytes);
+                m.csin            = rt_.alloc(r, rot_bytes);
+            }
+            b.selected      = rt_.alloc(r, (size_t) rows * 512u * sizeof(int32_t));
+            b.blocks        = rt_.alloc(r, (size_t) rows * 2048u * sizeof(int32_t));
+            b.valid_mask    = rt_.alloc(r, (size_t) rows);
+            b.ced_kv        = rt_.alloc(r, (size_t) rows * 256u);
+            b.ced_idx       = rt_.alloc(r, (size_t) rows * 64u);
+            b.dspark_taps   = rt_.alloc(r, 3u * (size_t) tap_rows * DSV41_HC_STREAMS * h_bytes);
+            b.dspark_seed   = rt_.alloc(r, (size_t) tap_rows * h_bytes);
+            b.logits_shard  = rt_.alloc(r, (size_t) tap_rows * (size_t) vocab_shard * sizeof(float));
+            b.engram_feat   = rt_.alloc(r, eng_bytes);
+            b.lm_max_val    = rt_.alloc(r, (size_t) rows * 4u * sizeof(float));
+            b.lm_argmax     = rt_.alloc(r, (size_t) rows * 4u * sizeof(int32_t));
+            if (s == DSV41_SHARED_BANK) {
+                for (int fi = 0; fi < 3; ++fi) {
+                    b.verify_carry[(size_t) fi] = rt_.alloc(r, (size_t) rows * DSV41_CARRY_ROW_BYTES);
+                }
+            }
+            b.pinned_engram = rt_.alloc_pinned_host(eng_bytes);
+            b.pinned_bytes  = eng_bytes;
+            b.cap_rows      = rows;
+
+            if (b.valid_mask.ptr) {
+                if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+                    std::memset(b.valid_mask.ptr, 1, (size_t) rows);
+                } else {
+                    std::vector<uint8_t> ones((size_t) rows, 1u);
+                    rt_.memcpy_h2d(r, b.valid_mask.ptr, ones.data(), ones.size());
+                }
+            }
+        }
+    }
+}
+
+bool dsv41_rank_engine::upload_input_bf16(const uint16_t * x_bf16, int rows) {
+    return upload_input_bf16_bank(active_slot_, x_bf16, rows);
+}
+
+bool dsv41_rank_engine::bucket_loaded(int rank, int bucket_idx) const {
+    if (!tribucket_active(rank) || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS) {
+        return false;
+    }
+    const auto & rk = resolved_[(size_t) rank];
+    return rk.attn_bucket[bucket_idx][0] != nullptr || rk.moe_bucket[bucket_idx] != nullptr;
+}
+
+int dsv41_rank_engine::max_loaded_bucket_rows(int rank) const {
+    int cap = 32;
+    if (rank >= 0 && rank < (int) resolved_.size() && resolved_[(size_t) rank].has_tribucket) {
+        if (bucket_loaded(rank, 4)) cap = 128;
+        else if (bucket_loaded(rank, 3)) cap = 64;
+    }
+    if (const char * e = std::getenv("GGML_AXERA_MAX_PREFILL_BUCKET")) {
+        const int v = std::atoi(e);
+        if (v == 8 || v == 16 || v == 32 || v == 64 || v == 128) {
+            cap = std::min(cap, v);
+        }
+    }
+    return cap;
+}
+
+int dsv41_rank_engine::max_tail_bucket_rows(int rank) const {
+    const int cap = max_loaded_bucket_rows(rank);
+    if (rank < 0 || rank >= (int) resolved_.size() || !resolved_[(size_t) rank].has_tribucket) {
+        return std::min(cap, 32);
+    }
+    for (int bi = DSV41_NUM_BUCKETS - 1; bi >= 0; --bi) {
+        const int rows = DSV41_BUCKET_ROWS[bi];
+        if (rows > cap) continue;
+        if (bucket_loaded(rank, bi) && resolve_bucket_lm_head(rank, rows) != nullptr) {
+            return rows;
+        }
+    }
+    return std::min(cap, 32);
+}
+
+bool dsv41_rank_engine::upload_input_bf16_slot(int slot_id, const uint16_t * x_bf16, int rows,
+                                               multichip_scheduler * sched) {
+    if (!x_bf16 || rows <= 0) return false;
+    const int    bank      = std::clamp(slot_id, 0, DSV41_SHARED_BANK);
+    ensure_buffers_for_bank(bank, std::max(rows, max_loaded_bucket_rows(0)));
+    const size_t h         = (size_t) cfg_.hidden;
+    const size_t row_bytes = h * sizeof(uint16_t);
+    std::vector<uint16_t> res4((size_t) rows * DSV41_HC_STREAMS * h);
+    for (int t = 0; t < rows; ++t) {
+        const uint16_t * src = x_bf16 + (size_t) t * h;
+        for (int s = 0; s < DSV41_HC_STREAMS; ++s) {
+            std::memcpy(res4.data() + ((size_t) t * DSV41_HC_STREAMS + (size_t) s) * h, src, row_bytes);
+        }
+    }
+    const size_t bytes = res4.size() * sizeof(uint16_t);
+    (void) sched;
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (!rt_.memcpy_h2d(r, bufs_[(size_t) bank][(size_t) r].residual.ptr, res4.data(), bytes, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::upload_input_bf16_bank(int buf_bank, const uint16_t * x_bf16, int rows) {
+    const int bank = (cfg_.double_buf && (buf_bank & 1)) ? 1 : 0;
+    return upload_input_bf16_slot(bank, x_bf16, rows);
+}
+
+void dsv41_rank_engine::ensure_rope_tables(int need_pos) {
+    if (rope_max_pos_ >= need_pos) return;
+    constexpr double kPi = 3.14159265358979323846;
+    for (int ratio = 0; ratio <= 2; ++ratio) {
+        const double base = (ratio != 0) ? 160000.0 : 10000.0;
+        double       freq[32];
+        const double low  = std::floor(32.0 * std::log(65536.0 / (32.0 * 2.0 * kPi)) / std::log(base));
+        const double high = std::ceil(32.0 * std::log(65536.0 / (2.0 * kPi)) / std::log(base));
+        for (int d = 0; d < 32; ++d) {
+            double f = std::pow(base, -static_cast<double>(2 * d) / 64.0);
+            if (ratio != 0) {
+                const double ramp = std::clamp((static_cast<double>(d) - low) / (high - low), 0.0, 1.0);
+                f                 = f * (1.0 - ramp) + (f * ramp) / 16.0;
+            }
+            freq[d] = f;
+        }
+        auto & ctbl = rope_cos_tbl_[(size_t) ratio];
+        auto & stbl = rope_sin_tbl_[(size_t) ratio];
+        ctbl.resize((size_t) need_pos * 32u);
+        stbl.resize((size_t) need_pos * 32u);
+        for (int p = 0; p < need_pos; ++p) {
+            for (int d = 0; d < 32; ++d) {
+                const double ang                    = static_cast<double>(p) * freq[d];
+                ctbl[(size_t) p * 32u + (size_t) d] = static_cast<float>(std::cos(ang));
+                stbl[(size_t) p * 32u + (size_t) d] = static_cast<float>(std::sin(ang));
+            }
+        }
+    }
+    rope_max_pos_ = need_pos;
+}
+
+bool dsv41_rank_engine::prepare_step_state(int start_pos, int bucket_rows, int valid_tokens, int context_len, int buf_bank) {
+    const int bank = (cfg_.double_buf && (buf_bank & 1)) ? 1 : 0;
+    return prepare_step_state_slot(bank, start_pos, bucket_rows, valid_tokens, context_len);
+}
+
+bool dsv41_rank_engine::prepare_step_state_slot(int slot_id, int start_pos, int bucket_rows, int valid_tokens, int context_len,
+                                                multichip_scheduler * sched) {
+    if (!ready_ || bucket_rows <= 0) return false;
+    const int bank = std::clamp(slot_id, 0, DSV41_SHARED_BANK);
+    ensure_buffers_for_bank(bank, std::max(bucket_rows, max_loaded_bucket_rows(0)));
+
+    // 1. Lazily precompute exact RoPE tables matching ax_kernels.deepseek_v4_1_flash_c4.benchmark.rotary()
+    const int need_pos = std::max(context_len + bucket_rows + 64, start_pos + bucket_rows + 16);
+    if (rope_max_pos_ < need_pos) {
+        constexpr double kPi = 3.14159265358979323846;
+        for (int ratio = 0; ratio <= 2; ++ratio) {
+            const double base = (ratio != 0) ? 160000.0 : 10000.0;
+            double       freq[32];
+            const double low  = std::floor(32.0 * std::log(65536.0 / (32.0 * 2.0 * kPi)) / std::log(base));
+            const double high = std::ceil(32.0 * std::log(65536.0 / (2.0 * kPi)) / std::log(base));
+            for (int d = 0; d < 32; ++d) {
+                double f = std::pow(base, -static_cast<double>(d * 2) / 64.0);
+                if (ratio != 0) {
+                    const double ramp = std::clamp((static_cast<double>(d) - low) / (high - low), 0.0, 1.0);
+                    f                 = f * (1.0 - ramp) + (f * ramp) / 16.0;
+                }
+                freq[d] = f;
+            }
+            auto & ctbl = rope_cos_tbl_[(size_t) ratio];
+            auto & stbl = rope_sin_tbl_[(size_t) ratio];
+            ctbl.resize((size_t) need_pos * 32u);
+            stbl.resize((size_t) need_pos * 32u);
+            for (int p = 0; p < need_pos; ++p) {
+                for (int d = 0; d < 32; ++d) {
+                    const double ang        = static_cast<double>(p) * freq[d];
+                    ctbl[(size_t) p * 32u + (size_t) d] = static_cast<float>(std::cos(ang));
+                    stbl[(size_t) p * 32u + (size_t) d] = static_cast<float>(std::sin(ang));
+                }
+            }
+        }
+        rope_max_pos_ = need_pos;
+    }
+
+    // 2. Build exact L00 mHC identity inputs & valid_mask (matching init_l00_mhc_state + build_valid_mask)
+    std::vector<uint16_t> l00_branch((size_t) bucket_rows * (size_t) cfg_.hidden, 0);
+    std::vector<float>    l00_post((size_t) bucket_rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_pre((size_t) bucket_rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_comb((size_t) bucket_rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+    std::vector<uint8_t>  vmask((size_t) bucket_rows, 0u);
+    const int             v_cnt = std::clamp(valid_tokens, 0, bucket_rows);
+    for (int t = 0; t < bucket_rows; ++t) {
+        l00_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
+        for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
+            l00_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+        }
+        if (t < v_cnt) vmask[(size_t) t] = 1u;
+    }
+
+    // 3. Build per-ratio {0, 1, 2} step metadata matching cache.step_metadata + build_layer_step_metadata
+    std::vector<int32_t> pos((size_t) bucket_rows);
+    for (int t = 0; t < bucket_rows; ++t) pos[(size_t) t] = start_pos + t;
+
+    struct host_ratio_meta {
+        std::vector<float>   cos;
+        std::vector<float>   sin;
+        std::vector<float>   ccos;
+        std::vector<float>   csin;
+        std::vector<int32_t> slots;
+        std::vector<int32_t> ends;
+        std::vector<int32_t> valid_lengths;
+        std::vector<int32_t> block_counts;
+    };
+    host_ratio_meta hmeta[3];
+    for (int ratio = 0; ratio <= 2; ++ratio) {
+        auto & hm = hmeta[ratio];
+        hm.cos.resize((size_t) bucket_rows * 32u);
+        hm.sin.resize((size_t) bucket_rows * 32u);
+        for (int t = 0; t < bucket_rows; ++t) {
+            const int p = std::clamp(pos[(size_t) t], 0, rope_max_pos_ - 1);
+            std::memcpy(hm.cos.data() + (size_t) t * 32u, rope_cos_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
+            std::memcpy(hm.sin.data() + (size_t) t * 32u, rope_sin_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
+        }
+        if (ratio > 0) {
+            const int cap   = dsv41_kv_pool_capacity(context_len, bucket_rows, ratio);
+            const int count = std::min(cap, (start_pos + bucket_rows) / ratio);
+            hm.slots.assign((size_t) cap, 0);
+            for (int i = 0; i < count; ++i) hm.slots[(size_t) i] = i;
+            hm.ends.reserve((size_t) bucket_rows);
+            for (int t = 0; t < bucket_rows; ++t) {
+                if (((pos[(size_t) t] + 1) % ratio) == 0) hm.ends.push_back(t);
+            }
+            hm.ccos.resize(hm.ends.size() * 32u);
+            hm.csin.resize(hm.ends.size() * 32u);
+            for (size_t ei = 0; ei < hm.ends.size(); ++ei) {
+                const int cp = std::clamp(pos[(size_t) hm.ends[ei]] + 1 - ratio, 0, rope_max_pos_ - 1);
+                std::memcpy(hm.ccos.data() + ei * 32u, rope_cos_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
+                std::memcpy(hm.csin.data() + ei * 32u, rope_sin_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
+            }
+            hm.valid_lengths.resize((size_t) bucket_rows);
+            hm.block_counts.resize((size_t) bucket_rows);
+            for (int t = 0; t < bucket_rows; ++t) {
+                const int vl                  = (pos[(size_t) t] + 1) / ratio;
+                hm.valid_lengths[(size_t) t]  = vl;
+                hm.block_counts[(size_t) t]   = std::min(2048, (vl + 7) / 8);
+            }
+        }
+    }
+
+    // 4. Upload to all ranks (parallel across ranks when scheduler is provided)
+    auto upload_rank = [&](int r) -> bool {
+        rt_.bind_thread(r);
+        auto & b = bufs_[bank][r];
+        if (!rt_.memcpy_h2d(r, b.ar_recv.ptr,    l00_branch.data(), l00_branch.size() * sizeof(uint16_t), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_post_a.ptr, l00_post.data(),   l00_post.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_pre_a.ptr,  l00_pre.data(),    l00_pre.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_comb_a.ptr, l00_comb.data(),   l00_comb.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.valid_mask.ptr, vmask.data(),      vmask.size(), false)) {
+            return false;
+        }
+        for (int ratio = 0; ratio <= 2; ++ratio) {
+            auto &       m  = b.meta_r[(size_t) ratio];
+            const auto & hm = hmeta[ratio];
+            if (!rt_.memcpy_h2d(r, m.positions.ptr, pos.data(), pos.size() * sizeof(int32_t), false) ||
+                !rt_.memcpy_h2d(r, m.cos.ptr, hm.cos.data(), hm.cos.size() * sizeof(float), false) ||
+                !rt_.memcpy_h2d(r, m.sin.ptr, hm.sin.data(), hm.sin.size() * sizeof(float), false)) {
+                return false;
+            }
+            if (ratio > 0) {
+                if (!rt_.memcpy_h2d(r, m.slots.ptr, hm.slots.data(), hm.slots.size() * sizeof(int32_t), false) ||
+                    (!hm.ends.empty() && !rt_.memcpy_h2d(r, m.ends.ptr, hm.ends.data(), hm.ends.size() * sizeof(int32_t), false)) ||
+                    (!hm.ccos.empty() && !rt_.memcpy_h2d(r, m.ccos.ptr, hm.ccos.data(), hm.ccos.size() * sizeof(float), false)) ||
+                    (!hm.csin.empty() && !rt_.memcpy_h2d(r, m.csin.ptr, hm.csin.data(), hm.csin.size() * sizeof(float), false)) ||
+                    !rt_.memcpy_h2d(r, m.valid_lengths.ptr, hm.valid_lengths.data(), hm.valid_lengths.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.block_counts.ptr, hm.block_counts.data(), hm.block_counts.size() * sizeof(int32_t), false)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+    (void) sched;
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (!upload_rank(r)) return false;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::download_output_bf16(uint16_t * out_bf16, int rows) {
+    const size_t bytes = (size_t) rows * (size_t) cfg_.hidden * sizeof(uint16_t);
+    return rt_.memcpy_d2h(0, out_bf16, buf(0).residual.ptr, bytes);
+}
+
+const mc_kernel_handle * dsv41_rank_engine::find_kernel(int rank, const std::string & role) const {
+    if (rank < 0 || rank >= (int) kernels_.size()) return nullptr;
+    auto it = kernels_[rank].find(role);
+    return it == kernels_[rank].end() ? nullptr : &it->second;
+}
+
+bool dsv41_rank_engine::has_kernel(int rank, const std::string & role) const {
+    return find_kernel(rank, role) != nullptr;
+}
+
+int dsv41_rank_engine::loaded_kernel_count(int rank) const {
+    if (rank < 0 || rank >= (int) kernels_.size()) return 0;
+    return (int) kernels_[rank].size();
+}
+
+bool dsv41_rank_engine::tribucket_active(int rank) const {
+    if (!use_tribucket_ || rank < 0 || rank >= (int) resolved_.size()) return false;
+    return resolved_[rank].has_tribucket;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_attn(int rank, int rows, int layer) const {
+    if (!tribucket_active(rank) || layer < 0 || layer >= DSV41_LAYERS) return nullptr;
+    return resolved_[rank].attn_bucket[dsv41_bucket_index(rows)][layer];
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_attn_batched(int rank, int rows, int layer) const {
+    if (!tribucket_active(rank) || layer < 0 || layer >= DSV41_LAYERS) return nullptr;
+    return resolved_[rank].attn_batched_bucket[dsv41_bucket_index(rows)][layer];
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_attn_batched_carry(int rank, int rows) const {
+    if (!tribucket_active(rank)) return nullptr;
+    return resolved_[rank].attn_batched_carry_full[dsv41_bucket_index(rows)];
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_moe(int rank, int rows) const {
+    if (!tribucket_active(rank)) return nullptr;
+    return resolved_[rank].moe_bucket[dsv41_bucket_index(rows)];
+}
+
+bool dsv41_rank_engine::using_mxfp8_lm_head(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return false;
+    if (cfg_.lm_head_fmt == dsv41_lm_head_fmt::BF16) return false;
+    for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+        if (resolved_[(size_t) rank].lm_head_bucket_mxfp8[bi] != nullptr) return true;
+    }
+    return false;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_lm_head(int rank, int rows) const {
+    if (!tribucket_active(rank)) return nullptr;
+    const int bi = dsv41_bucket_index(rows);
+    if (cfg_.lm_head_fmt != dsv41_lm_head_fmt::BF16 && resolved_[rank].lm_head_bucket_mxfp8[bi]) {
+        return resolved_[rank].lm_head_bucket_mxfp8[bi];
+    }
+    return resolved_[rank].lm_head_bucket[bi];
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_bucket_dspark_main_proj(int rank, int rows) const {
+    if (!tribucket_active(rank)) return nullptr;
+    return resolved_[rank].dspark_main_proj[dsv41_bucket_index(rows)];
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_attn(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_attn;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_moe(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_moe;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_head(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    if (using_mxfp8_lm_head(rank) && resolved_[rank].dspark_mtp_head_mxfp8) {
+        return resolved_[rank].dspark_mtp_head_mxfp8;
+    }
+    if (resolved_[rank].dspark_mtp_head_fused) return resolved_[rank].dspark_mtp_head_fused;
+    return resolved_[rank].dspark_mtp_head_mxfp8;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_attn_batched(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_attn_batched;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_moe_t32(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_moe_t32;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_head_t32(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    if (using_mxfp8_lm_head(rank) && resolved_[rank].dspark_mtp_head_mxfp8_t32) {
+        return resolved_[rank].dspark_mtp_head_mxfp8_t32;
+    }
+    if (resolved_[rank].dspark_mtp_head_fused_t32) return resolved_[rank].dspark_mtp_head_fused_t32;
+    return resolved_[rank].dspark_mtp_head_mxfp8_t32;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_attn_batched8(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_attn_batched8;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_moe_t64(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    return resolved_[rank].dspark_mtp_moe_t64;
+}
+
+const mc_kernel_handle * dsv41_rank_engine::resolve_dspark_mtp_head_t64(int rank) const {
+    if (rank < 0 || rank >= (int) resolved_.size()) return nullptr;
+    if (using_mxfp8_lm_head(rank) && resolved_[rank].dspark_mtp_head_mxfp8_t64) {
+        return resolved_[rank].dspark_mtp_head_mxfp8_t64;
+    }
+    if (resolved_[rank].dspark_mtp_head_fused_t64) return resolved_[rank].dspark_mtp_head_fused_t64;
+    return resolved_[rank].dspark_mtp_head_mxfp8_t64;
+}
+
+std::vector<const mc_kernel_handle *> dsv41_rank_engine::resolve_moe_kernels(int rows, bool is_prefill) const {
+    const char * role = dsv41_moe_role_for_rows(rows, is_prefill);
+    std::vector<const mc_kernel_handle *> moe_k(cfg_.world, nullptr);
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (const mc_kernel_handle * bk = resolve_bucket_moe(r, rows)) {
+            moe_k[r] = bk;
+            continue;
+        }
+        moe_k[r] = find_kernel(r, role);
+        if (!moe_k[r]) moe_k[r] = find_kernel(r, is_prefill ? "moe_pre" : "moe_ver4");
+    }
+    return moe_k;
+}
+
+decltype(dsv41_step_ops::moe) dsv41_rank_engine::make_moe_op(int slot, int rows, size_t full_bytes, bool is_prefill,
+                                                      bool in_graph_comm, bool with_valid_mask, bool tap_dspark) {
+    auto moe_k = resolve_moe_kernels(rows, is_prefill);
+    return [this, slot, moe_k = std::move(moe_k), rows, full_bytes, in_graph_comm, with_valid_mask, is_prefill, tap_dspark](
+               int rank, int layer, int /*wave*/, const uint16_t * host_attn_full, uint16_t * host_moe_partial) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        if (!in_graph_comm && host_attn_full) {
+            rt_.memcpy_h2d(rank, b.attn_full.ptr, host_attn_full, full_bytes);
+        }
+        const mc_kernel_handle * k = nullptr;
+        if (layer >= DSV41_LAYERS) {
+            k = resolved_[rank].dspark_mtp_moe ? resolved_[rank].dspark_mtp_moe : resolved_[rank].dspark_draft;
+        } else {
+            k = moe_k[rank];
+        }
+        const uint32_t group = (layer >= DSV41_LAYERS) ? (uint32_t) (layer - DSV41_LAYERS) : (uint32_t) layer;
+        if (k) {
+            const mc_io_tensor in[3] = {
+                { b.attn_full.ptr, full_bytes },
+                { b.residual.ptr, full_bytes },
+                { b.valid_mask.ptr, (size_t) rows },
+            };
+            const mc_io_tensor out[1] = { { b.moe_partial.ptr, full_bytes } };
+            rt_.execute_raw(*k, group, in, with_valid_mask ? 3 : 2, out, 1, cfg_.async_stream);
+        }
+        static const bool skip_nontail = []() {
+            const char * e = std::getenv("LLAMA_DSPARK_SKIP_NONTAIL_TAPS");
+            return !e || std::atoi(e) != 0;
+        }();
+        if (tap_dspark && !(skip_nontail && is_prefill) && layer >= 37 && layer <= 39 && rows <= DSV41_DSPARK_BLOCK_SIZE) {
+            const size_t tap_off = (size_t) (layer - 37) * full_bytes;
+            rt_.memcpy_d2d(rank, static_cast<uint8_t *>(b.dspark_taps.ptr) + tap_off, b.moe_partial.ptr, full_bytes);
+        }
+        if (!in_graph_comm && host_moe_partial) {
+            rt_.memcpy_d2h(rank, host_moe_partial, b.moe_partial.ptr, full_bytes);
+        }
+    };
+}
+
+dsv41_step_ops dsv41_rank_engine::make_step_ops(bool is_prefill, int rows, bool in_graph_comm) {
+    ensure_buffers(rows);
+    const int    slot        = active_slot_;
+    const size_t h_bytes     = (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t local_bytes = (size_t) std::max(1, (rows + cfg_.world - 1) / cfg_.world) * h_bytes;
+    const size_t full_bytes  = (size_t) rows * h_bytes;
+
+    dsv41_step_ops ops;
+    ops.attn = [this, slot, is_prefill, rows, local_bytes, in_graph_comm](
+                   int rank, int layer, int /*wave*/, uint16_t * host_local_out) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        const auto & res = resolved_[rank];
+        const mc_kernel_handle * k = nullptr;
+        if (layer >= DSV41_LAYERS) {
+            k = res.dspark_mtp_attn ? res.dspark_mtp_attn : res.dspark_draft;
+        } else if (const mc_kernel_handle * bk = resolve_bucket_attn(rank, rows, layer)) {
+            k = bk;
+        } else {
+            k = is_prefill ? res.attn_pre_dp4[layer] : res.attn_ver_dp4[layer];
+        }
+        const uint32_t group = (layer >= DSV41_LAYERS) ? (uint32_t) (layer - DSV41_LAYERS) : (uint32_t) layer;
+        if (k) {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, local_bytes } };
+            const mc_io_tensor out[1] = { { b.attn_local.ptr, local_bytes } };
+            rt_.execute_raw(*k, group, in, 1, out, 1, cfg_.async_stream);
+        }
+        if (!in_graph_comm && host_local_out) rt_.memcpy_d2h(rank, host_local_out, b.attn_local.ptr, local_bytes);
+    };
+    ops.moe = make_moe_op(slot, rows, full_bytes, is_prefill, in_graph_comm, /*with_valid_mask=*/false, /*tap_dspark=*/true);
+    ops.ced_project = [this, slot](int rank, int wave) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        if (const mc_kernel_handle * k = resolved_[rank].ced_project) {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, b.residual.bytes } };
+            const mc_io_tensor out[2] = { { b.ced_kv.ptr, b.ced_kv.bytes }, { b.ced_idx.ptr, b.ced_idx.bytes } };
+            rt_.execute_raw(*k, (uint32_t) wave, in, 1, out, 2, cfg_.async_stream);
+        }
+    };
+    if (cfg_.async_stream) ops.sync_rank = [this](int rank) { rt_.sync(rank); };
+    return ops;
+}
+
+dsv41_step_ops dsv41_rank_engine::make_dp4_step_ops(const dsv41_batch_plan & bp, bool in_graph_comm) {
+    const int merged_rows = std::max(1, bp.merged_moe_rows);
+    const int local_rows  = std::max(1, bp.local_rows_per_rank);
+    ensure_buffers(merged_rows);
+    const int slot = active_slot_;
+    if (!bp.valid_mask.empty()) {
+        for (int r = 0; r < cfg_.world; ++r) {
+            rt_.memcpy_h2d(r, bufs_[slot][r].valid_mask.ptr, bp.valid_mask.data(),
+                           std::min(bp.valid_mask.size(), bufs_[slot][r].valid_mask.bytes));
+        }
+    }
+    const size_t h_bytes     = (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t local_bytes = (size_t) local_rows * h_bytes;
+    const size_t full_bytes  = (size_t) merged_rows * h_bytes;
+
+    dsv41_step_ops ops;
+    ops.attn_mode        = dsv41_attn_parallel_mode::DP4_ALLGATHER;
+    ops.device_side_comm = false;
+    ops.attn = [this, slot, local_rows, local_bytes, in_graph_comm](
+                   int rank, int layer, int /*wave*/, uint16_t * host_local_out) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        const auto & res = resolved_[rank];
+        const mc_kernel_handle * k = nullptr;
+        if (layer >= DSV41_LAYERS) {
+            k = res.dspark_mtp_attn ? res.dspark_mtp_attn : res.dspark_draft;
+        } else if (const mc_kernel_handle * bk = resolve_bucket_attn(rank, local_rows, layer)) {
+            k = bk;
+        } else {
+            k = res.attn_ver_dp4[layer];
+        }
+        const uint32_t group = (layer >= DSV41_LAYERS) ? (uint32_t) (layer - DSV41_LAYERS) : (uint32_t) layer;
+        if (k) {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, local_bytes } };
+            const mc_io_tensor out[1] = { { b.attn_local.ptr, local_bytes } };
+            rt_.execute_raw(*k, group, in, 1, out, 1, cfg_.async_stream);
+        }
+        if (!in_graph_comm && host_local_out) rt_.memcpy_d2h(rank, host_local_out, b.attn_local.ptr, local_bytes);
+    };
+    ops.moe = make_moe_op(slot, merged_rows, full_bytes, /*is_prefill=*/false, in_graph_comm, /*with_valid_mask=*/true, /*tap_dspark=*/false);
+    if (cfg_.async_stream) ops.sync_rank = [this](int rank) { rt_.sync(rank); };
+    return ops;
+}
+
+dsv41_step_ops dsv41_rank_engine::make_tp4_step_ops(bool is_prefill, int rows, bool in_graph_comm) {
+    ensure_buffers(rows);
+    const int    slot       = active_slot_;
+    const size_t full_bytes = (size_t) rows * (size_t) cfg_.hidden * sizeof(uint16_t);
+
+    dsv41_step_ops ops;
+    ops.attn_mode        = dsv41_attn_parallel_mode::TP4_ALLREDUCE;
+    ops.device_side_comm = in_graph_comm;
+    ops.engram_apply = [this, slot, full_bytes](int rank, int layer, int /*wave*/) {
+        rt_.bind_thread(rank);
+        rt_.wait_dma_event_on_compute(rank);
+        auto & b = bufs_[slot][rank];
+        if (const mc_kernel_handle * k = resolved_[rank].engram_fused) {
+            const mc_io_tensor in[2]  = { { b.residual.ptr, full_bytes }, { b.engram_feat.ptr, b.engram_feat.bytes } };
+            const mc_io_tensor out[1] = { { b.residual.ptr, full_bytes } };
+            rt_.execute_raw(*k, (uint32_t) layer, in, 2, out, 1, cfg_.async_stream);
+        }
+    };
+    ops.attn = [this, slot, is_prefill, rows, full_bytes, in_graph_comm](
+                   int rank, int layer, int /*wave*/, uint16_t * host_full_out) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        const auto & res = resolved_[rank];
+        const mc_kernel_handle * k = nullptr;
+        if (layer >= DSV41_LAYERS) {
+            k = res.dspark_mtp_attn ? res.dspark_mtp_attn : res.dspark_draft;
+        } else if (const mc_kernel_handle * bk = resolve_bucket_attn(rank, rows, layer)) {
+            k = bk;
+        } else {
+            k = is_prefill ? res.attn_pre_tp4[layer] : res.attn_ver_tp4[layer];
+        }
+        const uint32_t group = (layer >= DSV41_LAYERS) ? (uint32_t) (layer - DSV41_LAYERS) : (uint32_t) layer;
+        if (k) {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, full_bytes } };
+            const mc_io_tensor out[1] = { { b.attn_full.ptr, full_bytes } };
+            rt_.execute_raw(*k, group, in, 1, out, 1, cfg_.async_stream);
+        }
+        if (!in_graph_comm && host_full_out) rt_.memcpy_d2h(rank, host_full_out, b.attn_full.ptr, full_bytes);
+    };
+    ops.moe = make_moe_op(slot, rows, full_bytes, is_prefill, in_graph_comm, /*with_valid_mask=*/true, /*tap_dspark=*/false);
+    if (cfg_.async_stream) ops.sync_rank = [this](int rank) { rt_.sync(rank); };
+    return ops;
+}
+
+dsv41_step_ops dsv41_rank_engine::make_replicated_decode_ops(int rows, bool in_graph_comm) {
+    ensure_buffers(rows);
+    const int    slot       = active_slot_;
+    const size_t full_bytes = (size_t) rows * (size_t) cfg_.hidden * sizeof(uint16_t);
+
+    dsv41_step_ops ops;
+    ops.attn_mode        = dsv41_attn_parallel_mode::REPLICATED_NO_COMM;
+    ops.device_side_comm = in_graph_comm;
+    ops.attn = [this, slot, rows, full_bytes](int rank, int layer, int /*wave*/, uint16_t * /*unused*/) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[slot][rank];
+        const auto & res = resolved_[rank];
+        const mc_kernel_handle * k = nullptr;
+        if (layer >= DSV41_LAYERS) {
+            k = res.dspark_mtp_attn ? res.dspark_mtp_attn : res.dspark_draft;
+        } else if (const mc_kernel_handle * bk = resolve_bucket_attn(rank, rows, layer)) {
+            k = bk;
+        } else {
+            k = res.attn_ver_dp4[layer];
+        }
+        const uint32_t group = (layer >= DSV41_LAYERS) ? (uint32_t) (layer - DSV41_LAYERS) : (uint32_t) layer;
+        if (k) {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, full_bytes } };
+            const mc_io_tensor out[1] = { { b.attn_full.ptr, full_bytes } };
+            rt_.execute_raw(*k, group, in, 1, out, 1, cfg_.async_stream);
+        }
+    };
+    ops.moe = make_moe_op(slot, rows, full_bytes, /*is_prefill=*/false, in_graph_comm, /*with_valid_mask=*/false, /*tap_dspark=*/true);
+    if (cfg_.async_stream) ops.sync_rank = [this](int rank) { rt_.sync(rank); };
+    return ops;
+}
+
+bool dsv41_rank_engine::prefetch_engram_async(int rank, const uint16_t * feat_bf16, int rows) {
+    ensure_buffers(rows);
+    auto & b = buf(rank);
+    const size_t bytes = (size_t) rows * 6144u * sizeof(uint16_t);
+    const void * src = feat_bf16;
+    if (b.pinned_engram && b.pinned_bytes >= bytes) {
+        std::memcpy(b.pinned_engram, feat_bf16, bytes);
+        src = b.pinned_engram;
+    }
+    if (!rt_.memcpy_h2d_dma(rank, b.engram_feat.ptr, src, bytes)) {
+        return false;
+    }
+    return rt_.record_dma_event(rank);
+}
+
+bool dsv41_rank_engine::run_dspark_seed(int rank, int rows) {
+    const mc_kernel_handle * k = resolve_bucket_dspark_main_proj(rank, rows);
+    if (!k) k = resolved_[rank].dspark_seed;
+    if (!k) return true;
+    auto & b = buf(rank);
+    const mc_io_tensor in[1]  = { { b.dspark_taps.ptr, b.dspark_taps.bytes } };
+    const mc_io_tensor out[1] = { { b.dspark_seed.ptr, b.dspark_seed.bytes } };
+    return rt_.execute_raw(*k, 0, in, 1, out, 1, false);
+}
+
+vocab_shard_top1 dsv41_rank_engine::read_lm_head_top1(int rank, int rows, int row) {
+    return read_lm_head_top1_bank(rank, active_slot_, rows, row);
+}
+
+vocab_shard_top1 dsv41_rank_engine::read_lm_head_top1_bank(int rank, int bank, int rows, int row) {
+    const int bidx = std::clamp(bank, 0, DSV41_SHARED_BANK);
+    ensure_buffers_for_bank(bidx, rows);
+    const mc_kernel_handle * lm_fused = resolve_bucket_lm_head(rank, rows);
+    if (!lm_fused) lm_fused = resolved_[(size_t) rank].lm_head_fused;
+    if (!lm_fused) {
+        return run_lm_head_top1(rank, rows, row);
+    }
+    auto &  b        = bufs_[(size_t) bidx][(size_t) rank];
+    float   vals[4]  = { -1e30f, -1e30f, -1e30f, -1e30f };
+    int32_t ids[4]   = { 0, 0, 0, 0 };
+    const size_t r_idx = (size_t) std::clamp(row, 0, std::max(0, rows - 1));
+    rt_.memcpy_d2h(rank, vals, static_cast<const float *>(b.lm_max_val.ptr) + r_idx * 4u, 4u * sizeof(float));
+    rt_.memcpy_d2h(rank, ids, static_cast<const int32_t *>(b.lm_argmax.ptr) + r_idx * 4u, 4u * sizeof(int32_t));
+    vocab_shard_top1 best;
+    for (int c = 0; c < 4; ++c) {
+        if (vals[c] > best.val) {
+            best.val = vals[c];
+            best.id  = ids[c];
+        }
+    }
+    return best;
+}
+
+bool dsv41_rank_engine::read_lm_head_top1_all_rows(int bank, int rows, multichip_scheduler & sched,
+                                                   std::vector<vocab_shard_top1> & out_top1) {
+    if (!ready_ || rows <= 0) return false;
+    const int bidx = std::clamp(bank, 0, DSV41_SHARED_BANK);
+    ensure_buffers_for_bank(bidx, rows);
+    const mc_kernel_handle * lm_fused = resolve_bucket_lm_head(0, rows);
+    if (!lm_fused) lm_fused = resolved_[0].lm_head_fused;
+    if (!lm_fused) {
+        out_top1.assign((size_t) rows, {});
+        std::vector<vocab_shard_top1> rt1((size_t) cfg_.world);
+        for (int row = 0; row < rows; ++row) {
+            sched.run_ranks([&](int rank) { rt1[(size_t) rank] = run_lm_head_top1(rank, rows, row); });
+            out_top1[(size_t) row] = dsv41_reduce_vocab_top1(rt1.data(), cfg_.world);
+        }
+        return true;
+    }
+    const size_t n4 = (size_t) rows * 4u;
+    std::vector<std::vector<float>>   r_vals((size_t) cfg_.world, std::vector<float>(n4, -1e30f));
+    std::vector<std::vector<int32_t>> r_ids((size_t) cfg_.world, std::vector<int32_t>(n4, 0));
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        auto & b = bufs_[(size_t) bidx][(size_t) rank];
+        rt_.memcpy_d2h(rank, r_vals[(size_t) rank].data(), b.lm_max_val.ptr, n4 * sizeof(float), false);
+        rt_.memcpy_d2h(rank, r_ids[(size_t) rank].data(),  b.lm_argmax.ptr,  n4 * sizeof(int32_t), false);
+    });
+    out_top1.resize((size_t) rows);
+    for (int row = 0; row < rows; ++row) {
+        vocab_shard_top1 gbest;
+        for (int r = 0; r < cfg_.world; ++r) {
+            const float *   vp = r_vals[(size_t) r].data() + (size_t) row * 4u;
+            const int32_t * ip = r_ids[(size_t) r].data()  + (size_t) row * 4u;
+            for (int c = 0; c < 4; ++c) {
+                if (vp[c] > gbest.val) {
+                    gbest.val = vp[c];
+                    gbest.id  = ip[c];
+                }
+            }
+        }
+        out_top1[(size_t) row] = gbest;
+    }
+    return true;
+}
+
+vocab_shard_top1 dsv41_rank_engine::run_lm_head_top1(int rank, int rows, int row) {
+    ensure_buffers(rows);
+    auto & b = buf(rank);
+    const size_t full_bytes = (size_t) rows * (size_t) cfg_.hidden * sizeof(uint16_t);
+
+    const mc_kernel_handle * lm_fused = resolve_bucket_lm_head(rank, rows);
+    if (!lm_fused) lm_fused = resolved_[rank].lm_head_fused;
+    if (lm_fused) {
+        const size_t res_bytes  = (size_t) rows * DSV41_HC_STREAMS * (size_t) cfg_.hidden * sizeof(uint16_t);
+        const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+        const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+        std::map<std::string, mc_io_tensor> in_lm = {
+            { "residual",     { b.residual.ptr, res_bytes } },
+            { "incoming_pre", { b.mhc_pre_a.ptr, pre_bytes } },
+            { "prev_branch",  { b.ar_recv.ptr, full_bytes } },
+            { "prev_post",    { b.mhc_post_a.ptr, pre_bytes } },
+            { "prev_comb",    { b.mhc_comb_a.ptr, comb_bytes } },
+        };
+        if (rank < (int) weights_.size() && weights_[(size_t) rank].loaded) {
+            for (const auto & [wn, wb] : weights_[(size_t) rank].lm_head) {
+                if (wb.ptr) in_lm[wn] = { wb.ptr, wb.bytes };
+            }
+        }
+        const std::map<std::string, mc_io_tensor> out_lm = {
+            { "local_argmax",  { b.lm_argmax.ptr, (size_t) rows * 4u * sizeof(int32_t) } },
+            { "local_max_val", { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) } },
+        };
+        dsv41_kernel_call lm_call;
+        if (!lm_fused->output_names.empty() && dsv41_bind_named_io(*lm_fused, in_lm, out_lm, lm_call, 0)) {
+            rt_.execute_raw(*lm_fused, 0, lm_call.inputs.data(), lm_call.inputs.size(),
+                            lm_call.outputs.data(), lm_call.outputs.size(), false);
+        } else {
+            const mc_io_tensor in[1]  = { { b.residual.ptr, res_bytes } };
+            const mc_io_tensor out[2] = {
+                { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) },
+                { b.lm_argmax.ptr, (size_t) rows * 4u * sizeof(int32_t) },
+            };
+            rt_.execute_raw(*lm_fused, 0, in, 1, out, 2, false);
+        }
+        float   vals[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+        int32_t ids[4]  = { 0, 0, 0, 0 };
+        const size_t r_idx = (size_t) std::min(row, rows - 1);
+        rt_.memcpy_d2h(rank, vals, static_cast<const float *>(b.lm_max_val.ptr) + r_idx * 4u, 4u * sizeof(float));
+        rt_.memcpy_d2h(rank, ids, static_cast<const int32_t *>(b.lm_argmax.ptr) + r_idx * 4u, 4u * sizeof(int32_t));
+        vocab_shard_top1 best;
+        for (int c = 0; c < 4; ++c) {
+            if (vals[c] > best.val) {
+                best.val = vals[c];
+                best.id  = ids[c];
+            }
+        }
+        return best;
+    }
+
+    if (const mc_kernel_handle * fin = resolved_[rank].finish_res) {
+        const mc_io_tensor in[2]  = { { b.moe_partial.ptr, full_bytes }, { b.residual.ptr, full_bytes } };
+        const mc_io_tensor out[1] = { { b.residual.ptr, full_bytes } };
+        rt_.execute_raw(*fin, 0, in, 2, out, 1, false);
+    }
+
+    const int    vocab_shard = (cfg_.vocab_size + cfg_.world - 1) / cfg_.world;
+    const size_t shard_bytes = (size_t) rows * (size_t) vocab_shard * sizeof(float);
+    if (const mc_kernel_handle * lm = resolved_[rank].lm_head) {
+        const mc_io_tensor in[1]  = { { b.residual.ptr, full_bytes } };
+        const mc_io_tensor out[1] = { { b.logits_shard.ptr, shard_bytes } };
+        rt_.execute_raw(*lm, 0, in, 1, out, 1, false);
+    }
+
+    std::vector<float> host_row(vocab_shard, -1e30f);
+    const size_t       row_off = (size_t) std::min(row, rows - 1) * (size_t) vocab_shard * sizeof(float);
+    rt_.memcpy_d2h(rank, host_row.data(), static_cast<const uint8_t *>(b.logits_shard.ptr) + row_off,
+                   (size_t) vocab_shard * sizeof(float));
+
+    vocab_shard_top1 best;
+    best.id = rank * vocab_shard;
+    for (int i = 0; i < vocab_shard; ++i) {
+        if (host_row[i] > best.val) {
+            best.val = host_row[i];
+            best.id  = rank * vocab_shard + i;
+        }
+    }
+    return best;
+}
+
+bool dsv41_pread_file_slice(const std::string & path, uint64_t offset, void * dst, size_t bytes) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    uint8_t * out = static_cast<uint8_t *>(dst);
+    size_t    done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::pread(fd, out + done, bytes - done, (off_t) (offset + done));
+        if (n <= 0) {
+            ::close(fd);
+            return false;
+        }
+        done += (size_t) n;
+    }
+    ::close(fd);
+    return true;
+}
+
+
+bool dsv41_bind_named_io(const mc_kernel_handle &                    k,
+                         const std::map<std::string, mc_io_tensor> & in_by_name,
+                         const std::map<std::string, mc_io_tensor> & out_by_name,
+                         dsv41_kernel_call &                         out,
+                         uint32_t                                    group) {
+    out        = {};
+    out.handle = &k;
+    out.group  = group;
+
+    if (!k.input_names.empty() || !k.output_names.empty()) {
+        out.inputs.resize(k.input_names.size());
+        for (size_t i = 0; i < k.input_names.size(); ++i) {
+            const mc_io_tensor * found = nullptr;
+            if (auto it = in_by_name.find(k.input_names[i]); it != in_by_name.end() && it->second.ptr) {
+                found = &it->second;
+            } else if (auto oit = out_by_name.find(k.input_names[i]); oit != out_by_name.end() && oit->second.ptr) {
+                found = &oit->second;
+            }
+            if (!found) {
+                std::fprintf(stderr, "[dsv41] ERROR: bind_named_io rank=%d kernel='%s' missing input[%zu]='%s'\n",
+                             k.rank, k.role.c_str(), i, k.input_names[i].c_str());
+                std::fflush(stderr);
+                return false;
+            }
+            const size_t need = (i < k.input_bytes.size()) ? k.input_bytes[i] : 0;
+            if (need > 0 && found->bytes < need) {
+                std::fprintf(stderr,
+                             "[dsv41] ERROR: bind_named_io rank=%d kernel='%s' input[%zu]='%s' too small (got=%zu < need=%zu)\n",
+                             k.rank, k.role.c_str(), i, k.input_names[i].c_str(), found->bytes, need);
+                std::fflush(stderr);
+                return false;
+            }
+            out.inputs[i] = { found->ptr, (need > 0) ? need : found->bytes };
+        }
+        out.outputs.resize(k.output_names.size());
+        for (size_t i = 0; i < k.output_names.size(); ++i) {
+            auto it = out_by_name.find(k.output_names[i]);
+            if (it == out_by_name.end() || !it->second.ptr) {
+                std::fprintf(stderr, "[dsv41] ERROR: bind_named_io rank=%d kernel='%s' missing output[%zu]='%s'\n",
+                             k.rank, k.role.c_str(), i, k.output_names[i].c_str());
+                std::fflush(stderr);
+                return false;
+            }
+            const size_t need = (i < k.output_bytes.size()) ? k.output_bytes[i] : 0;
+            if (need > 0 && it->second.bytes < need) {
+                std::fprintf(stderr,
+                             "[dsv41] ERROR: bind_named_io rank=%d kernel='%s' output[%zu]='%s' too small (got=%zu < need=%zu)\n",
+                             k.rank, k.role.c_str(), i, k.output_names[i].c_str(), it->second.bytes, need);
+                std::fflush(stderr);
+                return false;
+            }
+            out.outputs[i] = { it->second.ptr, (need > 0) ? need : it->second.bytes };
+        }
+        return true;
+    }
+
+    // HOST_SIM / nameless metadata fallback: bind deterministically in map key order.
+    out.inputs.reserve(in_by_name.size());
+    for (const auto & [name, t] : in_by_name) {
+        (void) name;
+        out.inputs.push_back(t);
+    }
+    out.outputs.reserve(out_by_name.size());
+    for (const auto & [name, t] : out_by_name) {
+        (void) name;
+        out.outputs.push_back(t);
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::load_checkpoint_weights(const dsv41_safetensors_index & idx, bool force_in_sim) {
+    if (!ready_) return false;
+    if (rt_.kind() == mc_backend_kind::HOST_SIM && !force_in_sim) {
+        return true;
+    }
+    if (!idx.loaded()) {
+        return false;
+    }
+
+    const auto t_start        = std::chrono::steady_clock::now();
+    auto       elapsed_sec    = [&]() -> double {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    };
+    const bool use_mxfp4      = (cfg_.precision == dsv41_weight_precision::MXFP4);
+    const bool use_mxfp8_head = using_mxfp8_lm_head(0);
+    const int  world          = cfg_.world;
+    const int  n_experts_tot  = 384;
+    const int  n_local_exp    = n_experts_tot / std::max(1, world);
+    const int  vocab_shard    = (cfg_.vocab_size + std::max(1, world) - 1) / std::max(1, world);
+    const int  n_threads      = dsv41_load_threads();
+    const bool verbose        = (rt_.kind() == mc_backend_kind::AXCL);
+
+    if (verbose) {
+        std::fprintf(stderr,
+                     "[dsv41] loading weights (world=%d, precision=%s, lm_head=%s, threads=%d, fast_pack=%d)...\n",
+                     world, use_mxfp4 ? "mxfp4" : "native", use_mxfp8_head ? "mxfp8" : "bf16",
+                     n_threads, dsv41_fast_pack_enabled() ? 1 : 0);
+        std::fflush(stderr);
+    }
+
+    for (int r = 0; r < world; ++r) {
+        weights_[(size_t) r].free_all(rt_);
+    }
+
+    auto upload_raw = [&](int r, std::map<std::string, mc_buffer> & dst_map,
+                          const std::string & io_name, const void * host_ptr, size_t nbytes) -> bool {
+        if (!host_ptr || nbytes == 0) return false;
+        mc_buffer mb = rt_.alloc(r, nbytes);
+        if (!mb.ptr) return false;
+        if (!rt_.memcpy_h2d(r, mb.ptr, host_ptr, nbytes, false)) {
+            rt_.free(mb);
+            return false;
+        }
+        dst_map[io_name] = mb;
+        return true;
+    };
+
+    // Host-packed tensor batch for broadcast to all `world` ranks in parallel (replicated Attn + MoE shared/common).
+    struct host_blob {
+        std::string          io_name;
+        std::vector<uint8_t> data;
+    };
+
+    auto stage_direct = [&](std::vector<host_blob> & out, const std::string & io_name, const std::string & st_name) -> bool {
+        const auto * loc = idx.find(st_name);
+        if (!loc || loc->nbytes == 0) return false;
+        std::vector<uint8_t> tmp(loc->nbytes);
+        if (!idx.pread_tensor(st_name, tmp.data(), tmp.size())) return false;
+        out.push_back({ io_name, std::move(tmp) });
+        return true;
+    };
+
+    auto f32_to_bf16_vec = [](const float * src, size_t n) -> std::vector<uint16_t> {
+        std::vector<uint16_t> out(n);
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &src[i], sizeof(u));
+            const uint32_t lsb = (u >> 16) & 1u;
+            out[i]             = static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
+        }
+        return out;
+    };
+
+    auto stage_bf16_cast = [&](std::vector<host_blob> & out, const std::string & io_name, const std::string & st_name) -> bool {
+        const auto * loc = idx.find(st_name);
+        if (!loc || loc->nbytes == 0) return false;
+        if (loc->dtype == "F32") {
+            const size_t       n = loc->nbytes / sizeof(float);
+            std::vector<float> f32(n);
+            if (!idx.pread_tensor(st_name, f32.data(), f32.size() * sizeof(float))) return false;
+            std::vector<uint16_t> bf16 = f32_to_bf16_vec(f32.data(), n);
+            std::vector<uint8_t>  raw(n * sizeof(uint16_t));
+            std::memcpy(raw.data(), bf16.data(), raw.size());
+            out.push_back({ io_name, std::move(raw) });
+            return true;
+        }
+        return stage_direct(out, io_name, st_name);
+    };
+
+    auto expand_e8m0_block32 = [](const uint8_t * src, int64_t rows, int64_t g32, int64_t srows) -> std::vector<uint8_t> {
+        std::vector<uint8_t> sc((size_t) rows * (size_t) g32, 127u);
+        if (srows == rows) {
+            std::memcpy(sc.data(), src, sc.size());
+        } else {
+            const int64_t rb = std::max<int64_t>(1, rows / std::max<int64_t>(1, srows));
+            for (int64_t r = 0; r < rows; ++r) {
+                const int64_t sr = std::min<int64_t>(srows - 1, r / rb);
+                std::memcpy(sc.data() + (size_t) r * (size_t) g32, src + (size_t) sr * (size_t) g32, (size_t) g32);
+            }
+        }
+        return sc;
+    };
+
+    auto k_tile_size = [](int64_t width, int64_t max_tile) -> int64_t {
+        const int64_t lim = (std::min(width, max_tile) / 32) * 32;
+        for (int64_t t = lim; t >= 32; t -= 32) {
+            if ((width % t) == 0) return t;
+        }
+        return std::min(width, (int64_t) 32);
+    };
+
+    // Exact match to weights_native.tile_decode_weight_fp8: [N, K_blocks, inner] -> [K_blocks, N, inner]
+    auto tile_decode_pair = [&](std::vector<host_blob> & blobs,
+                                const std::string & w_io, const std::string & s_io,
+                                int64_t rows, int64_t cols, int64_t max_tile, bool is_mxfp4) {
+        if (blobs.size() < 2) return;
+        auto & wb = blobs[blobs.size() - 2];
+        auto & sb = blobs[blobs.size() - 1];
+        if (wb.io_name != w_io || sb.io_name != s_io) return;
+        const int64_t tile   = k_tile_size(cols, max_tile);
+        const int64_t blocks = cols / tile;
+        if (blocks <= 1) return;
+        const int64_t w_inner = is_mxfp4 ? (tile / 2) : tile;
+        const int64_t w_row   = is_mxfp4 ? (cols / 2) : cols;
+        const int64_t s_inner = tile / 32;
+        const int64_t s_row   = cols / 32;
+        std::vector<uint8_t> wt(wb.data.size());
+        std::vector<uint8_t> st(sb.data.size());
+        for (int64_t b = 0; b < blocks; ++b) {
+            for (int64_t r = 0; r < rows; ++r) {
+                std::memcpy(wt.data() + ((size_t) b * (size_t) rows + (size_t) r) * (size_t) w_inner,
+                            wb.data.data() + (size_t) r * (size_t) w_row + (size_t) b * (size_t) w_inner,
+                            (size_t) w_inner);
+                std::memcpy(st.data() + ((size_t) b * (size_t) rows + (size_t) r) * (size_t) s_inner,
+                            sb.data.data() + (size_t) r * (size_t) s_row + (size_t) b * (size_t) s_inner,
+                            (size_t) s_inner);
+            }
+        }
+        wb.data = std::move(wt);
+        sb.data = std::move(st);
+    };
+
+    auto stage_quant_pair = [&](std::vector<host_blob> & out,
+                                const std::string & w_io, const std::string & s_io,
+                                const std::string & w_st, const std::string & s_st,
+                                bool pack_mxfp4, int64_t decode_tile = 0) -> bool {
+        const auto * wloc = idx.find(w_st);
+        if (!wloc || wloc->shape.size() < 2) return false;
+        const int64_t rows = wloc->shape[0];
+        const int64_t cols = wloc->shape[1];
+        if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
+        const int64_t g32  = cols / 32;
+        const auto *  sloc = !s_st.empty() ? idx.find(s_st) : nullptr;
+        if (wloc->dtype == "BF16" || wloc->dtype == "F32") {
+            std::vector<uint16_t> bf16((size_t) rows * (size_t) cols);
+            if (wloc->dtype == "F32") {
+                std::vector<float> f32((size_t) rows * (size_t) cols);
+                if (!idx.pread_tensor(w_st, f32.data(), f32.size() * sizeof(float))) return false;
+                bf16 = f32_to_bf16_vec(f32.data(), f32.size());
+            } else {
+                if (!idx.pread_tensor(w_st, bf16.data(), bf16.size() * sizeof(uint16_t))) return false;
+            }
+            std::vector<uint8_t> sc((size_t) rows * (size_t) g32);
+            if (pack_mxfp4) {
+                std::vector<uint8_t> q((size_t) rows * (size_t) (cols / 2));
+                dsv41_pack_bf16_to_mxfp4_g32(bf16.data(), q.data(), sc.data(), rows, cols);
+                out.push_back({ w_io, std::move(q) });
+                out.push_back({ s_io, std::move(sc) });
+                return true;
+            }
+            std::vector<uint8_t> q((size_t) rows * (size_t) cols);
+            dsv41_pack_bf16_to_mxfp8_g32(bf16.data(), q.data(), sc.data(), rows, cols);
+            out.push_back({ w_io, std::move(q) });
+            out.push_back({ s_io, std::move(sc) });
+            return true;
+        }
+        if (wloc->dtype == "F8_E4M3" && sloc && sloc->nbytes > 0) {
+            std::vector<uint8_t> fp8((size_t) rows * (size_t) cols);
+            if (!idx.pread_tensor(w_st, fp8.data(), fp8.size())) return false;
+            if (sloc->dtype == "F8_E8M0" || sloc->dtype == "U8") {
+                std::vector<uint8_t> raw_sc(sloc->nbytes);
+                if (!idx.pread_tensor(s_st, raw_sc.data(), raw_sc.size())) return false;
+                const int64_t        srows = (sloc->shape.size() >= 2) ? sloc->shape[0] : std::max<int64_t>(1, rows / 32);
+                std::vector<uint8_t> sc    = expand_e8m0_block32(raw_sc.data(), rows, g32, srows);
+                if (!pack_mxfp4) {
+                    out.push_back({ w_io, std::move(fp8) });
+                    out.push_back({ s_io, std::move(sc) });
+                    if (decode_tile > 0) tile_decode_pair(out, w_io, s_io, rows, cols, decode_tile, false);
+                    return true;
+                }
+                // Convert F8_E4M3 + per-32 E8M0 [rows, g32] -> MXFP4 [rows, cols/2] + E8M0 [rows, g32] (12-thread exact).
+                std::vector<uint8_t> q((size_t) rows * (size_t) (cols / 2));
+                std::vector<uint8_t> sc4((size_t) rows * (size_t) g32);
+                dsv41_mxfp8_g32_to_mxfp4_g32(fp8.data(), sc.data(), q.data(), sc4.data(), rows, cols);
+                out.push_back({ w_io, std::move(q) });
+                out.push_back({ s_io, std::move(sc4) });
+                if (decode_tile > 0) tile_decode_pair(out, w_io, s_io, rows, cols, decode_tile, true);
+                return true;
+            }
+            if (sloc->nbytes >= sizeof(float)) {
+                std::vector<float> bs(sloc->nbytes / sizeof(float));
+                if (!idx.pread_tensor(s_st, bs.data(), bs.size() * sizeof(float))) return false;
+                const int64_t        scols = (sloc->shape.size() >= 2) ? sloc->shape[1] : std::max<int64_t>(1, cols / 128);
+                std::vector<uint8_t> sc((size_t) rows * (size_t) g32);
+                if (pack_mxfp4) {
+                    std::vector<uint8_t> q((size_t) rows * (size_t) (cols / 2));
+                    dsv41_fp8_block128_to_mxfp4_g32(fp8.data(), bs.data(), q.data(), sc.data(), rows, cols, scols);
+                    out.push_back({ w_io, std::move(q) });
+                    out.push_back({ s_io, std::move(sc) });
+                    return true;
+                }
+                std::vector<uint8_t> q((size_t) rows * (size_t) cols);
+                dsv41_fp8_block128_to_mxfp8_g32(fp8.data(), bs.data(), q.data(), sc.data(), rows, cols, scols);
+                out.push_back({ w_io, std::move(q) });
+                out.push_back({ s_io, std::move(sc) });
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto broadcast_blobs = [&](const std::vector<host_blob> & blobs,
+                               auto && get_dst_map) {
+        if (blobs.empty()) return;
+        if (world == 1) {
+            rt_.bind_thread(0);
+            auto & dm = get_dst_map(0);
+            for (const auto & b : blobs) upload_raw(0, dm, b.io_name, b.data.data(), b.data.size());
+            return;
+        }
+        std::vector<std::thread> ths;
+        ths.reserve((size_t) world);
+        for (int r = 0; r < world; ++r) {
+            ths.emplace_back([&, r]() {
+                rt_.bind_thread(r);
+                auto & dm = get_dst_map(r);
+                for (const auto & b : blobs) upload_raw(r, dm, b.io_name, b.data.data(), b.data.size());
+            });
+        }
+        for (auto & th : ths) th.join();
+    };
+
+    // Reusable double-buffered host staging for EP4 experts (bounds peak host RAM to ~2 ranks/layer).
+    struct exp_stage_buf {
+        std::vector<uint8_t> gu_q;
+        std::vector<uint8_t> gu_s;
+        std::vector<uint8_t> dn_q;
+        std::vector<uint8_t> dn_s;
+    };
+    exp_stage_buf exp_bufs[2];
+
+    // 1. 40-Layer Attention (replicated: pack ONCE, broadcast to all 4 cards) + EP4 MoE (parallel pack + overlapped H2D)
+    for (int l = 0; l < DSV41_LAYERS; ++l) {
+        const std::string p    = "layers." + std::to_string(l) + ".";
+        const auto        spec = dsv41_describe_layer(l);
+
+        // 1a. Pack replicated Attention weights ONCE on host (multi-threaded inside each packer)
+        std::vector<host_blob> attn_blobs;
+        attn_blobs.reserve(28);
+        stage_direct(attn_blobs, "norm", p + "attn_norm.weight");
+        stage_direct(attn_blobs, "nq",   p + "attn.q_norm.weight");
+        stage_direct(attn_blobs, "nkv",  p + "attn.kv_norm.weight");
+        if (use_mxfp4) {
+            stage_bf16_cast(attn_blobs, "sink", p + "attn.attn_sink");
+        } else {
+            stage_direct(attn_blobs, "sink", p + "attn.attn_sink");
+        }
+        stage_direct(attn_blobs, "base", p + "hc_attn_base");
+        stage_direct(attn_blobs, "gain", p + "hc_attn_scale");
+        if (use_mxfp4) {
+            stage_quant_pair(attn_blobs, "hc", "hc_scale", p + "hc_attn_fn", "", true);
+        } else {
+            stage_bf16_cast(attn_blobs, "hc", p + "hc_attn_fn");
+        }
+        const int64_t non_swa_tile = (spec.mode != dsv41_layer_mode::SWA) ? (use_mxfp4 ? 1024 : 512) : 0;
+        stage_quant_pair(attn_blobs, "wqa", "sqa", p + "attn.wq_a.weight", p + "attn.wq_a.scale", use_mxfp4);
+        stage_quant_pair(attn_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", use_mxfp4, non_swa_tile);
+        stage_quant_pair(attn_blobs, "wkv", "skv", p + "attn.wkv.weight",  p + "attn.wkv.scale",  use_mxfp4);
+        stage_quant_pair(attn_blobs, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", use_mxfp4);
+        stage_quant_pair(attn_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", use_mxfp4, non_swa_tile);
+
+        if (spec.mode == dsv41_layer_mode::FULL || spec.mode == dsv41_layer_mode::PUBLISH) {
+            stage_quant_pair(attn_blobs, "wc", "sc", p + "attn.compressor.wkv.weight", "", use_mxfp4);
+            stage_direct(attn_blobs, "nc", p + "attn.compressor.norm.weight");
+            if (spec.mode == dsv41_layer_mode::FULL) {
+                stage_quant_pair(attn_blobs, "wg", "sg", p + "attn.compressor.wgate.weight", "", use_mxfp4);
+            }
+            stage_quant_pair(attn_blobs, "wk", "sk", p + "attn.indexer.wk.weight", "", use_mxfp4);
+            stage_direct(attn_blobs, "nk", p + "attn.indexer.k_norm.weight");
+            const int64_t wi_tile = (!use_mxfp4 || spec.mode == dsv41_layer_mode::FULL) ? non_swa_tile : 0;
+            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale", use_mxfp4, wi_tile);
+            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", use_mxfp4);
+        } else if (spec.mode == dsv41_layer_mode::REINDEX) {
+            stage_quant_pair(attn_blobs, "wi", "si", p + "attn.indexer.wq_b.weight", p + "attn.indexer.wq_b.scale", use_mxfp4, non_swa_tile);
+            stage_quant_pair(attn_blobs, "wh", "sh", p + "attn.indexer.weights_proj.weight", "", use_mxfp4);
+        }
+
+        // 1b. Pack replicated MoE common + shared_experts ONCE on host
+        std::vector<host_blob> moe_common_blobs;
+        moe_common_blobs.reserve(12);
+        stage_direct(moe_common_blobs, "norm",        p + "ffn_norm.weight");
+        stage_direct(moe_common_blobs, "base",        p + "hc_ffn_base");
+        stage_direct(moe_common_blobs, "gain",        p + "hc_ffn_scale");
+        if (!use_mxfp4) {
+            stage_direct(moe_common_blobs, "router_bf16", p + "ffn.gate.weight");
+        }
+        stage_direct(moe_common_blobs, "bias",        p + "ffn.gate.bias");
+        if (use_mxfp4) {
+            stage_quant_pair(moe_common_blobs, "hc", "hc_scale", p + "hc_ffn_fn", "", true);
+        } else {
+            stage_bf16_cast(moe_common_blobs, "hc", p + "hc_ffn_fn");
+        }
+        // Parallel H2D broadcast of replicated Attn + MoE common weights across all `world` cards!
+        broadcast_blobs(attn_blobs,       [&](int r) -> auto & { return weights_[(size_t) r].attn[l]; });
+        broadcast_blobs(moe_common_blobs, [&](int r) -> auto & { return weights_[(size_t) r].moe[l]; });
+
+        // 1b-ii. TP4-sharded shared_experts (`shared_down` split=1, `router_shared_gate_up` split=0 + core/K-block pack)
+        {
+            const auto * sw2 = idx.find(p + "ffn.shared_experts.w2.weight");
+            const auto * ss2 = idx.find(p + "ffn.shared_experts.w2.scale");
+            if (sw2 && sw2->shape.size() >= 2 && sw2->dtype == "F8_E4M3" && ss2 && (ss2->dtype == "F8_E8M0" || ss2->dtype == "U8")) {
+                const int64_t r2 = sw2->shape[0], c2 = sw2->shape[1], g2 = c2 / 32;
+                const int64_t sc2 = c2 / std::max(1, world), sg2 = sc2 / 32;
+                std::vector<uint8_t> w2_all((size_t) r2 * (size_t) c2);
+                std::vector<uint8_t> s2_raw(ss2->nbytes);
+                idx.pread_tensor(p + "ffn.shared_experts.w2.weight", w2_all.data(), w2_all.size());
+                idx.pread_tensor(p + "ffn.shared_experts.w2.scale",  s2_raw.data(), s2_raw.size());
+                const int64_t sr2 = (ss2->shape.size() >= 2) ? ss2->shape[0] : std::max<int64_t>(1, r2 / 32);
+                auto s2_all = expand_e8m0_block32(s2_raw.data(), r2, g2, sr2);
+                for (int r = 0; r < world; ++r) {
+                    std::vector<uint8_t> w2_sh((size_t) r2 * (size_t) sc2);
+                    std::vector<uint8_t> s2_sh((size_t) r2 * (size_t) sg2);
+                    for (int64_t row = 0; row < r2; ++row) {
+                        std::memcpy(w2_sh.data() + (size_t) row * (size_t) sc2,
+                                    w2_all.data() + (size_t) row * (size_t) c2 + (size_t) r * (size_t) sc2, (size_t) sc2);
+                        std::memcpy(s2_sh.data() + (size_t) row * (size_t) sg2,
+                                    s2_all.data() + (size_t) row * (size_t) g2 + (size_t) r * (size_t) sg2, (size_t) sg2);
+                    }
+                    rt_.bind_thread(r);
+                    if (use_mxfp4) {
+                        std::vector<uint8_t> w2_q4((size_t) r2 * (size_t) (sc2 / 2));
+                        std::vector<uint8_t> s2_q4((size_t) r2 * (size_t) sg2);
+                        dsv41_mxfp8_g32_to_mxfp4_g32(w2_sh.data(), s2_sh.data(), w2_q4.data(), s2_q4.data(), r2, sc2);
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down",       w2_q4.data(), w2_q4.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down_scale", s2_q4.data(), s2_q4.size());
+                    } else {
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down",       w2_sh.data(), w2_sh.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "shared_down_scale", s2_sh.data(), s2_sh.size());
+                    }
+                }
+            } else if (sw2) {
+                std::vector<host_blob> fb;
+                stage_quant_pair(fb, "shared_down", "shared_down_scale",
+                                 p + "ffn.shared_experts.w2.weight", p + "ffn.shared_experts.w2.scale", use_mxfp4);
+                broadcast_blobs(fb, [&](int r) -> auto & { return weights_[(size_t) r].moe[l]; });
+            }
+
+            const auto * sw1 = idx.find(p + "ffn.shared_experts.w1.weight");
+            const auto * sw3 = idx.find(p + "ffn.shared_experts.w3.weight");
+            const auto * ss1 = idx.find(p + "ffn.shared_experts.w1.scale");
+            const auto * ss3 = idx.find(p + "ffn.shared_experts.w3.scale");
+            if (sw1 && sw3 && sw1->shape.size() >= 2 && sw3->shape.size() >= 2 &&
+                sw1->dtype == "F8_E4M3" && ss1 && ss3 && (ss1->dtype == "F8_E8M0" || ss1->dtype == "U8")) {
+                const int64_t r1 = sw1->shape[0], c = sw1->shape[1], g32 = c / 32;
+                const int64_t r_sh = r1 / std::max(1, world);
+                const int64_t tile = k_tile_size(c, 1024), blocks = c / tile, s_tile = tile / 32;
+                std::vector<uint8_t> w1_all((size_t) r1 * (size_t) c), w3_all((size_t) r1 * (size_t) c);
+                std::vector<uint8_t> s1_raw(ss1->nbytes), s3_raw(ss3->nbytes);
+                idx.pread_tensor(p + "ffn.shared_experts.w1.weight", w1_all.data(), w1_all.size());
+                idx.pread_tensor(p + "ffn.shared_experts.w3.weight", w3_all.data(), w3_all.size());
+                idx.pread_tensor(p + "ffn.shared_experts.w1.scale",  s1_raw.data(), s1_raw.size());
+                idx.pread_tensor(p + "ffn.shared_experts.w3.scale",  s3_raw.data(), s3_raw.size());
+                const int64_t sr1 = (ss1->shape.size() >= 2) ? ss1->shape[0] : std::max<int64_t>(1, r1 / 32);
+                const int64_t sr3 = (ss3->shape.size() >= 2) ? ss3->shape[0] : std::max<int64_t>(1, r1 / 32);
+                auto s1_all = expand_e8m0_block32(s1_raw.data(), r1, g32, sr1);
+                auto s3_all = expand_e8m0_block32(s3_raw.data(), r1, g32, sr3);
+                const int64_t c_rows = r_sh / 4;
+                const auto *  gloc   = use_mxfp4 ? idx.find(p + "ffn.gate.weight") : nullptr;
+                if (use_mxfp4 && gloc && gloc->shape.size() >= 2 && gloc->shape[1] == c && (gloc->shape[0] % 4) == 0) {
+                    // Exact match to ax_kernels/weights.py::pack_router_shared(router, sw1_r, sw3_r):
+                    // [core=4, K_block=5, row=(r_gate/4 + c_rows + c_rows)=384, inner_q=512 / inner_s=32]
+                    const int64_t r_gate = gloc->shape[0];
+                    const int64_t g_rows = r_gate / 4;
+                    const int64_t tot_cr = g_rows + 2 * c_rows;
+                    const int64_t q_tile = tile / 2;
+                    const int64_t c_half = c / 2;
+
+                    std::vector<uint16_t> g_bf16((size_t) r_gate * (size_t) c);
+                    if (gloc->dtype == "F32") {
+                        std::vector<float> gf32((size_t) r_gate * (size_t) c);
+                        idx.pread_tensor(p + "ffn.gate.weight", gf32.data(), gf32.size() * sizeof(float));
+                        g_bf16 = f32_to_bf16_vec(gf32.data(), gf32.size());
+                    } else {
+                        idx.pread_tensor(p + "ffn.gate.weight", g_bf16.data(), g_bf16.size() * sizeof(uint16_t));
+                    }
+                    std::vector<uint8_t> g_q4((size_t) r_gate * (size_t) c_half);
+                    std::vector<uint8_t> g_s4((size_t) r_gate * (size_t) g32);
+                    dsv41_pack_bf16_to_mxfp4_g32(g_bf16.data(), g_q4.data(), g_s4.data(), r_gate, c);
+
+                    std::vector<uint8_t> w1_q4((size_t) r1 * (size_t) c_half), s1_q4((size_t) r1 * (size_t) g32);
+                    std::vector<uint8_t> w3_q4((size_t) r1 * (size_t) c_half), s3_q4((size_t) r1 * (size_t) g32);
+                    dsv41_mxfp8_g32_to_mxfp4_g32(w1_all.data(), s1_all.data(), w1_q4.data(), s1_q4.data(), r1, c);
+                    dsv41_mxfp8_g32_to_mxfp4_g32(w3_all.data(), s3_all.data(), w3_q4.data(), s3_q4.data(), r1, c);
+
+                    for (int r = 0; r < world; ++r) {
+                        const int64_t r0 = (int64_t) r * r_sh;
+                        std::vector<uint8_t> pq((size_t) 4 * (size_t) blocks * (size_t) tot_cr * (size_t) q_tile);
+                        std::vector<uint8_t> ps((size_t) 4 * (size_t) blocks * (size_t) tot_cr * (size_t) s_tile);
+                        for (int64_t core = 0; core < 4; ++core) {
+                            for (int64_t b = 0; b < blocks; ++b) {
+                                const size_t blk_base = ((size_t) core * (size_t) blocks + (size_t) b) * (size_t) tot_cr;
+                                for (int64_t ch = 0; ch < g_rows; ++ch) {
+                                    const int64_t src_row = core * g_rows + ch;
+                                    const size_t  dst_row = blk_base + (size_t) ch;
+                                    std::memcpy(pq.data() + dst_row * (size_t) q_tile, g_q4.data() + (size_t) src_row * (size_t) c_half + (size_t) b * (size_t) q_tile, (size_t) q_tile);
+                                    std::memcpy(ps.data() + dst_row * (size_t) s_tile, g_s4.data() + (size_t) src_row * (size_t) g32    + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                }
+                                for (int64_t ch = 0; ch < c_rows; ++ch) {
+                                    const int64_t src_row = r0 + core * c_rows + ch;
+                                    const size_t  dst_g   = blk_base + (size_t) g_rows + (size_t) ch;
+                                    const size_t  dst_u   = blk_base + (size_t) g_rows + (size_t) c_rows + (size_t) ch;
+                                    std::memcpy(pq.data() + dst_g * (size_t) q_tile, w1_q4.data() + (size_t) src_row * (size_t) c_half + (size_t) b * (size_t) q_tile, (size_t) q_tile);
+                                    std::memcpy(pq.data() + dst_u * (size_t) q_tile, w3_q4.data() + (size_t) src_row * (size_t) c_half + (size_t) b * (size_t) q_tile, (size_t) q_tile);
+                                    std::memcpy(ps.data() + dst_g * (size_t) s_tile, s1_q4.data() + (size_t) src_row * (size_t) g32    + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                    std::memcpy(ps.data() + dst_u * (size_t) s_tile, s3_q4.data() + (size_t) src_row * (size_t) g32    + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                }
+                            }
+                        }
+                        rt_.bind_thread(r);
+                        upload_raw(r, weights_[(size_t) r].moe[l], "router_shared_gate_up", pq.data(), pq.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "router_shared_scale",   ps.data(), ps.size());
+                    }
+                } else {
+                    // Native MXFP8: exact match to pack_shared_gate_up_fp8: [core=4, K_block=5, part=2 (gate,up), c_rows=r_sh/4, inner]
+                    for (int r = 0; r < world; ++r) {
+                        const int64_t r0 = (int64_t) r * r_sh;
+                        std::vector<uint8_t> pq((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) tile);
+                        std::vector<uint8_t> ps((size_t) 4 * (size_t) blocks * 2u * (size_t) c_rows * (size_t) s_tile);
+                        for (int64_t core = 0; core < 4; ++core) {
+                            for (int64_t b = 0; b < blocks; ++b) {
+                                for (int64_t ch = 0; ch < c_rows; ++ch) {
+                                    const int64_t src_row = r0 + core * c_rows + ch;
+                                    const size_t  dst_g   = (((size_t) core * (size_t) blocks + (size_t) b) * 2u + 0u) * (size_t) c_rows + (size_t) ch;
+                                    const size_t  dst_u   = (((size_t) core * (size_t) blocks + (size_t) b) * 2u + 1u) * (size_t) c_rows + (size_t) ch;
+                                    std::memcpy(pq.data() + dst_g * (size_t) tile, w1_all.data() + (size_t) src_row * (size_t) c + (size_t) b * (size_t) tile, (size_t) tile);
+                                    std::memcpy(pq.data() + dst_u * (size_t) tile, w3_all.data() + (size_t) src_row * (size_t) c + (size_t) b * (size_t) tile, (size_t) tile);
+                                    std::memcpy(ps.data() + dst_g * (size_t) s_tile, s1_all.data() + (size_t) src_row * (size_t) g32 + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                    std::memcpy(ps.data() + dst_u * (size_t) s_tile, s3_all.data() + (size_t) src_row * (size_t) g32 + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                }
+                            }
+                        }
+                        rt_.bind_thread(r);
+                        upload_raw(r, weights_[(size_t) r].moe[l], "router_shared_gate_up", pq.data(), pq.size());
+                        upload_raw(r, weights_[(size_t) r].moe[l], "router_shared_scale",   ps.data(), ps.size());
+                    }
+                }
+            } else if (sw1 && sw3 && sw1->shape.size() >= 2 && sw3->shape.size() >= 2 && sw1->shape[1] == sw3->shape[1]) {
+                // Synthetic unit-test fallback (BF16 / F32 block128)
+                const int64_t r1 = sw1->shape[0], r3 = sw3->shape[0], c = sw1->shape[1];
+                std::vector<host_blob> fb;
+                if ((c % 32) == 0 && sw1->dtype == "BF16") {
+                    std::vector<uint16_t> bf16((size_t) (r1 + r3) * (size_t) c);
+                    idx.pread_tensor(p + "ffn.shared_experts.w1.weight", bf16.data(), (size_t) r1 * (size_t) c * sizeof(uint16_t));
+                    idx.pread_tensor(p + "ffn.shared_experts.w3.weight", bf16.data() + (size_t) r1 * (size_t) c, (size_t) r3 * (size_t) c * sizeof(uint16_t));
+                    std::vector<uint8_t> sc((size_t) (r1 + r3) * (size_t) (c / 32));
+                    std::vector<uint8_t> q((size_t) (r1 + r3) * (size_t) (use_mxfp4 ? (c / 2) : c));
+                    if (use_mxfp4) dsv41_pack_bf16_to_mxfp4_g32(bf16.data(), q.data(), sc.data(), r1 + r3, c);
+                    else dsv41_pack_bf16_to_mxfp8_g32(bf16.data(), q.data(), sc.data(), r1 + r3, c);
+                    fb.push_back({ "router_shared_gate_up", std::move(q) });
+                    fb.push_back({ "router_shared_scale",   std::move(sc) });
+                }
+                broadcast_blobs(fb, [&](int r) -> auto & { return weights_[(size_t) r].moe[l]; });
+            }
+        }
+
+        // 1c. EP4-sharded NVFP4->MXFP4 experts: multi-threaded CPU pack overlapped with async H2D of previous rank!
+        const auto * probe1 = idx.find(p + "ffn.experts.0.w1.weight");
+        const auto * probe2 = idx.find(p + "ffn.experts.0.w2.weight");
+        if (probe1 && probe2 && probe1->shape.size() >= 2 && probe2->shape.size() >= 2) {
+            const int64_t e1_rows = probe1->shape[0];
+            const int64_t e1_half = probe1->shape[1];
+            const int64_t e1_g32  = (e1_half * 2) / 32;
+            const int64_t e2_rows = probe2->shape[0];
+            const int64_t e2_half = probe2->shape[1];
+            const int64_t e2_g32  = (e2_half * 2) / 32;
+
+            const size_t gu_q_bytes = (size_t) n_local_exp * 2u * (size_t) e1_rows * (size_t) e1_half;
+            const size_t gu_s_bytes = (size_t) n_local_exp * 2u * (size_t) e1_rows * (size_t) e1_g32;
+            const size_t dn_q_bytes = (size_t) n_local_exp * (size_t) e2_rows * (size_t) e2_half;
+            const size_t dn_s_bytes = (size_t) n_local_exp * (size_t) e2_rows * (size_t) e2_g32;
+
+            std::thread h2d_thread;
+            for (int r = 0; r < world; ++r) {
+                const int    e_base = r * n_local_exp;
+                auto &       eb     = exp_bufs[r & 1];
+                const int    p_nt   = std::min(n_threads, std::max(1, n_local_exp));
+                // Wait for previous occupant of this double-buffer slot if world > 2
+                if (h2d_thread.joinable() && r >= 2) {
+                    h2d_thread.join();
+                }
+                eb.gu_q.resize(gu_q_bytes);
+                eb.gu_s.resize(gu_s_bytes);
+                eb.dn_q.resize(dn_q_bytes);
+                eb.dn_s.resize(dn_s_bytes);
+
+                std::atomic<int> next_e{ 0 };
+                // Exact match to ax_kernels.deepseek_v4_1_flash_c4.weights.store_expert_projection():
+                // dest[local, block, core=4, part, ch=rows/4, inner] <- src[core=4, ch=rows/4, block, inner]
+                const int64_t gu_k      = e1_half * 2;
+                const int64_t gu_tile   = k_tile_size(gu_k, 1024);
+                const int64_t gu_blocks = gu_k / gu_tile;
+                const int64_t gu_w_q    = gu_tile / 2;
+                const int64_t gu_w_s    = gu_tile / 32;
+                const int64_t gu_crows  = e1_rows / 4;
+
+                const int64_t dn_k      = e2_half * 2;
+                const int64_t dn_tile   = k_tile_size(dn_k, 576);
+                const int64_t dn_blocks = dn_k / dn_tile;
+                const int64_t dn_w_q    = dn_tile / 2;
+                const int64_t dn_w_s    = dn_tile / 32;
+                const int64_t dn_crows  = e2_rows / 4;
+
+                auto pack_worker = [&]() {
+                    std::vector<uint8_t> pin;
+                    std::vector<uint8_t> sfp8;
+                    std::vector<uint8_t> tmp_q;
+                    std::vector<uint8_t> tmp_s;
+                    auto convert_and_store = [&](const std::string & ep, const char * proj,
+                                                 int64_t erows, int64_t ehalf,
+                                                 int64_t blocks, int64_t parts, int64_t part_idx,
+                                                 int64_t crows, int64_t w_q, int64_t w_s,
+                                                 uint8_t * bank_q, uint8_t * bank_s) {
+                        const int64_t     eg32 = (ehalf * 2) / 32;
+                        const std::string wn   = ep + proj + ".weight";
+                        const std::string sn   = ep + proj + ".weight_scale";
+                        const std::string s2   = ep + proj + ".weight_scale_2";
+                        const auto *      wl   = idx.find(wn);
+                        const auto *      sl   = idx.find(sn);
+                        tmp_q.resize((size_t) erows * (size_t) ehalf);
+                        tmp_s.resize((size_t) erows * (size_t) eg32);
+                        if (!wl || !sl || wl->nbytes == 0 || sl->nbytes == 0) {
+                            std::memset(tmp_q.data(), 0, tmp_q.size());
+                            std::memset(tmp_s.data(), 127u, tmp_s.size());
+                        } else {
+                            pin.resize(wl->nbytes);
+                            sfp8.resize(sl->nbytes);
+                            float scale2 = 1.0f;
+                            idx.pread_tensor(wn, pin.data(), pin.size());
+                            idx.pread_tensor(sn, sfp8.data(), sfp8.size());
+                            if (idx.find(s2)) idx.pread_tensor(s2, &scale2, sizeof(scale2));
+                            const int64_t scols = (sl->shape.size() >= 2) ? sl->shape[1] : std::max<int64_t>(1, (ehalf * 2) / 16);
+                            dsv41_nvfp4_g16_to_mxfp4_g32(pin.data(), sfp8.data(), scale2, tmp_q.data(), tmp_s.data(), erows, ehalf, scols);
+                        }
+                        if (crows > 0 && (erows % 4) == 0 && blocks >= 1) {
+                            for (int64_t b = 0; b < blocks; ++b) {
+                                for (int64_t core = 0; core < 4; ++core) {
+                                    const size_t dst_row0 = ((((size_t) b * 4u + (size_t) core) * (size_t) parts + (size_t) part_idx) * (size_t) crows);
+                                    for (int64_t ch = 0; ch < crows; ++ch) {
+                                        const int64_t src_row = core * crows + ch;
+                                        std::memcpy(bank_q + (dst_row0 + (size_t) ch) * (size_t) w_q,
+                                                    tmp_q.data() + (size_t) src_row * (size_t) ehalf + (size_t) b * (size_t) w_q,
+                                                    (size_t) w_q);
+                                        std::memcpy(bank_s + (dst_row0 + (size_t) ch) * (size_t) w_s,
+                                                    tmp_s.data() + (size_t) src_row * (size_t) eg32 + (size_t) b * (size_t) w_s,
+                                                    (size_t) w_s);
+                                    }
+                                }
+                            }
+                        } else {
+                            std::memcpy(bank_q + (size_t) part_idx * tmp_q.size(), tmp_q.data(), tmp_q.size());
+                            std::memcpy(bank_s + (size_t) part_idx * tmp_s.size(), tmp_s.data(), tmp_s.size());
+                        }
+                    };
+                    while (true) {
+                        const int le = next_e.fetch_add(1, std::memory_order_relaxed);
+                        if (le >= n_local_exp) break;
+                        const std::string ep     = p + "ffn.experts." + std::to_string(e_base + le) + ".";
+                        const size_t      gu_e_q = (size_t) le * 2u * (size_t) e1_rows * (size_t) e1_half;
+                        const size_t      gu_e_s = (size_t) le * 2u * (size_t) e1_rows * (size_t) e1_g32;
+                        const size_t      dn_e_q = (size_t) le * (size_t) e2_rows * (size_t) e2_half;
+                        const size_t      dn_e_s = (size_t) le * (size_t) e2_rows * (size_t) e2_g32;
+                        convert_and_store(ep, "w1", e1_rows, e1_half, gu_blocks, 2, 0, gu_crows, gu_w_q, gu_w_s,
+                                          eb.gu_q.data() + gu_e_q, eb.gu_s.data() + gu_e_s);
+                        convert_and_store(ep, "w3", e1_rows, e1_half, gu_blocks, 2, 1, gu_crows, gu_w_q, gu_w_s,
+                                          eb.gu_q.data() + gu_e_q, eb.gu_s.data() + gu_e_s);
+                        convert_and_store(ep, "w2", e2_rows, e2_half, dn_blocks, 1, 0, dn_crows, dn_w_q, dn_w_s,
+                                          eb.dn_q.data() + dn_e_q, eb.dn_s.data() + dn_e_s);
+                    }
+                };
+
+                if (p_nt <= 1) {
+                    pack_worker();
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve((size_t) (p_nt - 1));
+                    for (int t = 1; t < p_nt; ++t) workers.emplace_back(pack_worker);
+                    pack_worker();
+                    for (auto & w : workers) w.join();
+                }
+
+                // Join previous rank's upload before launching this rank's upload (overlaps H2D(r) with pack(r+1)!)
+                if (h2d_thread.joinable()) {
+                    h2d_thread.join();
+                }
+                const int slot_idx = r & 1;
+                h2d_thread = std::thread([&, r, l, slot_idx]() {
+                    rt_.bind_thread(r);
+                    auto &       mm = weights_[(size_t) r].moe[l];
+                    const auto & b  = exp_bufs[slot_idx];
+                    upload_raw(r, mm, "expert_gate_up",       b.gu_q.data(), b.gu_q.size());
+                    upload_raw(r, mm, "expert_gate_up_scale", b.gu_s.data(), b.gu_s.size());
+                    upload_raw(r, mm, "expert_down",          b.dn_q.data(), b.dn_q.size());
+                    upload_raw(r, mm, "expert_down_scale",    b.dn_s.data(), b.dn_s.size());
+                });
+            }
+            if (h2d_thread.joinable()) {
+                h2d_thread.join();
+            }
+        }
+
+        if (verbose && (l == 0 || ((l + 1) % 5) == 0 || l == DSV41_LAYERS - 1)) {
+            const double el = elapsed_sec();
+            std::fprintf(stderr, "[dsv41] weights loaded layer %d/%d across %d ranks (%.1fs elapsed, %.2fs/layer)\n",
+                         l + 1, DSV41_LAYERS, world, el, el / static_cast<double>(l + 1));
+            std::fflush(stderr);
+        }
+    }
+
+    // Free temporary expert host staging before LM-Head
+    for (int i = 0; i < 2; ++i) {
+        exp_bufs[i].gu_q.clear(); exp_bufs[i].gu_q.shrink_to_fit();
+        exp_bufs[i].gu_s.clear(); exp_bufs[i].gu_s.shrink_to_fit();
+        exp_bufs[i].dn_q.clear(); exp_bufs[i].dn_q.shrink_to_fit();
+        exp_bufs[i].dn_s.clear(); exp_bufs[i].dn_s.shrink_to_fit();
+    }
+
+    // 2. Vocab-sharded LM-Head weights (`norm_weight`, `head_weight`, optional `head_scale` for MXFP8)
+    {
+        std::vector<host_blob> lm_norm_blobs;
+        stage_direct(lm_norm_blobs, "norm_weight", "norm.weight");
+        broadcast_blobs(lm_norm_blobs, [&](int r) -> auto & { return weights_[(size_t) r].lm_head; });
+
+        if (const auto * hloc = idx.find("head.weight")) {
+            if (hloc->shape.size() >= 2 && hloc->dtype == "BF16") {
+                const int64_t tot_v = hloc->shape[0];
+                const int64_t hdim  = hloc->shape[1];
+                int64_t       eff_shard = vocab_shard;
+                // Auto-adapt to compiled LM-Head .axmodel vocab shard size (e.g. 32320 or 32768)
+                const mc_kernel_handle * lmk = resolve_bucket_lm_head(0, 8);
+                if (!lmk) lmk = resolve_bucket_lm_head(0, 32);
+                if (lmk && hdim > 0) {
+                    const size_t elem_b = use_mxfp8_head ? 1u : sizeof(uint16_t);
+                    for (size_t i = 0; i < lmk->input_names.size() && i < lmk->input_bytes.size(); ++i) {
+                        if (lmk->input_names[i] == "head_weight" && lmk->input_bytes[i] > 0) {
+                            const int64_t need_rows = static_cast<int64_t>(lmk->input_bytes[i] / ((size_t) hdim * elem_b));
+                            if (need_rows >= vocab_shard) eff_shard = need_rows;
+                            break;
+                        }
+                    }
+                }
+                for (int r = 0; r < world; ++r) {
+                    const int64_t v_off  = std::min<int64_t>(tot_v, (int64_t) r * eff_shard);
+                    const int64_t v_take = std::min<int64_t>(eff_shard, tot_v - v_off);
+                    if (v_take > 0 && hdim > 0) {
+                        const size_t          row_bytes = (size_t) hdim * sizeof(uint16_t);
+                        std::vector<uint16_t> shard_bf16((size_t) eff_shard * (size_t) hdim, 0);
+                        idx.pread_tensor("head.weight", shard_bf16.data(), (size_t) v_take * row_bytes,
+                                         (uint64_t) v_off * (uint64_t) row_bytes);
+                        rt_.bind_thread(r);
+                        if (use_mxfp8_head && (hdim % 32) == 0) {
+                            std::vector<uint8_t> hq((size_t) eff_shard * (size_t) hdim);
+                            std::vector<uint8_t> hs((size_t) eff_shard * (size_t) (hdim / 32));
+                            dsv41_pack_bf16_to_mxfp8_g32(shard_bf16.data(), hq.data(), hs.data(), eff_shard, hdim);
+                            upload_raw(r, weights_[(size_t) r].lm_head, "head_weight", hq.data(), hq.size());
+                            upload_raw(r, weights_[(size_t) r].lm_head, "head_scale",  hs.data(), hs.size());
+                        } else {
+                            upload_raw(r, weights_[(size_t) r].lm_head, "head_weight",
+                                       shard_bf16.data(), shard_bf16.size() * sizeof(uint16_t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. DSpark main_proj weights (`norm_w`, `w_proj`, `s_proj`) packed ONCE & broadcast to all ranks
+    {
+        std::vector<host_blob> dp_blobs;
+        if (!stage_direct(dp_blobs, "norm_w", "mtp.0.main_norm.weight") &&
+            !stage_direct(dp_blobs, "norm_w", "mtp.0.hnorm.weight")) {
+            stage_direct(dp_blobs, "norm_w", "norm.weight");
+        }
+        if (!stage_quant_pair(dp_blobs, "w_proj", "s_proj", "mtp.0.main_proj.weight", "mtp.0.main_proj.scale", false) &&
+            !stage_quant_pair(dp_blobs, "w_proj", "s_proj", "mtp.0.eh_proj.weight", "mtp.0.eh_proj.scale", false)) {
+            stage_quant_pair(dp_blobs, "w_proj", "s_proj", "mtp.0.eh_proj.weight", "", false);
+        }
+        broadcast_blobs(dp_blobs, [&](int r) -> auto & { return weights_[(size_t) r].dspark_proj; });
+    }
+
+    // 4. Optional DSpark 3-Layer MTP + Markov Head weights (loaded when GGML_AXERA_DSPARK_DRAFT=1 & MTP .axmodels present)
+    const bool want_mtp = dsv41_dspark_draft_enabled() &&
+                          resolve_dspark_mtp_attn(0) != nullptr &&
+                          resolve_dspark_mtp_moe(0) != nullptr &&
+                          resolve_dspark_mtp_head(0) != nullptr &&
+                          idx.find("mtp.0.attn.wq_a.weight") != nullptr;
+    if (want_mtp) {
+        const auto t_mtp0 = std::chrono::steady_clock::now();
+        bool       mtp_ok = true;
+
+        auto dequant_fp8_block32_to_f32 = [&](const std::string & w_key, const std::string & s_key,
+                                              std::vector<float> & out_f32) -> bool {
+            const auto * wl = idx.find(w_key);
+            const auto * sl = idx.find(s_key);
+            if (!wl || wl->shape.size() < 2) return false;
+            const int64_t rows = wl->shape[0], cols = wl->shape[1];
+            out_f32.resize((size_t) rows * (size_t) cols);
+            if (wl->dtype == "BF16") {
+                std::vector<uint16_t> raw((size_t) rows * (size_t) cols);
+                if (!idx.pread_tensor(w_key, raw.data(), raw.size() * sizeof(uint16_t))) return false;
+                for (size_t i = 0; i < raw.size(); ++i) out_f32[i] = bf16_to_f32(raw[i]);
+                return true;
+            }
+            if (wl->dtype == "F8_E4M3" && sl && (sl->dtype == "F8_E8M0" || sl->dtype == "U8")) {
+                std::vector<uint8_t> w_raw((size_t) rows * (size_t) cols);
+                std::vector<uint8_t> s_raw(sl->nbytes);
+                if (!idx.pread_tensor(w_key, w_raw.data(), w_raw.size()) ||
+                    !idx.pread_tensor(s_key, s_raw.data(), s_raw.size())) return false;
+                const int64_t g32   = cols / 32;
+                const int64_t srows = (sl->shape.size() >= 2) ? sl->shape[0] : std::max<int64_t>(1, rows / 32);
+                auto          s_exp = expand_e8m0_block32(s_raw.data(), rows, g32, srows);
+                // Decode E4M3fn + E8M0 LUT
+                float f8_lut[256];
+                for (int b = 0; b < 256; ++b) {
+                    const uint32_t sgn = ((uint32_t) b >> 7) & 1u;
+                    const uint32_t exp = ((uint32_t) b >> 3) & 0xFu;
+                    const uint32_t man = (uint32_t) b & 0x7u;
+                    float          v   = 0.0f;
+                    if (exp == 0) v = std::ldexp((float) man, -9);
+                    else if (!(exp == 15 && man == 7)) v = std::ldexp(1.0f + (float) man / 8.0f, (int) exp - 7);
+                    f8_lut[b] = sgn ? -v : v;
+                }
+                for (int64_t r = 0; r < rows; ++r) {
+                    for (int64_t g = 0; g < g32; ++g) {
+                        const uint8_t  se  = s_exp[(size_t) r * (size_t) g32 + (size_t) g];
+                        const uint32_t sb  = (uint32_t) se << 23;
+                        float          sc  = 0.0f;
+                        std::memcpy(&sc, &sb, sizeof(sc));
+                        const uint8_t * wp = w_raw.data() + (size_t) r * (size_t) cols + (size_t) g * 32u;
+                        float *         op = out_f32.data() + (size_t) r * (size_t) cols + (size_t) g * 32u;
+                        for (int k = 0; k < 32; ++k) op[k] = f8_lut[wp[k]] * sc;
+                    }
+                }
+                return true;
+            }
+            return false;
+        };
+
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            const std::string p = "mtp." + std::to_string(st) + ".";
+            // 4a. MTP Attention (replicated, untiled MXFP8/BF16 matching bind_mtp_attn_native)
+            std::vector<host_blob> ma_blobs;
+            ma_blobs.reserve(20);
+            stage_direct(ma_blobs, "norm", p + "attn_norm.weight");
+            stage_direct(ma_blobs, "nq",   p + "attn.q_norm.weight");
+            stage_direct(ma_blobs, "nkv",  p + "attn.kv_norm.weight");
+            stage_direct(ma_blobs, "sink", p + "attn.attn_sink");
+            stage_direct(ma_blobs, "base", p + "hc_attn_base");
+            stage_direct(ma_blobs, "gain", p + "hc_attn_scale");
+            stage_bf16_cast(ma_blobs, "hc", p + "hc_attn_fn");
+            stage_quant_pair(ma_blobs, "wqa", "sqa", p + "attn.wq_a.weight", p + "attn.wq_a.scale", false);
+            stage_quant_pair(ma_blobs, "wqb", "sqb", p + "attn.wq_b.weight", p + "attn.wq_b.scale", false);
+            stage_quant_pair(ma_blobs, "wkv", "skv", p + "attn.wkv.weight",  p + "attn.wkv.scale",  false);
+            stage_quant_pair(ma_blobs, "woa", "soa", p + "attn.wo_a.weight", p + "attn.wo_a.scale", false);
+            stage_quant_pair(ma_blobs, "wob", "sob", p + "attn.wo_b.weight", p + "attn.wo_b.scale", false);
+
+            // 4b. MTP MoE common + TP4 shared experts
+            std::vector<host_blob> mm_blobs;
+            mm_blobs.reserve(10);
+            stage_direct(mm_blobs, "norm",        p + "ffn_norm.weight");
+            stage_direct(mm_blobs, "base",        p + "hc_ffn_base");
+            stage_direct(mm_blobs, "gain",        p + "hc_ffn_scale");
+            stage_direct(mm_blobs, "router_bf16", p + "ffn.gate.weight");
+            stage_direct(mm_blobs, "bias",        p + "ffn.gate.bias");
+            stage_bf16_cast(mm_blobs, "hc",       p + "hc_ffn_fn");
+
+            broadcast_blobs(ma_blobs, [&](int r) -> auto & { return weights_[(size_t) r].mtp_attn[(size_t) st]; });
+            broadcast_blobs(mm_blobs, [&](int r) -> auto & { return weights_[(size_t) r].mtp_moe[(size_t) st]; });
+
+            // TP4 shared experts for MTP stage
+            {
+                const auto * sw2 = idx.find(p + "ffn.shared_experts.w2.weight");
+                const auto * ss2 = idx.find(p + "ffn.shared_experts.w2.scale");
+                if (sw2 && sw2->shape.size() >= 2 && sw2->dtype == "F8_E4M3" && ss2) {
+                    const int64_t r2 = sw2->shape[0], c2 = sw2->shape[1], g2 = c2 / 32;
+                    const int64_t sc2 = c2 / std::max(1, world), sg2 = sc2 / 32;
+                    std::vector<uint8_t> w2_all((size_t) r2 * (size_t) c2);
+                    std::vector<uint8_t> s2_raw(ss2->nbytes);
+                    idx.pread_tensor(p + "ffn.shared_experts.w2.weight", w2_all.data(), w2_all.size());
+                    idx.pread_tensor(p + "ffn.shared_experts.w2.scale",  s2_raw.data(), s2_raw.size());
+                    const int64_t sr2 = (ss2->shape.size() >= 2) ? ss2->shape[0] : std::max<int64_t>(1, r2 / 32);
+                    auto s2_all = expand_e8m0_block32(s2_raw.data(), r2, g2, sr2);
+                    for (int r = 0; r < world; ++r) {
+                        std::vector<uint8_t> w2_sh((size_t) r2 * (size_t) sc2);
+                        std::vector<uint8_t> s2_sh((size_t) r2 * (size_t) sg2);
+                        for (int64_t row = 0; row < r2; ++row) {
+                            std::memcpy(w2_sh.data() + (size_t) row * (size_t) sc2,
+                                        w2_all.data() + (size_t) row * (size_t) c2 + (size_t) r * (size_t) sc2, (size_t) sc2);
+                            std::memcpy(s2_sh.data() + (size_t) row * (size_t) sg2,
+                                        s2_all.data() + (size_t) row * (size_t) g2 + (size_t) r * (size_t) sg2, (size_t) sg2);
+                        }
+                        rt_.bind_thread(r);
+                        upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "shared_down",       w2_sh.data(), w2_sh.size());
+                        upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "shared_down_scale", s2_sh.data(), s2_sh.size());
+                    }
+                }
+                const auto * sw1 = idx.find(p + "ffn.shared_experts.w1.weight");
+                const auto * sw3 = idx.find(p + "ffn.shared_experts.w3.weight");
+                const auto * ss1 = idx.find(p + "ffn.shared_experts.w1.scale");
+                const auto * ss3 = idx.find(p + "ffn.shared_experts.w3.scale");
+                if (sw1 && sw3 && sw1->shape.size() >= 2 && sw3->shape.size() >= 2 && sw1->dtype == "F8_E4M3" && ss1 && ss3) {
+                    const int64_t r1 = sw1->shape[0], c = sw1->shape[1], g32 = c / 32;
+                    const int64_t r_sh = r1 / std::max(1, world);
+                    const int64_t tile = k_tile_size(c, 1024), blocks = c / tile, s_tile = tile / 32;
+                    const int64_t c_rows = r_sh / 4;
+                    std::vector<uint8_t> w1_all((size_t) r1 * (size_t) c), w3_all((size_t) r1 * (size_t) c);
+                    std::vector<uint8_t> s1_raw(ss1->nbytes), s3_raw(ss3->nbytes);
+                    idx.pread_tensor(p + "ffn.shared_experts.w1.weight", w1_all.data(), w1_all.size());
+                    idx.pread_tensor(p + "ffn.shared_experts.w3.weight", w3_all.data(), w3_all.size());
+                    idx.pread_tensor(p + "ffn.shared_experts.w1.scale",  s1_raw.data(), s1_raw.size());
+                    idx.pread_tensor(p + "ffn.shared_experts.w3.scale",  s3_raw.data(), s3_raw.size());
+                    const int64_t sr1 = (ss1->shape.size() >= 2) ? ss1->shape[0] : std::max<int64_t>(1, r1 / 32);
+                    const int64_t sr3 = (ss3->shape.size() >= 2) ? ss3->shape[0] : std::max<int64_t>(1, r1 / 32);
+                    auto s1_all = expand_e8m0_block32(s1_raw.data(), r1, g32, sr1);
+                    auto s3_all = expand_e8m0_block32(s3_raw.data(), r1, g32, sr3);
+                    for (int r = 0; r < world; ++r) {
+                        std::vector<uint8_t> pw((size_t) 4u * (size_t) blocks * 2u * (size_t) c_rows * (size_t) tile);
+                        std::vector<uint8_t> ps((size_t) 4u * (size_t) blocks * 2u * (size_t) c_rows * (size_t) s_tile);
+                        const int64_t row_base = (int64_t) r * r_sh;
+                        for (int64_t core = 0; core < 4; ++core) {
+                            for (int64_t b = 0; b < blocks; ++b) {
+                                for (int64_t part = 0; part < 2; ++part) {
+                                    const uint8_t * sw = (part == 0) ? w1_all.data() : w3_all.data();
+                                    const uint8_t * ss = (part == 0) ? s1_all.data() : s3_all.data();
+                                    for (int64_t cr = 0; cr < c_rows; ++cr) {
+                                        const int64_t src_row = row_base + core * c_rows + cr;
+                                        const size_t  dst_i   = (((size_t) core * (size_t) blocks + (size_t) b) * 2u + (size_t) part) * (size_t) c_rows + (size_t) cr;
+                                        std::memcpy(pw.data() + dst_i * (size_t) tile,
+                                                    sw + (size_t) src_row * (size_t) c + (size_t) b * (size_t) tile, (size_t) tile);
+                                        std::memcpy(ps.data() + dst_i * (size_t) s_tile,
+                                                    ss + (size_t) src_row * (size_t) g32 + (size_t) b * (size_t) s_tile, (size_t) s_tile);
+                                    }
+                                }
+                            }
+                        }
+                        rt_.bind_thread(r);
+                        upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "router_shared_gate_up", pw.data(), pw.size());
+                        upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "router_shared_scale",   ps.data(), ps.size());
+                    }
+                }
+            }
+
+            // 4c. MTP EP4 routed experts (128 total -> 32/rank; native MXFP4 I8+F8_E8M0 or NVFP4 fallback!)
+            const auto * mp1 = idx.find(p + "ffn.experts.0.w1.weight");
+            const auto * mp2 = idx.find(p + "ffn.experts.0.w2.weight");
+            if (mp1 && mp2 && mp1->shape.size() >= 2 && mp2->shape.size() >= 2) {
+                const int     n_mtp_exp = 128 / std::max(1, world);
+                const int64_t e1_rows = mp1->shape[0], e1_half = mp1->shape[1], e1_g32 = (e1_half * 2) / 32;
+                const int64_t e2_rows = mp2->shape[0], e2_half = mp2->shape[1], e2_g32 = (e2_half * 2) / 32;
+                const int64_t gu_tile = k_tile_size(e1_half * 2, 1024), gu_blocks = (e1_half * 2) / gu_tile;
+                const int64_t gu_w_q = gu_tile / 2, gu_w_s = gu_tile / 32, gu_crows = e1_rows / 4;
+                const int64_t dn_tile = k_tile_size(e2_half * 2, 576), dn_blocks = (e2_half * 2) / dn_tile;
+                const int64_t dn_w_q = dn_tile / 2, dn_w_s = dn_tile / 32, dn_crows = e2_rows / 4;
+
+                for (int r = 0; r < world; ++r) {
+                    std::vector<uint8_t> gu_q((size_t) n_mtp_exp * 2u * (size_t) e1_rows * (size_t) e1_half);
+                    std::vector<uint8_t> gu_s((size_t) n_mtp_exp * 2u * (size_t) e1_rows * (size_t) e1_g32);
+                    std::vector<uint8_t> dn_q((size_t) n_mtp_exp * (size_t) e2_rows * (size_t) e2_half);
+                    std::vector<uint8_t> dn_s((size_t) n_mtp_exp * (size_t) e2_rows * (size_t) e2_g32);
+                    const int e_base = r * n_mtp_exp;
+
+                    std::atomic<int> next_e{ 0 };
+                    auto worker = [&]() {
+                        std::vector<uint8_t> pin, sfp8, qtmp, stmp;
+                        for (;;) {
+                            const int e = next_e.fetch_add(1, std::memory_order_relaxed);
+                            if (e >= n_mtp_exp) break;
+                            const std::string ep = p + "ffn.experts." + std::to_string(e_base + e) + ".";
+                            auto load_exp_mxfp4 = [&](const std::string & proj, int64_t rows, int64_t half, int64_t g32) {
+                                qtmp.resize((size_t) rows * (size_t) half);
+                                stmp.resize((size_t) rows * (size_t) g32);
+                                const auto * ws_nv = idx.find(ep + proj + ".weight_scale");
+                                const auto * ws_mx = idx.find(ep + proj + ".scale");
+                                if (ws_nv) {
+                                    pin.resize((size_t) rows * (size_t) half);
+                                    sfp8.resize(ws_nv->nbytes);
+                                    float s2 = 1.0f;
+                                    idx.pread_tensor(ep + proj + ".weight", pin.data(), pin.size());
+                                    idx.pread_tensor(ep + proj + ".weight_scale", sfp8.data(), sfp8.size());
+                                    idx.pread_tensor(ep + proj + ".weight_scale_2", &s2, sizeof(s2));
+                                    const int64_t scols = (ws_nv->shape.size() >= 2) ? ws_nv->shape[1] : (half * 2 / 16);
+                                    dsv41_nvfp4_g16_to_mxfp4_g32(pin.data(), sfp8.data(), s2,
+                                                                 qtmp.data(), stmp.data(), rows, half, scols);
+                                } else if (ws_mx) {
+                                    idx.pread_tensor(ep + proj + ".weight", qtmp.data(), qtmp.size());
+                                    idx.pread_tensor(ep + proj + ".scale",  stmp.data(), stmp.size());
+                                }
+                            };
+                            for (int part = 0; part < 2; ++part) {
+                                load_exp_mxfp4(part == 0 ? "w1" : "w3", e1_rows, e1_half, e1_g32);
+                                const size_t exp_q_base = (size_t) e * 2u * (size_t) e1_rows * (size_t) e1_half;
+                                const size_t exp_s_base = (size_t) e * 2u * (size_t) e1_rows * (size_t) e1_g32;
+                                for (int64_t blk = 0; blk < gu_blocks; ++blk) {
+                                    for (int64_t core = 0; core < 4; ++core) {
+                                        for (int64_t ch = 0; ch < gu_crows; ++ch) {
+                                            const int64_t src_row = core * gu_crows + ch;
+                                            const size_t  dst_row = (((size_t) blk * 4u + (size_t) core) * 2u + (size_t) part) * (size_t) gu_crows + (size_t) ch;
+                                            std::memcpy(gu_q.data() + exp_q_base + dst_row * (size_t) gu_w_q,
+                                                        qtmp.data() + (size_t) src_row * (size_t) e1_half + (size_t) blk * (size_t) gu_w_q, (size_t) gu_w_q);
+                                            std::memcpy(gu_s.data() + exp_s_base + dst_row * (size_t) gu_w_s,
+                                                        stmp.data() + (size_t) src_row * (size_t) e1_g32 + (size_t) blk * (size_t) gu_w_s, (size_t) gu_w_s);
+                                        }
+                                    }
+                                }
+                            }
+                            load_exp_mxfp4("w2", e2_rows, e2_half, e2_g32);
+                            const size_t exp_q_base = (size_t) e * (size_t) e2_rows * (size_t) e2_half;
+                            const size_t exp_s_base = (size_t) e * (size_t) e2_rows * (size_t) e2_g32;
+                            for (int64_t blk = 0; blk < dn_blocks; ++blk) {
+                                for (int64_t core = 0; core < 4; ++core) {
+                                    for (int64_t ch = 0; ch < dn_crows; ++ch) {
+                                        const int64_t src_row = core * dn_crows + ch;
+                                        const size_t  dst_row = ((size_t) blk * 4u + (size_t) core) * (size_t) dn_crows + (size_t) ch;
+                                        std::memcpy(dn_q.data() + exp_q_base + dst_row * (size_t) dn_w_q,
+                                                    qtmp.data() + (size_t) src_row * (size_t) e2_half + (size_t) blk * (size_t) dn_w_q, (size_t) dn_w_q);
+                                        std::memcpy(dn_s.data() + exp_s_base + dst_row * (size_t) dn_w_s,
+                                                    stmp.data() + (size_t) src_row * (size_t) e2_g32 + (size_t) blk * (size_t) dn_w_s, (size_t) dn_w_s);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    const int p_nt = std::min(n_threads, std::max(1, n_mtp_exp));
+                    std::vector<std::thread> pths;
+                    pths.reserve((size_t) p_nt);
+                    for (int t = 0; t < p_nt; ++t) pths.emplace_back(worker);
+                    for (auto & th : pths) th.join();
+
+                    rt_.bind_thread(r);
+                    upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "expert_gate_up",       gu_q.data(), gu_q.size());
+                    upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "expert_gate_up_scale", gu_s.data(), gu_s.size());
+                    upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "expert_down",          dn_q.data(), dn_q.size());
+                    upload_raw(r, weights_[(size_t) r].mtp_moe[(size_t) st], "expert_down_scale",    dn_s.data(), dn_s.size());
+                }
+            }
+
+            // 4d. CPU host wkv & kv_norm for update_dspark_window_kv_cpu
+            if (!dequant_fp8_block32_to_f32(p + "attn.wkv.weight", p + "attn.wkv.scale", mtp_aux_.stage_wkv_f32[(size_t) st])) {
+                mtp_ok = false;
+            }
+            const auto * kvn_l = idx.find(p + "attn.kv_norm.weight");
+            if (kvn_l && kvn_l->nbytes == 512u * sizeof(uint16_t)) {
+                std::vector<uint16_t> raw(512);
+                idx.pread_tensor(p + "attn.kv_norm.weight", raw.data(), raw.size() * sizeof(uint16_t));
+                mtp_aux_.stage_kvn_f32[(size_t) st].resize(512);
+                for (int i = 0; i < 512; ++i) mtp_aux_.stage_kvn_f32[(size_t) st][(size_t) i] = bf16_to_f32(raw[(size_t) i]);
+            } else {
+                mtp_ok = false;
+            }
+        }
+
+        // 4e. mtp.2.norm.weight (device) + Markov head embed & head shards (host FP32)
+        const auto * mnorm_l = idx.find("mtp.2.norm.weight");
+        if (mnorm_l && mnorm_l->nbytes > 0) {
+            std::vector<uint8_t> buf_n(mnorm_l->nbytes);
+            idx.pread_tensor("mtp.2.norm.weight", buf_n.data(), buf_n.size());
+            for (int r = 0; r < world; ++r) {
+                rt_.bind_thread(r);
+                rt_.free(weights_[(size_t) r].mtp_norm);
+                weights_[(size_t) r].mtp_norm = rt_.alloc(r, buf_n.size());
+                if (weights_[(size_t) r].mtp_norm.ptr) {
+                    rt_.memcpy_h2d(r, weights_[(size_t) r].mtp_norm.ptr, buf_n.data(), buf_n.size(), false);
+                }
+            }
+        } else {
+            mtp_ok = false;
+        }
+
+        const auto * memb_l  = idx.find("mtp.2.markov_head.embed.weight");
+        const auto * mhead_l = idx.find("mtp.2.markov_head.head.weight");
+        if (memb_l && mhead_l && memb_l->shape.size() >= 2 && mhead_l->shape.size() >= 2 &&
+            memb_l->dtype == "BF16" && mhead_l->dtype == "BF16") {
+            const int64_t v_tot = memb_l->shape[0];
+            const int64_t mrank = memb_l->shape[1];
+            const int64_t v_sh  = v_tot / std::max(1, world);
+            mtp_aux_.vocab_size  = (int) v_tot;
+            mtp_aux_.markov_rank = (int) mrank;
+            mtp_aux_.vocab_shard = (int) v_sh;
+            {
+                std::vector<uint16_t> raw((size_t) v_tot * (size_t) mrank);
+                idx.pread_tensor("mtp.2.markov_head.embed.weight", raw.data(), raw.size() * sizeof(uint16_t));
+                mtp_aux_.markov_embed_f32.resize(raw.size());
+                for (size_t i = 0; i < raw.size(); ++i) mtp_aux_.markov_embed_f32[i] = bf16_to_f32(raw[i]);
+            }
+            {
+                std::vector<uint16_t> raw((size_t) v_tot * (size_t) mrank);
+                idx.pread_tensor("mtp.2.markov_head.head.weight", raw.data(), raw.size() * sizeof(uint16_t));
+                mtp_aux_.markov_head_shard_f32.resize((size_t) world);
+                mtp_aux_.markov_head_row_norm_f32.resize((size_t) world);
+                for (int r = 0; r < world; ++r) {
+                    const size_t elems = (size_t) v_sh * (size_t) mrank;
+                    mtp_aux_.markov_head_shard_f32[(size_t) r].resize(elems);
+                    mtp_aux_.markov_head_row_norm_f32[(size_t) r].resize((size_t) v_sh);
+                    const uint16_t * src = raw.data() + (size_t) r * elems;
+                    float *          dst = mtp_aux_.markov_head_shard_f32[(size_t) r].data();
+                    float *          nrm = mtp_aux_.markov_head_row_norm_f32[(size_t) r].data();
+                    for (int64_t j = 0; j < v_sh; ++j) {
+                        const uint16_t * sr = src + (size_t) j * (size_t) mrank;
+                        float *          dr = dst + (size_t) j * (size_t) mrank;
+                        double           s2 = 0.0;
+                        for (int64_t k = 0; k < mrank; ++k) {
+                            const float v = bf16_to_f32(sr[k]);
+                            dr[k]         = v;
+                            s2           += (double) v * (double) v;
+                        }
+                        nrm[j] = static_cast<float>(std::sqrt(s2));
+                    }
+                }
+            }
+            mtp_aux_.loaded = mtp_ok;
+        } else {
+            mtp_ok = false;
+        }
+
+        if (mtp_ok) {
+            for (int r = 0; r < world; ++r) weights_[(size_t) r].mtp_loaded = true;
+            build_mtp_exec_plan();
+            const bool bat_mtp_ok  = build_mtp_batched_exec_plan();
+            const bool bat_mtp8_ok = build_mtp_batched8_exec_plan();
+            const double mtp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_mtp0).count();
+            if (verbose) {
+                std::fprintf(stderr, "[dsv41] DSpark 3L MTP + Markov (rank=%d, batched_t32=%d, batched_t64=%d) ready in %.1fs\n",
+                             mtp_aux_.markov_rank, bat_mtp_ok ? 1 : 0, bat_mtp8_ok ? 1 : 0, mtp_s);
+                std::fflush(stderr);
+            }
+        }
+    }
+
+    for (int r = 0; r < world; ++r) {
+        weights_[(size_t) r].loaded = true;
+    }
+
+    if (verbose) {
+        std::fprintf(stderr, "[dsv41] all %d ranks weights ready in %.1fs\n", world, elapsed_sec());
+        std::fflush(stderr);
+    }
+
+    // Invalidate cached bucket plans across all slots so next build_bucket_exec_plan() binds newly loaded CMM weights.
+    for (int sl = 0; sl <= DSV41_SHARED_BANK; ++sl) {
+        for (int r = 0; r < world; ++r) {
+            if (r < (int) slot_bucket_plans_[(size_t) sl].size()) {
+                for (auto & bp : slot_bucket_plans_[(size_t) sl][(size_t) r]) bp.ready = false;
+            }
+        }
+    }
+    for (int r = 0; r < world; ++r) {
+        if (r < (int) batched_plans_.size()) {
+            for (auto & bp : batched_plans_[(size_t) r]) bp.ready = false;
+        }
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::init_persistent_kv_pool(int context_len, int max_bucket, int max_slots) {
+    if (!ready_ || context_len <= 0 || max_bucket <= 0) {
+        return false;
+    }
+    const int n_slots = std::clamp(max_slots, 1, DSV41_MAX_SLOTS);
+    max_kv_slots_     = n_slots;
+    kv_slots_cap_     = std::max(kv_slots_cap_, dsv41_kv_pool_capacity(context_len, max_bucket, 1));
+
+    bool has_batched_attn = false;
+    if (!resolved_.empty()) {
+        for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+            if (resolved_[0].attn_batched_bucket[bi][0] != nullptr ||
+                resolved_[0].attn_batched_carry_full[bi] != nullptr) {
+                has_batched_attn = true;
+                break;
+            }
+        }
+    }
+    const bool   use_trash  = (n_slots >= 2) || has_batched_attn;
+    const int    pool_slots = use_trash ? DSV41_MAX_SLOTS : 1;
+    const size_t swa_rows_1 = (size_t) DSV41_SWA_RING_SLOTS;
+    const size_t swa_rows_a = (size_t) pool_slots * swa_rows_1 + (use_trash ? 1u : 0u);
+    const size_t swa_b1     = swa_rows_1 * 512u;
+    const size_t swa_sb1    = swa_rows_1 * 16u;
+    const size_t carry_b    = 2u * 512u * sizeof(float);
+
+    if ((int) kv_all_.size() < cfg_.world) {
+        kv_all_.resize((size_t) cfg_.world);
+    }
+    if ((int) slot_verify_carry_.size() < cfg_.world) {
+        slot_verify_carry_.resize((size_t) cfg_.world);
+    }
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        auto & ka = kv_all_[(size_t) r];
+        if (!ka.allocated) {
+            ka.context_len   = context_len;
+            ka.max_bucket    = max_bucket;
+            ka.total_slots   = pool_slots;
+            ka.has_trash_row = use_trash;
+            const std::vector<uint8_t> init_swa_scale(swa_rows_a * 16u, 127u);
+
+            for (int l = 0; l < DSV41_LAYERS; ++l) {
+                const dsv41_layer_spec spec = dsv41_describe_layer(l);
+                auto &                 e    = ka.layers[l];
+                e.owns_swa                  = true;
+                e.swa                       = rt_.alloc(r, swa_rows_a * 512u);
+                e.swa_scale                 = rt_.alloc(r, swa_rows_a * 16u);
+                if (!e.swa.ptr || !e.swa_scale.ptr) return false;
+                if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+                    std::memset(e.swa_scale.ptr, 127, swa_rows_a * 16u);
+                } else {
+                    rt_.memcpy_h2d(r, e.swa_scale.ptr, init_swa_scale.data(), init_swa_scale.size());
+                }
+                if (spec.mode == dsv41_layer_mode::FULL || spec.mode == dsv41_layer_mode::PUBLISH) {
+                    const size_t cap       = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
+                    const size_t main_rows = (size_t) pool_slots * cap + (use_trash ? 1u : 0u);
+                    e.owns_main            = true;
+                    e.main                 = rt_.alloc(r, main_rows * 256u);
+                    e.main_scale           = rt_.alloc(r, main_rows * 32u);
+                    e.index                = rt_.alloc(r, main_rows * 64u);
+                    e.index_scale          = rt_.alloc(r, main_rows * 4u);
+                    if (!e.main.ptr || !e.main_scale.ptr || !e.index.ptr || !e.index_scale.ptr) return false;
+                    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+                        std::memset(e.index_scale.ptr, 127, main_rows * 4u);
+                    } else {
+                        std::vector<uint8_t> init_idx_scale(main_rows * 4u, 127u);
+                        rt_.memcpy_h2d(r, e.index_scale.ptr, init_idx_scale.data(), init_idx_scale.size());
+                    }
+                    if (spec.mode == dsv41_layer_mode::FULL && use_trash) {
+                        const size_t cp_bytes = (size_t) DSV41_MAX_SLOTS * DSV41_CARRY_ROW_BYTES;
+                        e.carry_pool          = rt_.alloc(r, cp_bytes);
+                        if (!e.carry_pool.ptr) return false;
+                        if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+                            std::memset(e.carry_pool.ptr, 0, cp_bytes);
+                        } else {
+                            std::vector<uint8_t> z(cp_bytes, 0u);
+                            rt_.memcpy_h2d(r, e.carry_pool.ptr, z.data(), z.size());
+                        }
+                    }
+                } else if (spec.mode == dsv41_layer_mode::REINDEX && spec.kv_source >= 0) {
+                    const auto & src = ka.layers[spec.kv_source];
+                    e.owns_main      = false;
+                    e.main           = src.main;
+                    e.main_scale     = src.main_scale;
+                    e.index          = src.index;
+                    e.index_scale    = src.index_scale;
+                } else if ((spec.mode == dsv41_layer_mode::REUSE_R2 || spec.mode == dsv41_layer_mode::REUSE_R1) && spec.kv_source >= 0) {
+                    const auto & src = ka.layers[spec.kv_source];
+                    e.owns_main      = false;
+                    e.main           = src.main;
+                    e.main_scale     = src.main_scale;
+                    e.index          = src.index;
+                    e.index_scale    = src.index_scale;
+                }
+            }
+            if (use_trash) {
+                for (int sl = 0; sl < DSV41_MAX_SLOTS; ++sl) {
+                    for (int fi = 0; fi < 3; ++fi) {
+                        if (!slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi].ptr) {
+                            slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi] =
+                                rt_.alloc(r, (size_t) DSV41_SLOT_CARRY_CAP * DSV41_CARRY_ROW_BYTES);
+                            if (!slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi].ptr) return false;
+                        }
+                    }
+                }
+            }
+            ka.allocated = true;
+        }
+
+        if ((int) kv_pools_[(size_t) r].size() < n_slots) {
+            kv_pools_[(size_t) r].resize((size_t) n_slots);
+        }
+        for (int sl = 0; sl < n_slots; ++sl) {
+            auto & kp = kv_pools_[(size_t) r][(size_t) sl];
+            if (kp.allocated) {
+                continue;
+            }
+            kp.context_len   = context_len;
+            kp.max_bucket    = max_bucket;
+            kp.total_slots   = 1;
+            kp.has_trash_row = false;
+            for (int l = 0; l < DSV41_LAYERS; ++l) {
+                const dsv41_layer_spec spec = dsv41_describe_layer(l);
+                const auto &           all  = ka.layers[l];
+                auto &                 e    = kp.layers[l];
+                e.owns_swa                  = false;
+                e.owns_main                 = false;
+                e.swa       = { r, static_cast<uint8_t *>(all.swa.ptr) + (size_t) sl * swa_b1, swa_b1 };
+                e.swa_scale = { r, static_cast<uint8_t *>(all.swa_scale.ptr) + (size_t) sl * swa_sb1, swa_sb1 };
+                if (spec.ratio == 2 && spec.mode == dsv41_layer_mode::FULL) {
+                    e.carry = rt_.alloc(r, carry_b);
+                    if (!e.carry.ptr) return false;
+                }
+                if (all.main.ptr) {
+                    const size_t cap = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
+                    e.main       = { r, static_cast<uint8_t *>(all.main.ptr) + (size_t) sl * cap * 256u, cap * 256u };
+                    e.main_scale = { r, static_cast<uint8_t *>(all.main_scale.ptr) + (size_t) sl * cap * 32u, cap * 32u };
+                }
+                if (all.index.ptr) {
+                    const size_t cap = (size_t) dsv41_kv_pool_capacity(context_len, max_bucket, spec.ratio);
+                    e.index       = { r, static_cast<uint8_t *>(all.index.ptr) + (size_t) sl * cap * 64u, cap * 64u };
+                    e.index_scale = { r, static_cast<uint8_t *>(all.index_scale.ptr) + (size_t) sl * cap * 4u, cap * 4u };
+                }
+            }
+            kp.allocated = true;
+        }
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::batched_attn_ready(int bucket_idx) const {
+    if (!ready_ || bucket_idx < 0 || bucket_idx > 3 || resolved_.empty()) return false;
+    if (kv_all_.empty() || !kv_all_[0].allocated || !kv_all_[0].has_trash_row ||
+        kv_all_[0].total_slots != DSV41_MAX_SLOTS) {
+        return false;
+    }
+    if (!resolved_[0].moe_bucket[bucket_idx]) return false;
+    for (int l = 0; l < DSV41_LAYERS; ++l) {
+        if (!resolved_[0].attn_batched_bucket[bucket_idx][l]) return false;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::batched_attn_carry_ready(int bucket_idx) const {
+    if (!ready_ || bucket_idx < 0 || bucket_idx > 3 || resolved_.empty()) return false;
+    if (kv_all_.empty() || !kv_all_[0].allocated || !kv_all_[0].has_trash_row ||
+        kv_all_[0].total_slots != DSV41_MAX_SLOTS || !kv_all_[0].layers[2].carry_pool.ptr) {
+        return false;
+    }
+    if (!resolved_[0].moe_bucket[bucket_idx]) return false;
+    if (!resolved_[0].attn_batched_carry_full[bucket_idx]) return false;
+    for (int l = 0; l < DSV41_LAYERS; ++l) {
+        if (dsv41_describe_layer(l).mode == dsv41_layer_mode::FULL) continue;
+        if (!resolved_[0].attn_batched_bucket[bucket_idx][l]) return false;
+    }
+    return true;
+}
+
+int dsv41_rank_engine::max_batched_bucket_rows(bool need_tails, bool require_carry) const {
+    for (int bi = 3; bi >= 0; --bi) {
+        const bool ok = require_carry ? batched_attn_carry_ready(bi) : (batched_attn_ready(bi) || batched_attn_carry_ready(bi));
+        if (!ok) continue;
+        const int rows = DSV41_BUCKET_ROWS[bi];
+        if (need_tails && !resolve_bucket_lm_head(0, rows)) continue;
+        return rows;
+    }
+    return 32;
+}
+
+bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspark, bool use_carry_pool) {
+    if (use_carry_pool ? !batched_attn_carry_ready(bucket_idx) : !batched_attn_ready(bucket_idx)) return false;
+    const int    rows       = DSV41_BUCKET_ROWS[bucket_idx];
+    const size_t full_elems = (size_t) rows * (size_t) cfg_.hidden;
+    const size_t full_bytes = full_elems * sizeof(uint16_t);
+    const size_t res_bytes  = (size_t) DSV41_HC_STREAMS * full_bytes;
+    const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+    const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+    const size_t i32_bytes  = (size_t) rows * sizeof(int32_t);
+    const size_t rot_bytes  = (size_t) rows * 64u * sizeof(float);
+
+    ensure_buffers_for_bank(DSV41_SHARED_BANK, std::max(rows, max_loaded_bucket_rows(0)));
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (ar_host_buf_[(size_t) r].size() < full_elems) {
+            ar_host_buf_[(size_t) r].assign(full_elems, 0);
+        }
+        auto &       plan     = batched_plans_[(size_t) r][(size_t) bucket_idx];
+        plan.bucket_rows      = rows;
+        plan.uses_carry_pool  = use_carry_pool;
+        plan.layers.assign(DSV41_LAYERS, {});
+        plan.tails.clear();
+        auto &       b    = bufs_[DSV41_SHARED_BANK][(size_t) r];
+        auto &       ka_p = kv_all_[(size_t) r];
+        const auto * rw   = (r < (int) weights_.size() && weights_[(size_t) r].loaded) ? &weights_[(size_t) r] : nullptr;
+
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            auto &                   slot  = plan.layers[l];
+            const dsv41_layer_spec   lspec = dsv41_describe_layer(l);
+            const bool               is_cf = use_carry_pool && (lspec.mode == dsv41_layer_mode::FULL);
+            const mc_kernel_handle * ka    = is_cf ? resolve_bucket_attn_batched_carry(r, rows)
+                                                   : resolve_bucket_attn_batched(r, rows, l);
+            const mc_kernel_handle * km    = resolve_bucket_moe(r, rows);
+            const auto &             mr    = b.meta_r[(size_t) std::clamp(lspec.ratio, 0, 2)];
+            if (!ka || !km) return false;
+
+            std::map<std::string, mc_io_tensor> in_a = {
+                { "residual",       { b.residual.ptr, res_bytes } },
+                { "incoming_pre",   { b.mhc_pre_a.ptr, pre_bytes } },
+                { "prev_branch",    { b.ar_recv.ptr, full_bytes } },
+                { "prev_post",      { b.mhc_post_a.ptr, pre_bytes } },
+                { "prev_comb",      { b.mhc_comb_a.ptr, comb_bytes } },
+                { "positions",      { mr.positions.ptr, i32_bytes } },
+                { "cos",            { mr.cos.ptr, rot_bytes } },
+                { "sin",            { mr.sin.ptr, rot_bytes } },
+                { "swa_base",       { mr.swa_base.ptr, i32_bytes } },
+                { "swa_write_dest", { mr.swa_write_dest.ptr, i32_bytes } },
+                { "swa",            { ka_p.layers[l].swa.ptr, ka_p.layers[l].swa.bytes } },
+                { "swa_scale",      { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes } },
+            };
+            if (ka_p.layers[l].main.ptr) {
+                in_a["main"]            = { ka_p.layers[l].main.ptr, ka_p.layers[l].main.bytes };
+                in_a["main_scale"]      = { ka_p.layers[l].main_scale.ptr, ka_p.layers[l].main_scale.bytes };
+                in_a["main_base"]       = { mr.main_base.ptr, i32_bytes };
+                in_a["valid_lengths"]   = { mr.valid_lengths.ptr, i32_bytes };
+                in_a["pair_a_idx"]      = { mr.pair_a_idx.ptr, i32_bytes };
+                in_a["pair_b_idx"]      = { mr.pair_b_idx.ptr, i32_bytes };
+                in_a["main_write_dest"] = { mr.main_write_dest.ptr, i32_bytes };
+                in_a["ccos"]            = { mr.ccos.ptr, rot_bytes };
+                in_a["csin"]            = { mr.csin.ptr, rot_bytes };
+                in_a["selected"]        = { b.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                in_a["blocks"]          = { b.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+                in_a["block_counts"]    = { mr.block_counts.ptr, i32_bytes };
+            }
+            if (ka_p.layers[l].index.ptr) {
+                in_a["index"]       = { ka_p.layers[l].index.ptr, ka_p.layers[l].index.bytes };
+                in_a["index_scale"] = { ka_p.layers[l].index_scale.ptr, ka_p.layers[l].index_scale.bytes };
+            }
+            const int fi = (l == 2) ? 0 : (l == 8 ? 1 : (l == 14 ? 2 : -1));
+            if (is_cf && fi >= 0 && ka_p.layers[l].carry_pool.ptr && b.verify_carry[(size_t) fi].ptr) {
+                in_a["carry_pool"]   = { ka_p.layers[l].carry_pool.ptr, ka_p.layers[l].carry_pool.bytes };
+                in_a["verify_carry"] = { b.verify_carry[(size_t) fi].ptr, (size_t) rows * DSV41_CARRY_ROW_BYTES };
+            }
+            if (rw) {
+                for (const auto & [wn, wb] : rw->attn[l]) {
+                    if (wb.ptr) in_a[wn] = { wb.ptr, wb.bytes };
+                }
+            }
+            std::map<std::string, mc_io_tensor> out_a = {
+                { "residual_out", { b.residual_alt.ptr, res_bytes } },
+                { "next_pre",     { b.mhc_pre_b.ptr, pre_bytes } },
+                { "partial",      { b.attn_full.ptr, full_bytes } },
+                { "post",         { b.mhc_post_b.ptr, pre_bytes } },
+                { "comb",         { b.mhc_comb_b.ptr, comb_bytes } },
+                { "swa",          { ka_p.layers[l].swa.ptr, ka_p.layers[l].swa.bytes } },
+                { "swa_scale",    { ka_p.layers[l].swa_scale.ptr, ka_p.layers[l].swa_scale.bytes } },
+            };
+            if (ka_p.layers[l].main.ptr) {
+                out_a["main"]       = { ka_p.layers[l].main.ptr, ka_p.layers[l].main.bytes };
+                out_a["main_scale"] = { ka_p.layers[l].main_scale.ptr, ka_p.layers[l].main_scale.bytes };
+                out_a["selected"]   = { b.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                out_a["blocks"]     = { b.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+            }
+            if (ka_p.layers[l].index.ptr) {
+                out_a["index"]       = { ka_p.layers[l].index.ptr, ka_p.layers[l].index.bytes };
+                out_a["index_scale"] = { ka_p.layers[l].index_scale.ptr, ka_p.layers[l].index_scale.bytes };
+            }
+            if (is_cf && fi >= 0 && b.verify_carry[(size_t) fi].ptr) {
+                out_a["verify_carry"] = { b.verify_carry[(size_t) fi].ptr, (size_t) rows * DSV41_CARRY_ROW_BYTES };
+            }
+            if (!dsv41_bind_named_io(*ka, in_a, out_a, slot.attn, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    std::fprintf(stderr, "[dsv41] ERROR: build_batched_exec_plan attn bind failed rank=%d layer=%d T=%d\n",
+                                 r, l, rows);
+                    std::fflush(stderr);
+                    return false;
+                }
+                slot.attn.handle  = ka;
+                slot.attn.group   = 0;
+                slot.attn.inputs  = { { b.residual.ptr, res_bytes } };
+                slot.attn.outputs = { { b.attn_full.ptr, full_bytes } };
+            }
+
+            std::map<std::string, mc_io_tensor> in_m = {
+                { "residual",     { b.residual_alt.ptr, res_bytes } },
+                { "incoming_pre", { b.mhc_pre_b.ptr, pre_bytes } },
+                { "prev_branch",  { b.attn_full.ptr, full_bytes } },
+                { "prev_post",    { b.mhc_post_b.ptr, pre_bytes } },
+                { "prev_comb",    { b.mhc_comb_b.ptr, comb_bytes } },
+                { "valid",        { b.valid_mask.ptr, (size_t) rows } },
+                { "tmp_x",        { b.tmp_x.ptr, full_bytes } },
+            };
+            if (rw) {
+                for (const auto & [wn, wb] : rw->moe[l]) {
+                    if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+                }
+            }
+            const std::map<std::string, mc_io_tensor> out_m = {
+                { "residual_out", { b.residual.ptr, res_bytes } },
+                { "next_pre",     { b.mhc_pre_a.ptr, pre_bytes } },
+                { "partial",      { b.moe_partial.ptr, full_bytes } },
+                { "post",         { b.mhc_post_a.ptr, pre_bytes } },
+                { "comb",         { b.mhc_comb_a.ptr, comb_bytes } },
+                { "tmp_x",        { b.tmp_x.ptr, full_bytes } },
+            };
+            if (!dsv41_bind_named_io(*km, in_m, out_m, slot.moe, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    std::fprintf(stderr, "[dsv41] ERROR: build_batched_exec_plan moe bind failed rank=%d layer=%d T=%d\n",
+                                 r, l, rows);
+                    std::fflush(stderr);
+                    return false;
+                }
+                slot.moe.handle  = km;
+                slot.moe.group   = 0;
+                slot.moe.inputs  = { { b.attn_full.ptr, full_bytes }, { b.residual_alt.ptr, res_bytes } };
+                slot.moe.outputs = { { b.moe_partial.ptr, full_bytes } };
+            }
+            slot.ar_send  = b.moe_partial.ptr;
+            slot.ar_recv  = b.ar_recv.ptr;
+            slot.ar_count = full_elems;
+            if (enable_dspark && l >= 37 && l <= 39) {
+                slot.tap_src   = b.residual_alt.ptr;
+                slot.tap_dst   = static_cast<uint8_t *>(b.dspark_taps.ptr) + (size_t) (l - 37) * res_bytes;
+                slot.tap_bytes = res_bytes;
+            }
+        }
+
+        const mc_kernel_handle * lm = resolve_bucket_lm_head(r, rows);
+        if (!lm) lm = resolved_[r].lm_head_fused;
+        if (lm) {
+            std::map<std::string, mc_io_tensor> in_lm = {
+                { "residual",     { b.residual.ptr, res_bytes } },
+                { "incoming_pre", { b.mhc_pre_a.ptr, pre_bytes } },
+                { "prev_branch",  { b.ar_recv.ptr, full_bytes } },
+                { "prev_post",    { b.mhc_post_a.ptr, pre_bytes } },
+                { "prev_comb",    { b.mhc_comb_a.ptr, comb_bytes } },
+            };
+            if (rw) {
+                for (const auto & [wn, wb] : rw->lm_head) {
+                    if (wb.ptr) in_lm[wn] = { wb.ptr, wb.bytes };
+                }
+            }
+            const std::map<std::string, mc_io_tensor> out_lm = {
+                { "local_argmax",  { b.lm_argmax.ptr, (size_t) rows * 4u * sizeof(int32_t) } },
+                { "local_max_val", { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) } },
+            };
+            dsv41_kernel_call tc_lm;
+            if (!dsv41_bind_named_io(*lm, in_lm, out_lm, tc_lm, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) return false;
+                tc_lm.handle  = lm;
+                tc_lm.group   = 0;
+                tc_lm.inputs  = { { b.residual.ptr, res_bytes } };
+                tc_lm.outputs = {
+                    { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) },
+                    { b.lm_argmax.ptr,  (size_t) rows * 4u * sizeof(int32_t) },
+                };
+            }
+            plan.tails.push_back(std::move(tc_lm));
+        }
+        if (enable_dspark) {
+            const mc_kernel_handle * mp = resolve_bucket_dspark_main_proj(r, rows);
+            if (!mp) mp = resolved_[r].dspark_seed;
+            if (mp) {
+                uint8_t * taps_base = static_cast<uint8_t *>(b.dspark_taps.ptr);
+                std::map<std::string, mc_io_tensor> in_mp = {
+                    { "tap0", { taps_base,                 res_bytes } },
+                    { "tap1", { taps_base + res_bytes,     res_bytes } },
+                    { "tap2", { taps_base + 2 * res_bytes, res_bytes } },
+                };
+                if (rw) {
+                    for (const auto & [wn, wb] : rw->dspark_proj) {
+                        if (wb.ptr) in_mp[wn] = { wb.ptr, wb.bytes };
+                    }
+                }
+                const std::map<std::string, mc_io_tensor> out_mp = {
+                    { "out_main_x", { b.dspark_seed.ptr, full_bytes } },
+                };
+                dsv41_kernel_call tc_mp;
+                if (!dsv41_bind_named_io(*mp, in_mp, out_mp, tc_mp, 0)) {
+                    if (rt_.kind() == mc_backend_kind::AXCL) return false;
+                    tc_mp.handle  = mp;
+                    tc_mp.group   = 0;
+                    tc_mp.inputs  = {
+                        { taps_base,                 res_bytes },
+                        { taps_base + res_bytes,     res_bytes },
+                        { taps_base + 2 * res_bytes, res_bytes },
+                    };
+                    tc_mp.outputs = { { b.dspark_seed.ptr, full_bytes } };
+                }
+                plan.tails.push_back(std::move(tc_mp));
+            }
+        }
+        plan.ready = true;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::prepare_batched_step_state(const std::vector<dsv41_batched_seq_item> & items,
+                                                   int                                         bucket_rows,
+                                                   int                                         context_len,
+                                                   multichip_scheduler *                       sched,
+                                                   bool                                        use_carry_pool) {
+    if (!ready_ || bucket_rows <= 0) return false;
+    ensure_buffers_for_bank(DSV41_SHARED_BANK, std::max(bucket_rows, max_loaded_bucket_rows(0)));
+
+    const int kv_max_b = (!kv_all_.empty() && kv_all_[0].max_bucket > 0) ? kv_all_[0].max_bucket : 32;
+    const dsv41_batched_attn_meta meta =
+        dsv41_build_batched_attn_meta(items, bucket_rows, context_len, kv_max_b, use_carry_pool);
+
+    int max_p = context_len + bucket_rows + 64;
+    for (int32_t p : meta.positions) {
+        if (p + 16 > max_p) max_p = p + 16;
+    }
+    ensure_rope_tables(max_p);
+
+    std::vector<uint16_t> l00_branch((size_t) bucket_rows * (size_t) cfg_.hidden, 0);
+    std::vector<float>    l00_post((size_t) bucket_rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_pre((size_t) bucket_rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_comb((size_t) bucket_rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+    for (int t = 0; t < bucket_rows; ++t) {
+        l00_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
+        for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
+            l00_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+        }
+    }
+
+    std::array<std::vector<float>, 3> hcos, hsin, hccos, hcsin;
+    for (int ratio = 0; ratio <= 2; ++ratio) {
+        hcos[(size_t) ratio].resize((size_t) bucket_rows * 32u);
+        hsin[(size_t) ratio].resize((size_t) bucket_rows * 32u);
+        for (int t = 0; t < bucket_rows; ++t) {
+            const int p = std::clamp(meta.positions[(size_t) t], 0, rope_max_pos_ - 1);
+            std::memcpy(hcos[(size_t) ratio].data() + (size_t) t * 32u,
+                        rope_cos_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
+            std::memcpy(hsin[(size_t) ratio].data() + (size_t) t * 32u,
+                        rope_sin_tbl_[(size_t) ratio].data() + (size_t) p * 32u, 32u * sizeof(float));
+        }
+        if (ratio > 0) {
+            const auto & rm = meta.ratio_meta[(size_t) ratio];
+            hccos[(size_t) ratio].resize((size_t) rm.n_pairs * 32u);
+            hcsin[(size_t) ratio].resize((size_t) rm.n_pairs * 32u);
+            for (int m = 0; m < rm.n_pairs; ++m) {
+                const int cp = std::clamp(rm.pair_rope_pos[(size_t) m], 0, rope_max_pos_ - 1);
+                std::memcpy(hccos[(size_t) ratio].data() + (size_t) m * 32u,
+                            rope_cos_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
+                std::memcpy(hcsin[(size_t) ratio].data() + (size_t) m * 32u,
+                            rope_sin_tbl_[(size_t) ratio].data() + (size_t) cp * 32u, 32u * sizeof(float));
+            }
+        }
+    }
+
+    std::atomic<bool> ok{ true };
+    auto upload_rank = [&](int r) {
+        rt_.bind_thread(r);
+        auto & b = bufs_[DSV41_SHARED_BANK][(size_t) r];
+        if (!rt_.memcpy_h2d(r, b.ar_recv.ptr,    l00_branch.data(),      l00_branch.size() * sizeof(uint16_t), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_post_a.ptr, l00_post.data(),        l00_post.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_pre_a.ptr,  l00_pre.data(),         l00_pre.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.mhc_comb_a.ptr, l00_comb.data(),        l00_comb.size() * sizeof(float), false) ||
+            !rt_.memcpy_h2d(r, b.valid_mask.ptr, meta.valid_mask.data(), meta.valid_mask.size(), false)) {
+            ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        for (int ratio = 0; ratio <= 2; ++ratio) {
+            auto & m = b.meta_r[(size_t) ratio];
+            if (!rt_.memcpy_h2d(r, m.positions.ptr,      meta.positions.data(),      meta.positions.size() * sizeof(int32_t), false) ||
+                !rt_.memcpy_h2d(r, m.swa_base.ptr,       meta.swa_base.data(),       meta.swa_base.size() * sizeof(int32_t), false) ||
+                !rt_.memcpy_h2d(r, m.swa_write_dest.ptr, meta.swa_write_dest.data(), meta.swa_write_dest.size() * sizeof(int32_t), false) ||
+                !rt_.memcpy_h2d(r, m.cos.ptr,            hcos[(size_t) ratio].data(), hcos[(size_t) ratio].size() * sizeof(float), false) ||
+                !rt_.memcpy_h2d(r, m.sin.ptr,            hsin[(size_t) ratio].data(), hsin[(size_t) ratio].size() * sizeof(float), false)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (ratio > 0) {
+                const auto & rm = meta.ratio_meta[(size_t) ratio];
+                if (!rt_.memcpy_h2d(r, m.main_base.ptr,       rm.main_base.data(),       rm.main_base.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.valid_lengths.ptr,   rm.valid_lengths.data(),   rm.valid_lengths.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.block_counts.ptr,    rm.block_counts.data(),    rm.block_counts.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.pair_a_idx.ptr,      rm.pair_a_idx.data(),      rm.pair_a_idx.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.pair_b_idx.ptr,      rm.pair_b_idx.data(),      rm.pair_b_idx.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.main_write_dest.ptr, rm.main_write_dest.data(), rm.main_write_dest.size() * sizeof(int32_t), false) ||
+                    !rt_.memcpy_h2d(r, m.ccos.ptr,            hccos[(size_t) ratio].data(), hccos[(size_t) ratio].size() * sizeof(float), false) ||
+                    !rt_.memcpy_h2d(r, m.csin.ptr,            hcsin[(size_t) ratio].data(), hcsin[(size_t) ratio].size() * sizeof(float), false)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    };
+    if (sched && cfg_.world > 1) {
+        sched->run_ranks(upload_rank);
+    } else {
+        for (int r = 0; r < cfg_.world; ++r) upload_rank(r);
+    }
+    return ok.load(std::memory_order_acquire);
+}
+
+void dsv41_rank_engine::reset_slot_carry(int slot_id) {
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    slot_carry_state_[(size_t) sl] = {};
+}
+
+bool dsv41_rank_engine::commit_carry_for_slot(int slot_id, int next_pos, multichip_scheduler * sched) {
+    if (!ready_ || kv_all_.empty() || !kv_all_[0].layers[2].carry_pool.ptr || slot_verify_carry_.empty()) {
+        return false;
+    }
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    if ((next_pos & 1) == 0) {
+        return true;  // even start_pos needs no carry row
+    }
+    auto &    st  = slot_carry_state_[(size_t) sl];
+    const int pos = next_pos - 1;
+    if (!st.valid || st.committed_pos == pos) {
+        return st.valid;
+    }
+    const int off = pos - st.base_pos;
+    if (off < 0 || off >= st.n_rows) {
+        return false;
+    }
+    std::atomic<bool> ok{ true };
+    auto copy_rank = [&](int r) {
+        rt_.bind_thread(r);
+        for (int fi = 0; fi < 3; ++fi) {
+            const int l   = DSV41_FULL_LAYERS[fi];
+            uint8_t * dst = static_cast<uint8_t *>(kv_all_[(size_t) r].layers[l].carry_pool.ptr) + (size_t) sl * DSV41_CARRY_ROW_BYTES;
+            const uint8_t * src = static_cast<const uint8_t *>(slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi].ptr) +
+                                  (size_t) off * DSV41_CARRY_ROW_BYTES;
+            if (!rt_.memcpy_d2d(r, dst, src, DSV41_CARRY_ROW_BYTES, false)) {
+                ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+    if (sched && cfg_.world > 1) {
+        sched->run_ranks(copy_rank);
+    } else {
+        for (int r = 0; r < cfg_.world; ++r) copy_rank(r);
+    }
+    if (ok.load(std::memory_order_acquire)) {
+        st.committed_pos = pos;
+        return true;
+    }
+    return false;
+}
+
+bool dsv41_rank_engine::stage_verify_carry_for_items(const std::vector<dsv41_batched_seq_item> & items,
+                                                     multichip_scheduler &                       sched) {
+    if (!ready_ || items.empty() || slot_verify_carry_.empty()) return false;
+    std::atomic<bool> ok{ true };
+    sched.run_ranks([&](int r) {
+        rt_.bind_thread(r);
+        auto & b = bufs_[DSV41_SHARED_BANK][(size_t) r];
+        for (const auto & it : items) {
+            const int sl = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+            if (it.active_rows <= 0) continue;
+            const bool last_only = (it.active_rows > DSV41_SLOT_CARRY_CAP);
+            const int  src_row   = last_only ? (it.dst_row_off + it.active_rows - 1) : it.dst_row_off;
+            const int  n_copy    = last_only ? 1 : it.active_rows;
+            for (int fi = 0; fi < 3; ++fi) {
+                const uint8_t * src = static_cast<const uint8_t *>(b.verify_carry[(size_t) fi].ptr) +
+                                      (size_t) src_row * DSV41_CARRY_ROW_BYTES;
+                uint8_t * dst = static_cast<uint8_t *>(slot_verify_carry_[(size_t) r][(size_t) sl][(size_t) fi].ptr);
+                if (!rt_.memcpy_d2d(r, dst, src, (size_t) n_copy * DSV41_CARRY_ROW_BYTES, false)) {
+                    ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+    });
+    if (!ok.load(std::memory_order_acquire)) return false;
+    for (const auto & it : items) {
+        const int sl = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+        if (it.active_rows <= 0) continue;
+        const bool last_only             = (it.active_rows > DSV41_SLOT_CARRY_CAP);
+        slot_carry_state_[(size_t) sl]   = {
+            last_only ? (it.start_pos + it.active_rows - 1) : it.start_pos,
+            last_only ? 1 : it.active_rows,
+            -1,
+            true,
+        };
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batched_seq_item> & items,
+                                                  int                                         bucket_idx,
+                                                  comm_group &                                comm,
+                                                  multichip_scheduler &                       sched,
+                                                  bool                                        in_graph_comm,
+                                                  bool                                        run_tails,
+                                                  bool                                        use_carry_pool) {
+    const bool ready_ok = use_carry_pool ? batched_attn_carry_ready(bucket_idx) : batched_attn_ready(bucket_idx);
+    if (!ready_ok || items.empty()) return false;
+    if (!batched_plans_[0][(size_t) bucket_idx].ready ||
+        batched_plans_[0][(size_t) bucket_idx].uses_carry_pool != use_carry_pool) {
+        if (!build_batched_exec_plan(bucket_idx, /*enable_dspark=*/true, use_carry_pool)) {
+            return false;
+        }
+    }
+
+    // Precompute any transactional odd-start carry commits (0 extra host syncs: queued inline on the step stream!).
+    struct carry_commit_op {
+        int slot_id = 0;
+        int src_off = 0;
+        int pos     = 0;
+    };
+    std::vector<carry_commit_op> pre_commits;
+    if (use_carry_pool && !slot_verify_carry_.empty()) {
+        for (const auto & it : items) {
+            if ((it.start_pos & 1) == 0) continue;
+            const int sl  = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+            const auto & st = slot_carry_state_[(size_t) sl];
+            const int pos = it.start_pos - 1;
+            if (st.valid && st.committed_pos != pos) {
+                const int off = pos - st.base_pos;
+                if (off >= 0 && off < st.n_rows) {
+                    pre_commits.push_back({ sl, off, pos });
+                }
+            }
+        }
+    }
+
+    const auto        t0 = std::chrono::steady_clock::now();
+    std::atomic<bool> all_ok{ true };
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        comm.reset_step_counters(rank);
+        const auto & plan = batched_plans_[(size_t) rank][(size_t) bucket_idx];
+        uint16_t *   ar_h = ar_host_buf_[(size_t) rank].data();
+
+        // 1. Inline async D2D transactional carry_pool commits for any odd-start slots (strictly before L02).
+        for (const auto & cc : pre_commits) {
+            for (int fi = 0; fi < 3; ++fi) {
+                const int l = DSV41_FULL_LAYERS[fi];
+                uint8_t * dst = static_cast<uint8_t *>(kv_all_[(size_t) rank].layers[l].carry_pool.ptr) +
+                                (size_t) cc.slot_id * DSV41_CARRY_ROW_BYTES;
+                const uint8_t * src = static_cast<const uint8_t *>(slot_verify_carry_[(size_t) rank][(size_t) cc.slot_id][(size_t) fi].ptr) +
+                                      (size_t) cc.src_off * DSV41_CARRY_ROW_BYTES;
+                if (!rt_.memcpy_d2d(rank, dst, src, DSV41_CARRY_ROW_BYTES, cfg_.async_stream)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+
+        for (size_t l = 0; l < plan.layers.size(); ++l) {
+            const auto & slot = plan.layers[l];
+            if (!rt_.execute_raw(*slot.attn.handle, slot.attn.group,
+                                 slot.attn.inputs.data(), slot.attn.inputs.size(),
+                                 slot.attn.outputs.data(), slot.attn.outputs.size(), cfg_.async_stream)) {
+                std::fprintf(stderr, "[dsv41] ERROR: batched attn execute_raw failed rank=%d layer=%zu T=%d carry=%d\n",
+                             rank, l, plan.bucket_rows, use_carry_pool ? 1 : 0);
+                std::fflush(stderr);
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (run_tails && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
+                if (!rt_.memcpy_d2d(rank, slot.tap_dst, slot.tap_src, slot.tap_bytes, cfg_.async_stream)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (!rt_.execute_raw(*slot.moe.handle, slot.moe.group,
+                                 slot.moe.inputs.data(), slot.moe.inputs.size(),
+                                 slot.moe.outputs.data(), slot.moe.outputs.size(), cfg_.async_stream)) {
+                std::fprintf(stderr, "[dsv41] ERROR: batched moe execute_raw failed rank=%d layer=%zu T=%d\n",
+                             rank, l, plan.bucket_rows);
+                std::fflush(stderr);
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (!in_graph_comm && comm.world() > 1 && slot.ar_count > 0 && slot.ar_send && slot.ar_recv) {
+                if (rt_.kind() == mc_backend_kind::AXCL &&
+                    rt_.ccl_allreduce_bf16(rank, slot.ar_send, slot.ar_recv, slot.ar_count, /*on_comm_stream=*/false)) {
+                } else {
+                    const size_t nbytes = slot.ar_count * sizeof(uint16_t);
+                    rt_.sync(rank);
+                    rt_.memcpy_d2h(rank, ar_h, slot.ar_send, nbytes, false);
+                    comm.all_reduce_sum_bf16(rank, ar_h, slot.ar_count);
+                    rt_.memcpy_h2d(rank, slot.ar_recv, ar_h, nbytes, false);
+                }
+            }
+        }
+        if (run_tails) {
+            for (const auto & tk : plan.tails) {
+                if (tk.handle) {
+                    if (!rt_.execute_raw(*tk.handle, tk.group,
+                                         tk.inputs.data(), tk.inputs.size(),
+                                         tk.outputs.data(), tk.outputs.size(), cfg_.async_stream)) {
+                        std::fprintf(stderr, "[dsv41] ERROR: batched tail execute_raw failed rank=%d role='%s' T=%d\n",
+                                     rank, tk.handle->role.c_str(), plan.bucket_rows);
+                        std::fflush(stderr);
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Inline async D2D staging of verify_carry -> per-slot staging buffers (0 host PCIe round-trips!).
+        if (use_carry_pool && !slot_verify_carry_.empty()) {
+            const auto & b = bufs_[DSV41_SHARED_BANK][(size_t) rank];
+            for (const auto & it : items) {
+                if (it.active_rows <= 0) continue;
+                const int  sl        = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+                const bool last_only = (it.active_rows > DSV41_SLOT_CARRY_CAP);
+                const int  src_row   = last_only ? (it.dst_row_off + it.active_rows - 1) : it.dst_row_off;
+                const int  n_copy    = last_only ? 1 : it.active_rows;
+                for (int fi = 0; fi < 3; ++fi) {
+                    const uint8_t * src = static_cast<const uint8_t *>(b.verify_carry[(size_t) fi].ptr) +
+                                          (size_t) src_row * DSV41_CARRY_ROW_BYTES;
+                    uint8_t * dst = static_cast<uint8_t *>(slot_verify_carry_[(size_t) rank][(size_t) sl][(size_t) fi].ptr);
+                    if (!rt_.memcpy_d2d(rank, dst, src, (size_t) n_copy * DSV41_CARRY_ROW_BYTES, cfg_.async_stream)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+        rt_.sync(rank);
+    });
+    if (!all_ok.load(std::memory_order_acquire)) return false;
+
+    if (use_carry_pool) {
+        for (const auto & it : items) {
+            if (it.active_rows <= 0) continue;
+            const int  sl                  = std::clamp(it.slot_id, 0, DSV41_MAX_SLOTS - 1);
+            const bool last_only           = (it.active_rows > DSV41_SLOT_CARRY_CAP);
+            slot_carry_state_[(size_t) sl] = {
+                last_only ? (it.start_pos + it.active_rows - 1) : it.start_pos,
+                last_only ? 1 : it.active_rows,
+                -1,
+                true,
+            };
+        }
+    }
+    if (dsv41_profile_enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[dsv41-prof] batched40l n_seq=%zu T=%d carry=%d tails=%d %.2f ms\n",
+                     items.size(), DSV41_BUCKET_ROWS[bucket_idx], use_carry_pool ? 1 : 0, run_tails ? 1 : 0, ms);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::build_bucket_exec_plan(int bucket_idx, bool enable_dspark, int slot_id) {
+    if (!ready_ || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS) {
+        return false;
+    }
+    const int    rows       = DSV41_BUCKET_ROWS[bucket_idx];
+    const size_t full_elems = (size_t) rows * (size_t) cfg_.hidden;
+    const size_t full_bytes = full_elems * sizeof(uint16_t);
+    const size_t res_bytes  = (size_t) DSV41_HC_STREAMS * full_bytes;
+    const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+    const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+    const size_t i32_bytes  = (size_t) rows * sizeof(int32_t);
+    const size_t rot_bytes  = (size_t) rows * 64u * sizeof(float);
+    const bool   is_shared  = (slot_id == DSV41_SHARED_BANK);
+    const int    plan_bank  = is_shared ? DSV41_SHARED_BANK : std::clamp(slot_id, 0, std::max(0, max_kv_slots_ - 1));
+    ensure_buffers_for_bank(plan_bank, std::max(rows, max_loaded_bucket_rows(0)));
+    if (kv_pools_.empty() || kv_pools_[0].empty() || !kv_pools_[0][0].allocated) {
+        if (!init_persistent_kv_pool(4096, 32, max_kv_slots_)) return false;
+    }
+    const int eff_kv_slot = is_shared ? 0 : std::clamp(slot_id, 0, max_kv_slots_ - 1);
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (ar_host_buf_[r].size() < full_elems) {
+            ar_host_buf_[r].assign(full_elems, 0);
+        }
+        auto & plan      = slot_bucket_plans_[(size_t) plan_bank][(size_t) r][(size_t) bucket_idx];
+        plan.bucket_rows = rows;
+        plan.layers.assign(DSV41_LAYERS, {});
+        plan.tails.clear();
+        auto &       b   = bufs_[(size_t) plan_bank][(size_t) r];
+        auto &       kp  = kv_pools_[(size_t) r][(size_t) eff_kv_slot];
+        const auto * rw  = (r < (int) weights_.size() && weights_[(size_t) r].loaded) ? &weights_[(size_t) r] : nullptr;
+
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            auto & slot = plan.layers[l];
+            const mc_kernel_handle * ka = resolve_bucket_attn(r, rows, l);
+            if (!ka) ka = resolved_[r].attn_ver_dp4[l];
+            const mc_kernel_handle * km = resolve_bucket_moe(r, rows);
+            if (!km) km = find_kernel(r, dsv41_moe_role_for_rows(rows, false));
+            if (!km) km = find_kernel(r, "moe_ver4");
+
+            const dsv41_layer_spec lspec = dsv41_describe_layer(l);
+            const auto &           mr    = b.meta_r[(size_t) std::clamp(lspec.ratio, 0, 2)];
+            if (ka) {
+                std::map<std::string, mc_io_tensor> in_a = {
+                    { "residual",      { b.residual.ptr, res_bytes } },
+                    { "incoming_pre",  { b.mhc_pre_a.ptr, pre_bytes } },
+                    { "prev_branch",   { b.ar_recv.ptr, full_bytes } },
+                    { "prev_post",     { b.mhc_post_a.ptr, pre_bytes } },
+                    { "prev_comb",     { b.mhc_comb_a.ptr, comb_bytes } },
+                    { "positions",     { mr.positions.ptr, i32_bytes } },
+                    { "cos",           { mr.cos.ptr, rot_bytes } },
+                    { "sin",           { mr.sin.ptr, rot_bytes } },
+                    { "swa",           { kp.layers[l].swa.ptr, kp.layers[l].swa.bytes } },
+                    { "swa_scale",     { kp.layers[l].swa_scale.ptr, kp.layers[l].swa_scale.bytes } },
+                };
+                if (kp.layers[l].main.ptr) {
+                    in_a["main"]          = { kp.layers[l].main.ptr, kp.layers[l].main.bytes };
+                    in_a["main_scale"]    = { kp.layers[l].main_scale.ptr, kp.layers[l].main_scale.bytes };
+                    in_a["ccos"]          = { mr.ccos.ptr, rot_bytes };
+                    in_a["csin"]          = { mr.csin.ptr, rot_bytes };
+                    in_a["slots"]         = { mr.slots.ptr, mr.slots.bytes };
+                    in_a["ends"]          = { mr.ends.ptr, i32_bytes };
+                    in_a["valid_lengths"] = { mr.valid_lengths.ptr, i32_bytes };
+                    in_a["selected"]      = { b.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                    in_a["blocks"]        = { b.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+                    in_a["block_counts"]  = { mr.block_counts.ptr, i32_bytes };
+                }
+                if (kp.layers[l].carry.ptr) {
+                    in_a["carry"] = { kp.layers[l].carry.ptr, kp.layers[l].carry.bytes };
+                }
+                if (kp.layers[l].index.ptr) {
+                    in_a["index"]       = { kp.layers[l].index.ptr, kp.layers[l].index.bytes };
+                    in_a["index_scale"] = { kp.layers[l].index_scale.ptr, kp.layers[l].index_scale.bytes };
+                }
+                if (rw) {
+                    for (const auto & [wn, wb] : rw->attn[l]) {
+                        if (wb.ptr) in_a[wn] = { wb.ptr, wb.bytes };
+                    }
+                }
+                std::map<std::string, mc_io_tensor> out_a = {
+                    { "residual_out", { b.residual_alt.ptr, res_bytes } },
+                    { "next_pre",     { b.mhc_pre_b.ptr, pre_bytes } },
+                    { "partial",      { b.attn_full.ptr, full_bytes } },
+                    { "post",         { b.mhc_post_b.ptr, pre_bytes } },
+                    { "comb",         { b.mhc_comb_b.ptr, comb_bytes } },
+                    { "swa",          { kp.layers[l].swa.ptr, kp.layers[l].swa.bytes } },
+                    { "swa_scale",    { kp.layers[l].swa_scale.ptr, kp.layers[l].swa_scale.bytes } },
+                };
+                if (kp.layers[l].main.ptr) {
+                    out_a["main"]       = { kp.layers[l].main.ptr, kp.layers[l].main.bytes };
+                    out_a["main_scale"] = { kp.layers[l].main_scale.ptr, kp.layers[l].main_scale.bytes };
+                    out_a["selected"]   = { b.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                    out_a["blocks"]     = { b.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+                }
+                if (kp.layers[l].carry.ptr) {
+                    out_a["carry"] = { kp.layers[l].carry.ptr, kp.layers[l].carry.bytes };
+                }
+                if (kp.layers[l].index.ptr) {
+                    out_a["index"]       = { kp.layers[l].index.ptr, kp.layers[l].index.bytes };
+                    out_a["index_scale"] = { kp.layers[l].index_scale.ptr, kp.layers[l].index_scale.bytes };
+                }
+                if (!dsv41_bind_named_io(*ka, in_a, out_a, slot.attn, /*group=*/0)) {
+                    if (rt_.kind() == mc_backend_kind::AXCL) {
+                        std::fprintf(stderr, "[dsv41] ERROR: build_bucket_exec_plan attn bind failed rank=%d layer=%d T=%d\n",
+                                     r, l, rows);
+                        std::fflush(stderr);
+                        return false;
+                    }
+                    slot.attn.handle  = ka;
+                    slot.attn.group   = 0;
+                    slot.attn.inputs  = { { b.residual.ptr, res_bytes } };
+                    slot.attn.outputs = { { b.attn_full.ptr, full_bytes } };
+                }
+            }
+            if (km) {
+                std::map<std::string, mc_io_tensor> in_m = {
+                    { "residual",     { b.residual_alt.ptr, res_bytes } },
+                    { "incoming_pre", { b.mhc_pre_b.ptr, pre_bytes } },
+                    { "prev_branch",  { b.attn_full.ptr, full_bytes } },
+                    { "prev_post",    { b.mhc_post_b.ptr, pre_bytes } },
+                    { "prev_comb",    { b.mhc_comb_b.ptr, comb_bytes } },
+                    { "valid",        { b.valid_mask.ptr, (size_t) rows } },
+                    { "tmp_x",        { b.tmp_x.ptr, full_bytes } },
+                };
+                if (rw) {
+                    for (const auto & [wn, wb] : rw->moe[l]) {
+                        if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+                    }
+                }
+                const std::map<std::string, mc_io_tensor> out_m = {
+                    { "residual_out", { b.residual.ptr, res_bytes } },
+                    { "next_pre",     { b.mhc_pre_a.ptr, pre_bytes } },
+                    { "partial",      { b.moe_partial.ptr, full_bytes } },
+                    { "post",         { b.mhc_post_a.ptr, pre_bytes } },
+                    { "comb",         { b.mhc_comb_a.ptr, comb_bytes } },
+                    { "tmp_x",        { b.tmp_x.ptr, full_bytes } },
+                };
+                if (!dsv41_bind_named_io(*km, in_m, out_m, slot.moe, /*group=*/0)) {
+                    if (rt_.kind() == mc_backend_kind::AXCL) {
+                        std::fprintf(stderr, "[dsv41] ERROR: build_bucket_exec_plan moe bind failed rank=%d layer=%d T=%d\n",
+                                     r, l, rows);
+                        std::fflush(stderr);
+                        return false;
+                    }
+                    slot.moe.handle  = km;
+                    slot.moe.group   = 0;
+                    slot.moe.inputs  = { { b.attn_full.ptr, full_bytes }, { b.residual_alt.ptr, res_bytes } };
+                    slot.moe.outputs = { { b.moe_partial.ptr, full_bytes } };
+                }
+            }
+            slot.ar_send  = b.moe_partial.ptr;
+            slot.ar_recv  = b.ar_recv.ptr;
+            slot.ar_count = full_elems;
+
+            // Wave-2 DSpark taps capture post-attention 4-stream mHC residual (rows, 4, hidden) on layers 37..39.
+            if (enable_dspark && l >= 37 && l <= 39) {
+                slot.tap_src   = b.residual_alt.ptr;
+                slot.tap_dst   = static_cast<uint8_t *>(b.dspark_taps.ptr) + (size_t) (l - 37) * res_bytes;
+                slot.tap_bytes = res_bytes;
+            }
+        }
+
+        // Tail 0: Fused mHC LM-Head (on-chip per-core Top-1: local_argmax + local_max_val)
+        const mc_kernel_handle * lm = resolve_bucket_lm_head(r, rows);
+        if (!lm) lm = resolved_[r].lm_head_fused;
+        if (lm) {
+            std::map<std::string, mc_io_tensor> in_lm = {
+                { "residual",     { b.residual.ptr, res_bytes } },
+                { "incoming_pre", { b.mhc_pre_a.ptr, pre_bytes } },
+                { "prev_branch",  { b.ar_recv.ptr, full_bytes } },
+                { "prev_post",    { b.mhc_post_a.ptr, pre_bytes } },
+                { "prev_comb",    { b.mhc_comb_a.ptr, comb_bytes } },
+            };
+            if (rw) {
+                for (const auto & [wn, wb] : rw->lm_head) {
+                    if (wb.ptr) in_lm[wn] = { wb.ptr, wb.bytes };
+                }
+            }
+            const std::map<std::string, mc_io_tensor> out_lm = {
+                { "local_argmax",  { b.lm_argmax.ptr, (size_t) rows * 4u * sizeof(int32_t) } },
+                { "local_max_val", { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) } },
+            };
+            dsv41_kernel_call tc_lm;
+            if (!dsv41_bind_named_io(*lm, in_lm, out_lm, tc_lm, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    std::fprintf(stderr, "[dsv41] ERROR: build_bucket_exec_plan lm_head bind failed rank=%d T=%d\n", r, rows);
+                    std::fflush(stderr);
+                    return false;
+                }
+                tc_lm.handle  = lm;
+                tc_lm.group   = 0;
+                tc_lm.inputs  = { { b.residual.ptr, res_bytes } };
+                tc_lm.outputs = {
+                    { b.lm_max_val.ptr, (size_t) rows * 4u * sizeof(float) },
+                    { b.lm_argmax.ptr,  (size_t) rows * 4u * sizeof(int32_t) },
+                };
+            }
+            plan.tails.push_back(std::move(tc_lm));
+        }
+
+        // Tail 1: NPU DSpark main_proj (consuming layers 37..39 D2D mHC taps: tap0/tap1/tap2 -> out_main_x)
+        if (enable_dspark) {
+            const mc_kernel_handle * mp = resolve_bucket_dspark_main_proj(r, rows);
+            if (!mp) mp = resolved_[r].dspark_seed;
+            if (mp) {
+                uint8_t * taps_base = static_cast<uint8_t *>(b.dspark_taps.ptr);
+                std::map<std::string, mc_io_tensor> in_mp = {
+                    { "tap0", { taps_base,                 res_bytes } },
+                    { "tap1", { taps_base + res_bytes,     res_bytes } },
+                    { "tap2", { taps_base + 2 * res_bytes, res_bytes } },
+                };
+                if (rw) {
+                    for (const auto & [wn, wb] : rw->dspark_proj) {
+                        if (wb.ptr) in_mp[wn] = { wb.ptr, wb.bytes };
+                    }
+                }
+                const std::map<std::string, mc_io_tensor> out_mp = {
+                    { "out_main_x", { b.dspark_seed.ptr, full_bytes } },
+                };
+                dsv41_kernel_call tc_mp;
+                if (!dsv41_bind_named_io(*mp, in_mp, out_mp, tc_mp, 0)) {
+                    if (rt_.kind() == mc_backend_kind::AXCL) {
+                        std::fprintf(stderr, "[dsv41] ERROR: build_bucket_exec_plan dspark_main_proj bind failed rank=%d T=%d\n", r, rows);
+                        std::fflush(stderr);
+                        return false;
+                    }
+                    tc_mp.handle  = mp;
+                    tc_mp.group   = 0;
+                    tc_mp.inputs  = {
+                        { taps_base,                 res_bytes },
+                        { taps_base + res_bytes,     res_bytes },
+                        { taps_base + 2 * res_bytes, res_bytes },
+                    };
+                    tc_mp.outputs = { { b.dspark_seed.ptr, full_bytes } };
+                }
+                plan.tails.push_back(std::move(tc_mp));
+            }
+        }
+        plan.ready = true;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::run_bucket_40l_all_ranks(int                   bucket_idx,
+                                                 comm_group &          comm,
+                                                 multichip_scheduler & sched,
+                                                 bool                  in_graph_comm,
+                                                 bool                  run_tails) {
+    return run_bucket_40l_all_ranks_slot(0, bucket_idx, comm, sched, in_graph_comm, run_tails);
+}
+
+bool dsv41_rank_engine::run_bucket_40l_all_ranks_slot(int                   slot_id,
+                                                      int                   bucket_idx,
+                                                      comm_group &          comm,
+                                                      multichip_scheduler & sched,
+                                                      bool                  in_graph_comm,
+                                                      bool                  run_tails) {
+    if (!ready_ || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS) {
+        std::fprintf(stderr, "[dsv41] ERROR: run_bucket_40l invalid state ready=%d bucket_idx=%d\n",
+                     ready_ ? 1 : 0, bucket_idx);
+        std::fflush(stderr);
+        return false;
+    }
+    const int eff_slot = std::clamp(slot_id, 0, std::max(0, max_kv_slots_ - 1));
+    if (!slot_bucket_plans_[(size_t) eff_slot][0][(size_t) bucket_idx].ready) {
+        if (!build_bucket_exec_plan(bucket_idx, /*enable_dspark=*/true, eff_slot)) {
+            std::fprintf(stderr, "[dsv41] ERROR: run_bucket_40l build_bucket_exec_plan failed slot=%d bucket_idx=%d (T=%d)\n",
+                         eff_slot, bucket_idx, DSV41_BUCKET_ROWS[bucket_idx]);
+            std::fflush(stderr);
+            return false;
+        }
+    }
+    const auto t_b40 = std::chrono::steady_clock::now();
+    std::atomic<bool> all_ok{ true };
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        comm.reset_step_counters(rank);
+        const auto & plan = slot_bucket_plans_[(size_t) eff_slot][(size_t) rank][(size_t) bucket_idx];
+        uint16_t *   ar_h = ar_host_buf_[rank].data();
+
+        for (size_t l = 0; l < plan.layers.size(); ++l) {
+            const auto & slot = plan.layers[l];
+            if (slot.has_pre && slot.pre.handle) {
+                if (!rt_.execute_raw(*slot.pre.handle, slot.pre.group,
+                                     slot.pre.inputs.data(), slot.pre.inputs.size(),
+                                     slot.pre.outputs.data(), slot.pre.outputs.size(), cfg_.async_stream)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (slot.attn.handle) {
+                if (!rt_.execute_raw(*slot.attn.handle, slot.attn.group,
+                                     slot.attn.inputs.data(), slot.attn.inputs.size(),
+                                     slot.attn.outputs.data(), slot.attn.outputs.size(), cfg_.async_stream)) {
+                    std::fprintf(stderr, "[dsv41] ERROR: attn execute_raw failed rank=%d layer=%zu T=%d\n",
+                                 rank, l, plan.bucket_rows);
+                    std::fflush(stderr);
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (run_tails && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
+                if (!rt_.memcpy_d2d(rank, slot.tap_dst, slot.tap_src, slot.tap_bytes, cfg_.async_stream)) {
+                    std::fprintf(stderr, "[dsv41] ERROR: dspark tap memcpy_d2d failed rank=%d layer=%zu bytes=%zu\n",
+                                 rank, l, slot.tap_bytes);
+                    std::fflush(stderr);
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (slot.moe.handle) {
+                if (!rt_.execute_raw(*slot.moe.handle, slot.moe.group,
+                                     slot.moe.inputs.data(), slot.moe.inputs.size(),
+                                     slot.moe.outputs.data(), slot.moe.outputs.size(), cfg_.async_stream)) {
+                    std::fprintf(stderr, "[dsv41] ERROR: moe execute_raw failed rank=%d layer=%zu T=%d\n",
+                                 rank, l, plan.bucket_rows);
+                    std::fflush(stderr);
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (!in_graph_comm && comm.world() > 1 && slot.ar_count > 0 && slot.ar_send && slot.ar_recv) {
+                if (rt_.kind() == mc_backend_kind::AXCL &&
+                    rt_.ccl_allreduce_bf16(rank, slot.ar_send, slot.ar_recv, slot.ar_count, /*on_comm_stream=*/false)) {
+                    // Handled on device via in-place C2C AXCCL (or auto SHM fallback).
+                } else {
+                    const size_t nbytes = slot.ar_count * sizeof(uint16_t);
+                    rt_.sync(rank);
+                    rt_.memcpy_d2h(rank, ar_h, slot.ar_send, nbytes, false);
+                    comm.all_reduce_sum_bf16(rank, ar_h, slot.ar_count);
+                    rt_.memcpy_h2d(rank, slot.ar_recv, ar_h, nbytes, false);
+                }
+            }
+        }
+        if (run_tails) {
+            for (const auto & tk : plan.tails) {
+                if (tk.handle) {
+                    if (!rt_.execute_raw(*tk.handle, tk.group,
+                                         tk.inputs.data(), tk.inputs.size(),
+                                         tk.outputs.data(), tk.outputs.size(), cfg_.async_stream)) {
+                        std::fprintf(stderr, "[dsv41] ERROR: tail execute_raw failed rank=%d role='%s' T=%d\n",
+                                     rank, tk.handle->role.c_str(), plan.bucket_rows);
+                        std::fflush(stderr);
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+        rt_.sync(rank);
+    });
+    if (dsv41_profile_enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_b40).count();
+        std::fprintf(stderr, "[dsv41-prof] bucket40l slot=%d T=%d tails=%d %.2f ms\n",
+                     eff_slot, DSV41_BUCKET_ROWS[bucket_idx], run_tails ? 1 : 0, ms);
+        std::fflush(stderr);
+    }
+    return all_ok.load(std::memory_order_acquire);
+}
+
+bool dsv41_rank_engine::run_multiseq_packed_40l_all_ranks(const dsv41_multiseq_pack_plan & pack,
+                                                          comm_group &                     comm,
+                                                          multichip_scheduler &            sched,
+                                                          bool                             in_graph_comm) {
+    if (!ready_ || !pack.ok || pack.microbatches.empty()) {
+        return false;
+    }
+
+    // Single microbatch: all concurrent sequences (e.g. C=1/2/4) share ONE 40-layer weight read.
+    if (pack.microbatches.size() == 1) {
+        const bool run_tails = pack.microbatches[0].run_tails || !dsv41_prefill_skip_tail_enabled();
+        return run_bucket_40l_all_ranks(pack.microbatches[0].bucket_idx, comm, sched, in_graph_comm, run_tails);
+    }
+
+    // PP2 2-microbatch ping-pong overlap (C=8 or total_rows > 32) on comp_stream + comm_stream:
+    // overlaps MB0's C2C AllReduce with MB1's Attention+MoE compute layer-by-layer.
+    if (pack.use_pp2 && pack.microbatches.size() == 2) {
+        const int  b0        = pack.microbatches[0].bucket_idx;
+        const int  b1        = pack.microbatches[1].bucket_idx;
+        const bool skip_tail = dsv41_prefill_skip_tail_enabled();
+        const bool run_t0    = pack.microbatches[0].run_tails || !skip_tail;
+        const bool run_t1    = pack.microbatches[1].run_tails || !skip_tail;
+        if (!slot_bucket_plans_[0][0][(size_t) b0].ready && !build_bucket_exec_plan(b0, /*enable_dspark=*/true)) return false;
+        if (!slot_bucket_plans_[0][0][(size_t) b1].ready && !build_bucket_exec_plan(b1, /*enable_dspark=*/true)) return false;
+
+        std::atomic<bool> all_ok{ true };
+        sched.run_ranks([&](int rank) {
+            rt_.bind_thread(rank);
+            comm.reset_step_counters(rank);
+            const auto & p0   = slot_bucket_plans_[0][(size_t) rank][(size_t) b0];
+            const auto & p1   = slot_bucket_plans_[0][(size_t) rank][(size_t) b1];
+            uint16_t *   ar_h = ar_host_buf_[rank].data();
+
+            auto run_layer_compute = [&](const dsv41_layer_slot & sl, bool do_tap) -> bool {
+                if (sl.attn.handle &&
+                    !rt_.execute_raw(*sl.attn.handle, sl.attn.group,
+                                     sl.attn.inputs.data(), sl.attn.inputs.size(),
+                                     sl.attn.outputs.data(), sl.attn.outputs.size(), cfg_.async_stream)) {
+                    return false;
+                }
+                if (do_tap && sl.tap_bytes > 0 && sl.tap_src && sl.tap_dst &&
+                    !rt_.memcpy_d2d(rank, sl.tap_dst, sl.tap_src, sl.tap_bytes, cfg_.async_stream)) {
+                    return false;
+                }
+                if (sl.moe.handle &&
+                    !rt_.execute_raw(*sl.moe.handle, sl.moe.group,
+                                     sl.moe.inputs.data(), sl.moe.inputs.size(),
+                                     sl.moe.outputs.data(), sl.moe.outputs.size(), cfg_.async_stream)) {
+                    return false;
+                }
+                return true;
+            };
+
+            auto run_layer_ar = [&](const dsv41_layer_slot & sl, bool on_comm_stream) -> bool {
+                if (in_graph_comm || comm.world() <= 1 || sl.ar_count == 0 || !sl.ar_send || !sl.ar_recv) {
+                    return true;
+                }
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    if (on_comm_stream) {
+                        rt_.record_compute_event(rank);
+                        rt_.wait_compute_on_comm(rank);
+                    }
+                    if (rt_.ccl_allreduce_bf16(rank, sl.ar_send, sl.ar_recv, sl.ar_count, on_comm_stream)) {
+                        if (on_comm_stream) {
+                            rt_.record_comm_event(rank);
+                            rt_.wait_comm_on_compute(rank);
+                        }
+                        return true;
+                    }
+                }
+                const size_t nbytes = sl.ar_count * sizeof(uint16_t);
+                rt_.sync(rank);
+                rt_.memcpy_d2h(rank, ar_h, sl.ar_send, nbytes, false);
+                comm.all_reduce_sum_bf16(rank, ar_h, sl.ar_count);
+                rt_.memcpy_h2d(rank, sl.ar_recv, ar_h, nbytes, false);
+                return true;
+            };
+
+            for (size_t l = 0; l < DSV41_LAYERS; ++l) {
+                if (!run_layer_compute(p0.layers[l], run_t0) || !run_layer_ar(p0.layers[l], true) ||
+                    !run_layer_compute(p1.layers[l], run_t1) || !run_layer_ar(p1.layers[l], true)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (run_t0) {
+                for (const auto & tk : p0.tails) {
+                    if (tk.handle && !rt_.execute_raw(*tk.handle, tk.group, tk.inputs.data(), tk.inputs.size(),
+                                                      tk.outputs.data(), tk.outputs.size(), cfg_.async_stream)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            if (run_t1) {
+                for (const auto & tk : p1.tails) {
+                    if (tk.handle && !rt_.execute_raw(*tk.handle, tk.group, tk.inputs.data(), tk.inputs.size(),
+                                                      tk.outputs.data(), tk.outputs.size(), cfg_.async_stream)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            rt_.sync_comm(rank);
+            rt_.sync(rank);
+        });
+        return all_ok.load(std::memory_order_acquire);
+    }
+
+    // Sequential multi-chunk fallback for oversized prefill batches (skipping LM-Head on intermediate chunks).
+    const bool skip_tail = dsv41_prefill_skip_tail_enabled();
+    for (const auto & mb : pack.microbatches) {
+        if (!run_bucket_40l_all_ranks(mb.bucket_idx, comm, sched, in_graph_comm, mb.run_tails || !skip_tail)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+bool st_parse_uint64_after(const std::string & s, size_t start, size_t limit, uint64_t & out, size_t & next_pos) {
+    size_t p = start;
+    while (p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r' || s[p] == ':' || s[p] == ',' || s[p] == '[')) {
+        ++p;
+    }
+    if (p >= limit || s[p] < '0' || s[p] > '9') return false;
+    uint64_t v = 0;
+    while (p < limit && s[p] >= '0' && s[p] <= '9') {
+        v = v * 10u + (uint64_t) (s[p] - '0');
+        ++p;
+    }
+    out      = v;
+    next_pos = p;
+    return true;
+}
+
+}  // namespace
+
+void dsv41_safetensors_index::clear() {
+    tensors_.clear();
+#if !defined(_WIN32)
+    for (int fd : open_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+#endif
+    open_fds_.clear();
+}
+
+namespace {
+
+bool pread_fd_exact(int fd, uint64_t offset, void * dst, size_t bytes) {
+#if !defined(_WIN32)
+    if (fd < 0 || !dst) return false;
+    uint8_t * out  = static_cast<uint8_t *>(dst);
+    size_t    done = 0;
+    while (done < bytes) {
+        const ssize_t n = ::pread(fd, out + done, bytes - done, static_cast<off_t>(offset + done));
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+#else
+    (void) fd;
+    (void) offset;
+    (void) dst;
+    (void) bytes;
+    return false;
+#endif
+}
+
+}  // namespace
+
+bool dsv41_safetensors_index::parse_safetensors_header(const std::string & file_path) {
+    int cached_fd = -1;
+#if !defined(_WIN32)
+    cached_fd = ::open(file_path.c_str(), O_RDONLY);
+    if (cached_fd >= 0) {
+        open_fds_.push_back(cached_fd);
+    }
+#endif
+    uint64_t hdr_len = 0;
+    const bool ok_len = (cached_fd >= 0)
+        ? pread_fd_exact(cached_fd, 0, &hdr_len, sizeof(hdr_len))
+        : dsv41_pread_file_slice(file_path, 0, &hdr_len, sizeof(hdr_len));
+    if (!ok_len) {
+        return false;
+    }
+    // Guard against corrupt headers (> 64 MiB).
+    if (hdr_len == 0 || hdr_len > (64ULL << 20)) {
+        return false;
+    }
+    std::string hdr((size_t) hdr_len, '\0');
+    const bool ok_hdr = (cached_fd >= 0)
+        ? pread_fd_exact(cached_fd, sizeof(hdr_len), hdr.data(), (size_t) hdr_len)
+        : dsv41_pread_file_slice(file_path, sizeof(hdr_len), hdr.data(), (size_t) hdr_len);
+    if (!ok_hdr) {
+        return false;
+    }
+
+    const uint64_t data_base = sizeof(hdr_len) + hdr_len;
+    size_t         pos       = 0;
+    while (pos < hdr.size()) {
+        const size_t q0 = hdr.find('"', pos);
+        if (q0 == std::string::npos) break;
+        const size_t q1 = hdr.find('"', q0 + 1);
+        if (q1 == std::string::npos) break;
+        const std::string key = hdr.substr(q0 + 1, q1 - q0 - 1);
+
+        const size_t colon = hdr.find(':', q1 + 1);
+        if (colon == std::string::npos) break;
+        size_t p = colon + 1;
+        while (p < hdr.size() && (hdr[p] == ' ' || hdr[p] == '\t' || hdr[p] == '\n' || hdr[p] == '\r')) ++p;
+        if (p >= hdr.size() || hdr[p] != '{') {
+            pos = q1 + 1;
+            continue;
+        }
+        int    depth     = 0;
+        size_t obj_close = std::string::npos;
+        for (size_t i = p; i < hdr.size(); ++i) {
+            if (hdr[i] == '{') ++depth;
+            else if (hdr[i] == '}') {
+                if (--depth == 0) {
+                    obj_close = i;
+                    break;
+                }
+            }
+        }
+        if (obj_close == std::string::npos) break;
+
+        if (key != "__metadata__") {
+            const size_t doff = hdr.find("\"data_offsets\"", p);
+            if (doff != std::string::npos && doff < obj_close) {
+                const size_t lb = hdr.find('[', doff);
+                if (lb != std::string::npos && lb < obj_close) {
+                    uint64_t b0 = 0, b1 = 0;
+                    size_t   np1 = 0, np2 = 0;
+                    if (st_parse_uint64_after(hdr, lb + 1, obj_close, b0, np1) &&
+                        st_parse_uint64_after(hdr, np1, obj_close, b1, np2) && b1 >= b0) {
+                        dsv41_st_tensor_loc loc;
+                        loc.file_path   = file_path;
+                        loc.data_offset = data_base + b0;
+                        loc.nbytes      = b1 - b0;
+                        loc.fd          = cached_fd;
+                        const size_t dt = hdr.find("\"dtype\"", p);
+                        if (dt != std::string::npos && dt < obj_close) {
+                            const size_t dq0 = hdr.find('"', hdr.find(':', dt) + 1);
+                            const size_t dq1 = (dq0 != std::string::npos) ? hdr.find('"', dq0 + 1) : std::string::npos;
+                            if (dq0 != std::string::npos && dq1 != std::string::npos && dq1 < obj_close) {
+                                loc.dtype = hdr.substr(dq0 + 1, dq1 - dq0 - 1);
+                            }
+                        }
+                        const size_t sh = hdr.find("\"shape\"", p);
+                        if (sh != std::string::npos && sh < obj_close) {
+                            const size_t slb = hdr.find('[', sh);
+                            const size_t srb = (slb != std::string::npos) ? hdr.find(']', slb + 1) : std::string::npos;
+                            if (slb != std::string::npos && srb != std::string::npos && srb < obj_close) {
+                                size_t   sp  = slb + 1;
+                                uint64_t dim = 0;
+                                while (sp < srb && st_parse_uint64_after(hdr, sp, srb, dim, sp)) {
+                                    loc.shape.push_back(static_cast<int64_t>(dim));
+                                }
+                            }
+                        }
+                        tensors_[key] = std::move(loc);
+                    }
+                }
+            }
+        }
+        pos = obj_close + 1;
+    }
+    return !tensors_.empty();
+}
+
+bool dsv41_safetensors_index::load_single_file(const std::string & safetensors_path) {
+    clear();
+    return parse_safetensors_header(safetensors_path);
+}
+
+bool dsv41_safetensors_index::load_dir(const std::string & checkpoint_dir) {
+    clear();
+    const std::string idx_path = join_path(checkpoint_dir, "model.safetensors.index.json");
+    std::ifstream     ifs(idx_path);
+    if (!ifs.good()) {
+        return load_single_file(join_path(checkpoint_dir, "model.safetensors"));
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string text = oss.str();
+
+    const size_t wm = text.find("\"weight_map\"");
+    if (wm == std::string::npos) return false;
+    const size_t lb = text.find('{', wm);
+    if (lb == std::string::npos) return false;
+    const size_t rb = text.find('}', lb + 1);
+    if (rb == std::string::npos) return false;
+
+    std::set<std::string> unique_shards;
+    size_t pos = lb + 1;
+    while (pos < rb) {
+        const size_t k0 = text.find('"', pos);
+        if (k0 == std::string::npos || k0 >= rb) break;
+        const size_t k1 = text.find('"', k0 + 1);
+        if (k1 == std::string::npos || k1 >= rb) break;
+        const size_t col = text.find(':', k1 + 1);
+        if (col == std::string::npos || col >= rb) break;
+        const size_t v0 = text.find('"', col + 1);
+        if (v0 == std::string::npos || v0 >= rb) break;
+        const size_t v1 = text.find('"', v0 + 1);
+        if (v1 == std::string::npos || v1 >= rb) break;
+        unique_shards.insert(text.substr(v0 + 1, v1 - v0 - 1));
+        pos = v1 + 1;
+    }
+
+    for (const auto & shard : unique_shards) {
+        parse_safetensors_header(join_path(checkpoint_dir, shard));
+    }
+    return !tensors_.empty();
+}
+
+const dsv41_st_tensor_loc * dsv41_safetensors_index::find(const std::string & name) const {
+    auto it = tensors_.find(name);
+    return it == tensors_.end() ? nullptr : &it->second;
+}
+
+bool dsv41_safetensors_index::pread_tensor(const std::string & name, void * dst, size_t bytes, uint64_t rel_offset) const {
+    const auto * loc = find(name);
+    if (!loc || !dst || rel_offset + bytes > loc->nbytes) {
+        return false;
+    }
+    if (loc->fd >= 0) {
+        return pread_fd_exact(loc->fd, loc->data_offset + rel_offset, dst, bytes);
+    }
+    return dsv41_pread_file_slice(loc->file_path, loc->data_offset + rel_offset, dst, bytes);
+}
+
+bool dsv41_safetensors_index::pread_embedding_rows_bf16(const std::string & embed_name,
+                                                        const int32_t *     token_ids,
+                                                        int                 n_tokens,
+                                                        int                 hidden,
+                                                        uint16_t *          out_bf16) const {
+    if (!token_ids || !out_bf16 || n_tokens <= 0 || hidden <= 0) {
+        return false;
+    }
+    const auto * loc = find(embed_name);
+    if (!loc) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) hidden * sizeof(uint16_t);
+    for (int i = 0; i < n_tokens; ++i) {
+        if (token_ids[i] < 0) return false;
+        const uint64_t off = (uint64_t) token_ids[i] * (uint64_t) row_bytes;
+        if (off + row_bytes > loc->nbytes) return false;
+        void * dst = out_bf16 + (size_t) i * (size_t) hidden;
+        const bool ok = (loc->fd >= 0)
+            ? pread_fd_exact(loc->fd, loc->data_offset + off, dst, row_bytes)
+            : dsv41_pread_file_slice(loc->file_path, loc->data_offset + off, dst, row_bytes);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+
+// ============================================================================
+// P0: Zero-Corruption Multi-Concurrency (Layer-by-Layer Isolated-Attn + Batched-MoE)
+// ============================================================================
+
+bool dsv41_rank_engine::build_iso_lane_attn_plan(int slot_id, int bucket_idx, int lane) {
+    if (!ready_ || bucket_idx < 0 || bucket_idx >= DSV41_NUM_BUCKETS || lane < 0 || lane >= 4) {
+        return false;
+    }
+    const int sl       = std::clamp(slot_id, 0, std::max(0, max_kv_slots_ - 1));
+    const int rows     = DSV41_BUCKET_ROWS[bucket_idx];
+    const int row_off  = lane * 8;
+    const size_t h     = (size_t) cfg_.hidden;
+    const size_t full_bytes     = (size_t) rows * h * sizeof(uint16_t);
+    const size_t res_bytes      = (size_t) DSV41_HC_STREAMS * full_bytes;
+    const size_t pre_bytes      = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+    const size_t comb_bytes     = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+    const size_t i32_bytes      = (size_t) rows * sizeof(int32_t);
+    const size_t rot_bytes      = (size_t) rows * 64u * sizeof(float);
+    const size_t off_res_bytes  = (size_t) row_off * DSV41_HC_STREAMS * h * sizeof(uint16_t);
+    const size_t off_full_bytes = (size_t) row_off * h * sizeof(uint16_t);
+    const size_t off_pre_bytes  = (size_t) row_off * DSV41_HC_STREAMS * sizeof(float);
+    const size_t off_comb_bytes = (size_t) row_off * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+
+    ensure_buffers_for_bank(sl, std::max(rows, max_loaded_bucket_rows(0)));
+    ensure_buffers_for_bank(DSV41_SHARED_BANK, std::max(row_off + rows, max_loaded_bucket_rows(0)));
+    if (kv_pools_.empty() || kv_pools_[0].empty() || !kv_pools_[0][0].allocated) {
+        if (!init_persistent_kv_pool(4096, 32, max_kv_slots_)) return false;
+    }
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        auto &       lp = iso_lane_attn_plans_[(size_t) sl][(size_t) lane][(size_t) r][(size_t) bucket_idx];
+        auto &       lb = bufs_[(size_t) sl][(size_t) r];
+        auto &       sb = bufs_[(size_t) DSV41_SHARED_BANK][(size_t) r];
+        auto &       kp = kv_pools_[(size_t) r][(size_t) sl];
+        const auto * rw = (r < (int) weights_.size() && weights_[(size_t) r].loaded) ? &weights_[(size_t) r] : nullptr;
+
+        auto ptr_off = [](void * base, size_t off) -> void * {
+            return static_cast<uint8_t *>(base) + off;
+        };
+
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            const mc_kernel_handle * ka = resolve_bucket_attn(r, rows, l);
+            if (!ka) ka = resolved_[r].attn_ver_dp4[l];
+            lp.attn[(size_t) l] = {};
+            if (!ka) continue;
+            const dsv41_layer_spec lspec = dsv41_describe_layer(l);
+            const auto &           mr    = lb.meta_r[(size_t) std::clamp(lspec.ratio, 0, 2)];
+            std::map<std::string, mc_io_tensor> in_a = {
+                { "residual",      { ptr_off(sb.residual.ptr,   off_res_bytes),  res_bytes } },
+                { "incoming_pre",  { ptr_off(sb.mhc_pre_a.ptr,  off_pre_bytes),  pre_bytes } },
+                { "prev_branch",   { ptr_off(sb.ar_recv.ptr,    off_full_bytes), full_bytes } },
+                { "prev_post",     { ptr_off(sb.mhc_post_a.ptr, off_pre_bytes),  pre_bytes } },
+                { "prev_comb",     { ptr_off(sb.mhc_comb_a.ptr, off_comb_bytes), comb_bytes } },
+                { "positions",     { mr.positions.ptr, i32_bytes } },
+                { "cos",           { mr.cos.ptr, rot_bytes } },
+                { "sin",           { mr.sin.ptr, rot_bytes } },
+                { "swa",           { kp.layers[l].swa.ptr, kp.layers[l].swa.bytes } },
+                { "swa_scale",     { kp.layers[l].swa_scale.ptr, kp.layers[l].swa_scale.bytes } },
+            };
+            if (kp.layers[l].main.ptr) {
+                in_a["main"]          = { kp.layers[l].main.ptr, kp.layers[l].main.bytes };
+                in_a["main_scale"]    = { kp.layers[l].main_scale.ptr, kp.layers[l].main_scale.bytes };
+                in_a["ccos"]          = { mr.ccos.ptr, rot_bytes };
+                in_a["csin"]          = { mr.csin.ptr, rot_bytes };
+                in_a["slots"]         = { mr.slots.ptr, mr.slots.bytes };
+                in_a["ends"]          = { mr.ends.ptr, i32_bytes };
+                in_a["valid_lengths"] = { mr.valid_lengths.ptr, i32_bytes };
+                in_a["selected"]      = { lb.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                in_a["blocks"]        = { lb.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+                in_a["block_counts"]  = { mr.block_counts.ptr, i32_bytes };
+            }
+            if (kp.layers[l].carry.ptr) {
+                in_a["carry"] = { kp.layers[l].carry.ptr, kp.layers[l].carry.bytes };
+            }
+            if (kp.layers[l].index.ptr) {
+                in_a["index"]       = { kp.layers[l].index.ptr, kp.layers[l].index.bytes };
+                in_a["index_scale"] = { kp.layers[l].index_scale.ptr, kp.layers[l].index_scale.bytes };
+            }
+            if (rw) {
+                for (const auto & [wn, wb] : rw->attn[l]) {
+                    if (wb.ptr) in_a[wn] = { wb.ptr, wb.bytes };
+                }
+            }
+            std::map<std::string, mc_io_tensor> out_a = {
+                { "residual_out", { ptr_off(sb.residual_alt.ptr, off_res_bytes),  res_bytes } },
+                { "next_pre",     { ptr_off(sb.mhc_pre_b.ptr,    off_pre_bytes),  pre_bytes } },
+                { "partial",      { ptr_off(sb.attn_full.ptr,    off_full_bytes), full_bytes } },
+                { "post",         { ptr_off(sb.mhc_post_b.ptr,   off_pre_bytes),  pre_bytes } },
+                { "comb",         { ptr_off(sb.mhc_comb_b.ptr,   off_comb_bytes), comb_bytes } },
+                { "swa",          { kp.layers[l].swa.ptr, kp.layers[l].swa.bytes } },
+                { "swa_scale",    { kp.layers[l].swa_scale.ptr, kp.layers[l].swa_scale.bytes } },
+            };
+            if (kp.layers[l].main.ptr) {
+                out_a["main"]       = { kp.layers[l].main.ptr, kp.layers[l].main.bytes };
+                out_a["main_scale"] = { kp.layers[l].main_scale.ptr, kp.layers[l].main_scale.bytes };
+                out_a["selected"]   = { lb.selected.ptr, (size_t) rows * 512u * sizeof(int32_t) };
+                out_a["blocks"]     = { lb.blocks.ptr, (size_t) rows * 2048u * sizeof(int32_t) };
+            }
+            if (kp.layers[l].carry.ptr) {
+                out_a["carry"] = { kp.layers[l].carry.ptr, kp.layers[l].carry.bytes };
+            }
+            if (kp.layers[l].index.ptr) {
+                out_a["index"]       = { kp.layers[l].index.ptr, kp.layers[l].index.bytes };
+                out_a["index_scale"] = { kp.layers[l].index_scale.ptr, kp.layers[l].index_scale.bytes };
+            }
+            if (!dsv41_bind_named_io(*ka, in_a, out_a, lp.attn[(size_t) l], /*group=*/0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    return false;
+                }
+                lp.attn[(size_t) l].handle  = ka;
+                lp.attn[(size_t) l].group   = 0;
+                lp.attn[(size_t) l].inputs  = { { ptr_off(sb.residual.ptr, off_res_bytes), res_bytes } };
+                lp.attn[(size_t) l].outputs = { { ptr_off(sb.attn_full.ptr, off_full_bytes), full_bytes } };
+            }
+        }
+        lp.ready = true;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::run_isolated_attn_batched_moe_40l(const std::vector<dsv41_iso_seq_item> & items,
+                                                          int                                     moe_bucket_idx,
+                                                          comm_group &                            comm,
+                                                          multichip_scheduler &                   sched,
+                                                          bool                                    in_graph_comm,
+                                                          bool                                    run_tails) {
+    if (!ready_ || items.empty() || moe_bucket_idx < 0 || moe_bucket_idx >= DSV41_NUM_BUCKETS) {
+        return false;
+    }
+    const auto t_iso0  = std::chrono::steady_clock::now();
+    const int moe_rows = DSV41_BUCKET_ROWS[moe_bucket_idx];
+    if (!slot_bucket_plans_[(size_t) DSV41_SHARED_BANK][0][(size_t) moe_bucket_idx].ready) {
+        if (!build_bucket_exec_plan(moe_bucket_idx, /*enable_dspark=*/true, DSV41_SHARED_BANK)) return false;
+    }
+
+    bool use_zerocopy = dsv41_iso_zerocopy_enabled();
+    for (const auto & it : items) {
+        if (it.attn_bucket_idx < 0 || it.attn_bucket_idx >= DSV41_NUM_BUCKETS || it.active_rows <= 0) {
+            return false;
+        }
+        if ((it.dst_row_off % 8) != 0 || (it.dst_row_off / 8) >= 4 || (it.dst_row_off + DSV41_BUCKET_ROWS[it.attn_bucket_idx]) > moe_rows) {
+            use_zerocopy = false;
+        }
+    }
+    if (use_zerocopy) {
+        for (const auto & it : items) {
+            const int sl   = std::clamp(it.slot_id, 0, std::max(0, max_kv_slots_ - 1));
+            const int lane = it.dst_row_off / 8;
+            if (!iso_lane_attn_plans_[(size_t) sl][(size_t) lane][0][(size_t) it.attn_bucket_idx].ready) {
+                if (!build_iso_lane_attn_plan(sl, it.attn_bucket_idx, lane)) {
+                    use_zerocopy = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (!use_zerocopy) {
+        for (const auto & it : items) {
+            const int sl = std::clamp(it.slot_id, 0, std::max(0, max_kv_slots_ - 1));
+            if (!slot_bucket_plans_[(size_t) sl][0][(size_t) it.attn_bucket_idx].ready) {
+                if (!build_bucket_exec_plan(it.attn_bucket_idx, /*enable_dspark=*/false, sl)) return false;
+            }
+        }
+    }
+
+    // Upload valid_mask for shared batched MoE rows (in parallel across ranks)
+    std::vector<uint8_t> vmask((size_t) moe_rows, 0u);
+    for (const auto & it : items) {
+        for (int k = 0; k < it.active_rows && (it.dst_row_off + k) < moe_rows; ++k) {
+            vmask[(size_t) (it.dst_row_off + k)] = 1u;
+        }
+    }
+
+    const size_t row_res_bytes  = (size_t) DSV41_HC_STREAMS * (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t row_full_bytes = (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t row_pre_bytes  = (size_t) DSV41_HC_STREAMS * sizeof(float);
+    const size_t row_comb_bytes = (size_t) DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+
+    std::atomic<bool> all_ok{ true };
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        comm.reset_step_counters(rank);
+        const auto & moe_plan = slot_bucket_plans_[(size_t) DSV41_SHARED_BANK][(size_t) rank][(size_t) moe_bucket_idx];
+        auto &       sb       = bufs_[(size_t) DSV41_SHARED_BANK][(size_t) rank];
+        uint16_t *   ar_h     = ar_host_buf_[(size_t) rank].data();
+
+        if (!rt_.memcpy_h2d(rank, sb.valid_mask.ptr, vmask.data(), vmask.size(), cfg_.async_stream)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+
+        if (use_zerocopy) {
+            // Stage L00 initial embeddings + mHC identity ONCE into each lane of shared bank (0 D2Ds inside 40L loop!).
+            for (const auto & it : items) {
+                const int    sl  = std::clamp(it.slot_id, 0, std::max(0, max_kv_slots_ - 1));
+                auto &       lb  = bufs_[(size_t) sl][(size_t) rank];
+                const size_t nr  = (size_t) DSV41_BUCKET_ROWS[it.attn_bucket_idx];
+                const size_t off = (size_t) it.dst_row_off;
+                if (!rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.residual.ptr)   + off * row_res_bytes,  lb.residual.ptr,   nr * row_res_bytes,  cfg_.async_stream) ||
+                    !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.ar_recv.ptr)    + off * row_full_bytes, lb.ar_recv.ptr,    nr * row_full_bytes, cfg_.async_stream) ||
+                    !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_pre_a.ptr)  + off * row_pre_bytes,  lb.mhc_pre_a.ptr,  nr * row_pre_bytes,  cfg_.async_stream) ||
+                    !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_post_a.ptr) + off * row_pre_bytes,  lb.mhc_post_a.ptr, nr * row_pre_bytes,  cfg_.async_stream) ||
+                    !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_comb_a.ptr) + off * row_comb_bytes, lb.mhc_comb_a.ptr, nr * row_comb_bytes, cfg_.async_stream)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            // 1. Isolated per-sequence Attention on each slot's own KV pool
+            for (const auto & it : items) {
+                const int sl = std::clamp(it.slot_id, 0, std::max(0, max_kv_slots_ - 1));
+                if (use_zerocopy) {
+                    const int    lane = it.dst_row_off / 8;
+                    const auto & ac   = iso_lane_attn_plans_[(size_t) sl][(size_t) lane][(size_t) rank][(size_t) it.attn_bucket_idx].attn[(size_t) l];
+                    if (ac.handle &&
+                        !rt_.execute_raw(*ac.handle, ac.group,
+                                         ac.inputs.data(), ac.inputs.size(),
+                                         ac.outputs.data(), ac.outputs.size(), cfg_.async_stream)) {
+                        std::fprintf(stderr, "[dsv41] ERROR: iso-attn-zc execute_raw failed rank=%d slot=%d lane=%d layer=%d\n", rank, sl, lane, l);
+                        std::fflush(stderr);
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                } else {
+                    const auto & a_slot = slot_bucket_plans_[(size_t) sl][(size_t) rank][(size_t) it.attn_bucket_idx].layers[(size_t) l];
+                    auto &       lb     = bufs_[(size_t) sl][(size_t) rank];
+                    if (a_slot.attn.handle &&
+                        !rt_.execute_raw(*a_slot.attn.handle, a_slot.attn.group,
+                                         a_slot.attn.inputs.data(), a_slot.attn.inputs.size(),
+                                         a_slot.attn.outputs.data(), a_slot.attn.outputs.size(), cfg_.async_stream)) {
+                        std::fprintf(stderr, "[dsv41] ERROR: iso-attn execute_raw failed rank=%d slot=%d layer=%d\n", rank, sl, l);
+                        std::fflush(stderr);
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                    const size_t nr  = (size_t) it.active_rows;
+                    const size_t off = (size_t) it.dst_row_off;
+                    if (!rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.residual_alt.ptr) + off * row_res_bytes,  lb.residual_alt.ptr, nr * row_res_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.attn_full.ptr)    + off * row_full_bytes, lb.attn_full.ptr,    nr * row_full_bytes, cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_pre_b.ptr)    + off * row_pre_bytes,  lb.mhc_pre_b.ptr,    nr * row_pre_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_post_b.ptr)   + off * row_pre_bytes,  lb.mhc_post_b.ptr,   nr * row_pre_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, static_cast<uint8_t *>(sb.mhc_comb_b.ptr)   + off * row_comb_bytes, lb.mhc_comb_b.ptr,   nr * row_comb_bytes, cfg_.async_stream)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+
+            // 2. Shared DSpark tap (layers 37..39) + ONE shared Batched MoE + ONE shared In-Place C2C AllReduce!
+            const auto & m_slot = moe_plan.layers[(size_t) l];
+            if (run_tails && m_slot.tap_bytes > 0 && m_slot.tap_src && m_slot.tap_dst) {
+                if (!rt_.memcpy_d2d(rank, m_slot.tap_dst, m_slot.tap_src, m_slot.tap_bytes, cfg_.async_stream)) {
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+            if (m_slot.moe.handle &&
+                !rt_.execute_raw(*m_slot.moe.handle, m_slot.moe.group,
+                                 m_slot.moe.inputs.data(), m_slot.moe.inputs.size(),
+                                 m_slot.moe.outputs.data(), m_slot.moe.outputs.size(), cfg_.async_stream)) {
+                std::fprintf(stderr, "[dsv41] ERROR: batched-moe execute_raw failed rank=%d layer=%d T=%d\n", rank, l, moe_rows);
+                std::fflush(stderr);
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (!in_graph_comm && comm.world() > 1 && m_slot.ar_count > 0 && m_slot.ar_send && m_slot.ar_recv) {
+                if (rt_.kind() == mc_backend_kind::AXCL &&
+                    rt_.ccl_allreduce_bf16(rank, m_slot.ar_send, m_slot.ar_recv, m_slot.ar_count, /*on_comm_stream=*/false)) {
+                } else {
+                    const size_t nbytes = m_slot.ar_count * sizeof(uint16_t);
+                    rt_.sync(rank);
+                    rt_.memcpy_d2h(rank, ar_h, m_slot.ar_send, nbytes, false);
+                    comm.all_reduce_sum_bf16(rank, ar_h, m_slot.ar_count);
+                    rt_.memcpy_h2d(rank, m_slot.ar_recv, ar_h, nbytes, false);
+                }
+            }
+
+            // 3. Fallback-only D2D gather back to each slot (skipped in zero-copy mode!)
+            if (!use_zerocopy && l + 1 < DSV41_LAYERS) {
+                for (const auto & it : items) {
+                    const int    sl  = std::clamp(it.slot_id, 0, std::max(0, max_kv_slots_ - 1));
+                    auto &       lb  = bufs_[(size_t) sl][(size_t) rank];
+                    const size_t nr  = (size_t) it.active_rows;
+                    const size_t off = (size_t) it.dst_row_off;
+                    if (!rt_.memcpy_d2d(rank, lb.residual.ptr,   static_cast<uint8_t *>(sb.residual.ptr)   + off * row_res_bytes,  nr * row_res_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, lb.ar_recv.ptr,    static_cast<uint8_t *>(sb.ar_recv.ptr)    + off * row_full_bytes, nr * row_full_bytes, cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, lb.mhc_pre_a.ptr,  static_cast<uint8_t *>(sb.mhc_pre_a.ptr)  + off * row_pre_bytes,  nr * row_pre_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, lb.mhc_post_a.ptr, static_cast<uint8_t *>(sb.mhc_post_a.ptr) + off * row_pre_bytes,  nr * row_pre_bytes,  cfg_.async_stream) ||
+                        !rt_.memcpy_d2d(rank, lb.mhc_comb_a.ptr, static_cast<uint8_t *>(sb.mhc_comb_a.ptr) + off * row_comb_bytes, nr * row_comb_bytes, cfg_.async_stream)) {
+                        all_ok.store(false, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 4. Shared Batched Tails (ONE LM-Head + ONE dspark_main_proj across all active sequences!)
+        if (run_tails) {
+            for (const auto & tk : moe_plan.tails) {
+                if (tk.handle &&
+                    !rt_.execute_raw(*tk.handle, tk.group,
+                                     tk.inputs.data(), tk.inputs.size(),
+                                     tk.outputs.data(), tk.outputs.size(), cfg_.async_stream)) {
+                    std::fprintf(stderr, "[dsv41] ERROR: batched-tail execute_raw failed rank=%d role='%s'\n",
+                                 rank, tk.handle->role.c_str());
+                    std::fflush(stderr);
+                    all_ok.store(false, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        rt_.sync(rank);
+    });
+    if (dsv41_profile_enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_iso0).count();
+        std::fprintf(stderr, "[dsv41-prof] iso40l n_seq=%zu T_moe=%d zc=%d tails=%d %.2f ms\n",
+                     items.size(), moe_rows, use_zerocopy ? 1 : 0, run_tails ? 1 : 0, ms);
+        std::fflush(stderr);
+    }
+    return all_ok.load(std::memory_order_acquire);
+}
+
+// ============================================================================
+// P1: Native In-Process DSpark 3-Layer MTP + AVX2 Markov Speculative Drafter
+// ============================================================================
+
+namespace {
+
+inline float dsv41_dot_f32_scalar(const float * a, const float * b, int n) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int   i  = 0;
+    for (; i + 4 <= n; i += 4) {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static float dsv41_dot_f32_avx2(const float * a, const float * b, int n) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int    i    = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, acc0);
+    float s = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]) + (tmp[4] + tmp[5]) + (tmp[6] + tmp[7]);
+    for (; i < n; ++i) s += a[i] * b[i];
+    return s;
+}
+#endif
+
+inline float dsv41_dot_f32(const float * a, const float * b, int n) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (has_avx2) return dsv41_dot_f32_avx2(a, b, n);
+#endif
+    return dsv41_dot_f32_scalar(a, b, n);
+}
+
+}  // namespace
+
+bool dsv41_rank_engine::build_mtp_exec_plan() {
+    if (!ready_ || !mtp_aux_.loaded) return false;
+    const int    rows       = DSV41_DSPARK_MTP_ROWS;
+    const size_t h_bytes    = (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t res_bytes  = (size_t) rows * DSV41_HC_STREAMS * h_bytes;
+    const size_t full_elems = (size_t) rows * (size_t) cfg_.hidden;
+    const size_t full_bytes = full_elems * sizeof(uint16_t);
+    const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+    const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+    const size_t rot_bytes  = (size_t) rows * 32u * sizeof(float);
+    const size_t wkv_bytes  = (size_t) DSV41_DSPARK_WIN_SIZE * 512u * sizeof(uint16_t);
+    const size_t wval_bytes = (size_t) DSV41_DSPARK_WIN_SIZE;
+    const size_t log_bytes  = (size_t) rows * (size_t) mtp_aux_.vocab_shard * sizeof(uint16_t);
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        const mc_kernel_handle * ka = resolve_dspark_mtp_attn(r);
+        const mc_kernel_handle * km = resolve_dspark_mtp_moe(r);
+        const mc_kernel_handle * kh = resolve_dspark_mtp_head(r);
+        if (!ka || !km || !kh || !weights_[(size_t) r].mtp_loaded) return false;
+
+        auto & mb = mtp_bufs_[(size_t) r];
+        if (!mb.allocated) {
+            mb.residual     = rt_.alloc(r, res_bytes);
+            mb.residual_alt = rt_.alloc(r, res_bytes);
+            mb.attn_full    = rt_.alloc(r, full_bytes);
+            mb.moe_partial  = rt_.alloc(r, full_bytes);
+            mb.ar_recv      = rt_.alloc(r, full_bytes);
+            mb.mhc_pre_a    = rt_.alloc(r, pre_bytes);
+            mb.mhc_pre_b    = rt_.alloc(r, pre_bytes);
+            mb.mhc_post_a   = rt_.alloc(r, pre_bytes);
+            mb.mhc_post_b   = rt_.alloc(r, pre_bytes);
+            mb.mhc_comb_a   = rt_.alloc(r, comb_bytes);
+            mb.mhc_comb_b   = rt_.alloc(r, comb_bytes);
+            mb.valid_mask   = rt_.alloc(r, (size_t) rows);
+            mb.cos          = rt_.alloc(r, rot_bytes);
+            mb.sin          = rt_.alloc(r, rot_bytes);
+            for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+                mb.window_kv[(size_t) st]    = rt_.alloc(r, wkv_bytes);
+                mb.window_valid[(size_t) st] = rt_.alloc(r, wval_bytes);
+            }
+            mb.logits_out = rt_.alloc(r, log_bytes);
+            mb.allocated  = (mb.logits_out.ptr != nullptr);
+            if (!mb.allocated) return false;
+            mtp_logits_host_[(size_t) r].resize((size_t) rows * (size_t) mtp_aux_.vocab_shard, 0);
+        }
+
+        auto & plan = mtp_plans_[(size_t) r];
+        plan        = {};
+        plan.stages.resize(DSV41_DSPARK_MTP_STAGES);
+        const auto & rw = weights_[(size_t) r];
+
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            auto & sl = plan.stages[(size_t) st];
+            std::map<std::string, mc_io_tensor> in_a = {
+                { "residual",     { mb.residual.ptr, res_bytes } },
+                { "incoming_pre", { mb.mhc_pre_a.ptr, pre_bytes } },
+                { "prev_branch",  { mb.ar_recv.ptr, full_bytes } },
+                { "prev_post",    { mb.mhc_post_a.ptr, pre_bytes } },
+                { "prev_comb",    { mb.mhc_comb_a.ptr, comb_bytes } },
+                { "cos",          { mb.cos.ptr, rot_bytes } },
+                { "sin",          { mb.sin.ptr, rot_bytes } },
+                { "window_kv",    { mb.window_kv[(size_t) st].ptr, wkv_bytes } },
+                { "window_valid", { mb.window_valid[(size_t) st].ptr, wval_bytes } },
+            };
+            for (const auto & [wn, wb] : rw.mtp_attn[(size_t) st]) {
+                if (wb.ptr) in_a[wn] = { wb.ptr, wb.bytes };
+            }
+            const std::map<std::string, mc_io_tensor> out_a = {
+                { "residual_out", { mb.residual_alt.ptr, res_bytes } },
+                { "next_pre",     { mb.mhc_pre_b.ptr, pre_bytes } },
+                { "partial",      { mb.attn_full.ptr, full_bytes } },
+                { "post",         { mb.mhc_post_b.ptr, pre_bytes } },
+                { "comb",         { mb.mhc_comb_b.ptr, comb_bytes } },
+            };
+            if (!dsv41_bind_named_io(*ka, in_a, out_a, sl.attn, 0)) {
+                std::fprintf(stderr, "[dsv41] ERROR: mtp_attn bind failed rank=%d stage=%d\n", r, st);
+                std::fflush(stderr);
+                return false;
+            }
+
+            std::map<std::string, mc_io_tensor> in_m = {
+                { "residual",     { mb.residual_alt.ptr, res_bytes } },
+                { "incoming_pre", { mb.mhc_pre_b.ptr, pre_bytes } },
+                { "prev_branch",  { mb.attn_full.ptr, full_bytes } },
+                { "prev_post",    { mb.mhc_post_b.ptr, pre_bytes } },
+                { "prev_comb",    { mb.mhc_comb_b.ptr, comb_bytes } },
+                { "valid",        { mb.valid_mask.ptr, (size_t) rows } },
+            };
+            for (const auto & [wn, wb] : rw.mtp_moe[(size_t) st]) {
+                if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+            }
+            const std::map<std::string, mc_io_tensor> out_m = {
+                { "residual_out", { mb.residual.ptr, res_bytes } },
+                { "next_pre",     { mb.mhc_pre_a.ptr, pre_bytes } },
+                { "partial",      { mb.moe_partial.ptr, full_bytes } },
+                { "post",         { mb.mhc_post_a.ptr, pre_bytes } },
+                { "comb",         { mb.mhc_comb_a.ptr, comb_bytes } },
+            };
+            if (!dsv41_bind_named_io(*km, in_m, out_m, sl.moe, 0)) {
+                std::fprintf(stderr, "[dsv41] ERROR: mtp_moe bind failed rank=%d stage=%d\n", r, st);
+                std::fflush(stderr);
+                return false;
+            }
+            sl.ar_send  = mb.moe_partial.ptr;
+            sl.ar_recv  = mb.ar_recv.ptr;
+            sl.ar_count = full_elems;
+        }
+
+        std::map<std::string, mc_io_tensor> in_h = {
+            { "residual",     { mb.residual.ptr, res_bytes } },
+            { "incoming_pre", { mb.mhc_pre_a.ptr, pre_bytes } },
+            { "prev_branch",  { mb.ar_recv.ptr, full_bytes } },
+            { "prev_post",    { mb.mhc_post_a.ptr, pre_bytes } },
+            { "prev_comb",    { mb.mhc_comb_a.ptr, comb_bytes } },
+            { "norm_weight",  { rw.mtp_norm.ptr, rw.mtp_norm.bytes } },
+        };
+        if (auto it = rw.lm_head.find("head_weight"); it != rw.lm_head.end() && it->second.ptr) {
+            in_h["head_weight"] = { it->second.ptr, it->second.bytes };
+        }
+        if (auto it = rw.lm_head.find("head_scale"); it != rw.lm_head.end() && it->second.ptr) {
+            in_h["head_scale"] = { it->second.ptr, it->second.bytes };
+        }
+        const std::map<std::string, mc_io_tensor> out_h = {
+            { "out_logits", { mb.logits_out.ptr, log_bytes } },
+        };
+        if (!dsv41_bind_named_io(*kh, in_h, out_h, plan.head, 0)) {
+            std::fprintf(stderr, "[dsv41] ERROR: mtp_head bind failed rank=%d\n", r);
+            std::fflush(stderr);
+            return false;
+        }
+        plan.ready = true;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                                   max_seqs,
+                                                    std::vector<dsv41_mtp_rank_buffers> & bufs_vec,
+                                                    std::vector<dsv41_mtp_exec_plan> &    plans_vec,
+                                                    std::vector<std::vector<uint16_t>> &  logits_host_vec) {
+    if (!ready_ || !mtp_aux_.loaded || (max_seqs != DSV41_DSPARK_MTP_BATCH_SEQS && max_seqs != DSV41_DSPARK_MTP_BATCH8_SEQS)) {
+        return false;
+    }
+    const bool   is8        = (max_seqs == DSV41_DSPARK_MTP_BATCH8_SEQS);
+    const int    rows       = max_seqs * DSV41_DSPARK_MTP_ROWS;
+    const size_t h_bytes    = (size_t) cfg_.hidden * sizeof(uint16_t);
+    const size_t res_bytes  = (size_t) rows * DSV41_HC_STREAMS * h_bytes;
+    const size_t full_elems = (size_t) rows * (size_t) cfg_.hidden;
+    const size_t full_bytes = full_elems * sizeof(uint16_t);
+    const size_t pre_bytes  = (size_t) rows * DSV41_HC_STREAMS * sizeof(float);
+    const size_t comb_bytes = (size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS * sizeof(float);
+    const size_t rot_bytes  = (size_t) rows * 32u * sizeof(float);
+    const size_t wkv_bytes  = (size_t) max_seqs * (size_t) DSV41_DSPARK_WIN_SIZE * 512u * sizeof(uint16_t);
+    const size_t wval_bytes = (size_t) max_seqs * (size_t) DSV41_DSPARK_WIN_SIZE;
+    const size_t log_bytes  = (size_t) rows * (size_t) mtp_aux_.vocab_shard * sizeof(uint16_t);
+
+    auto get_k = [&](int r, const mc_kernel_handle *& ka, const mc_kernel_handle *& km, const mc_kernel_handle *& kh) {
+        if (is8) {
+            ka = resolve_dspark_mtp_attn_batched8(r);
+            km = resolve_dspark_mtp_moe_t64(r);
+            kh = resolve_dspark_mtp_head_t64(r);
+        } else {
+            ka = resolve_dspark_mtp_attn_batched(r);
+            km = resolve_dspark_mtp_moe_t32(r);
+            kh = resolve_dspark_mtp_head_t32(r);
+        }
+    };
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        const mc_kernel_handle * ka = nullptr;
+        const mc_kernel_handle * km = nullptr;
+        const mc_kernel_handle * kh = nullptr;
+        get_k(r, ka, km, kh);
+        if (!ka || !km || !kh || !weights_[(size_t) r].mtp_loaded) return false;
+    }
+
+    for (int r = 0; r < cfg_.world; ++r) {
+        if (ar_host_buf_[(size_t) r].size() < full_elems) {
+            ar_host_buf_[(size_t) r].assign(full_elems, 0);
+        }
+        const mc_kernel_handle * ka = nullptr;
+        const mc_kernel_handle * km = nullptr;
+        const mc_kernel_handle * kh = nullptr;
+        get_k(r, ka, km, kh);
+        auto & mb = bufs_vec[(size_t) r];
+        if (!mb.allocated) {
+            mb.residual     = rt_.alloc(r, res_bytes);
+            mb.residual_alt = rt_.alloc(r, res_bytes);
+            mb.attn_full    = rt_.alloc(r, full_bytes);
+            mb.moe_partial  = rt_.alloc(r, full_bytes);
+            mb.ar_recv      = rt_.alloc(r, full_bytes);
+            mb.mhc_pre_a    = rt_.alloc(r, pre_bytes);
+            mb.mhc_pre_b    = rt_.alloc(r, pre_bytes);
+            mb.mhc_post_a   = rt_.alloc(r, pre_bytes);
+            mb.mhc_post_b   = rt_.alloc(r, pre_bytes);
+            mb.mhc_comb_a   = rt_.alloc(r, comb_bytes);
+            mb.mhc_comb_b   = rt_.alloc(r, comb_bytes);
+            mb.valid_mask   = rt_.alloc(r, (size_t) rows);
+            mb.cos          = rt_.alloc(r, rot_bytes);
+            mb.sin          = rt_.alloc(r, rot_bytes);
+            for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+                mb.window_kv[(size_t) st]    = rt_.alloc(r, wkv_bytes);
+                mb.window_valid[(size_t) st] = rt_.alloc(r, wval_bytes);
+            }
+            mb.logits_out = rt_.alloc(r, log_bytes);
+            mb.allocated  = (mb.logits_out.ptr != nullptr);
+            if (!mb.allocated) return false;
+            logits_host_vec[(size_t) r].resize((size_t) rows * (size_t) mtp_aux_.vocab_shard, 0);
+        }
+
+        auto & plan = plans_vec[(size_t) r];
+        plan        = {};
+        plan.stages.resize(DSV41_DSPARK_MTP_STAGES);
+        const auto & rw = weights_[(size_t) r];
+
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            auto & sl = plan.stages[(size_t) st];
+            std::map<std::string, mc_io_tensor> in_a = {
+                { "residual",     { mb.residual.ptr, res_bytes } },
+                { "incoming_pre", { mb.mhc_pre_a.ptr, pre_bytes } },
+                { "prev_branch",  { mb.ar_recv.ptr, full_bytes } },
+                { "prev_post",    { mb.mhc_post_a.ptr, pre_bytes } },
+                { "prev_comb",    { mb.mhc_comb_a.ptr, comb_bytes } },
+                { "cos",          { mb.cos.ptr, rot_bytes } },
+                { "sin",          { mb.sin.ptr, rot_bytes } },
+                { "window_kv",    { mb.window_kv[(size_t) st].ptr, wkv_bytes } },
+                { "window_valid", { mb.window_valid[(size_t) st].ptr, wval_bytes } },
+            };
+            for (const auto & [wn, wb] : rw.mtp_attn[(size_t) st]) {
+                if (wb.ptr) in_a[wn] = { wb.ptr, wb.bytes };
+            }
+            const std::map<std::string, mc_io_tensor> out_a = {
+                { "residual_out", { mb.residual_alt.ptr, res_bytes } },
+                { "next_pre",     { mb.mhc_pre_b.ptr, pre_bytes } },
+                { "partial",      { mb.attn_full.ptr, full_bytes } },
+                { "post",         { mb.mhc_post_b.ptr, pre_bytes } },
+                { "comb",         { mb.mhc_comb_b.ptr, comb_bytes } },
+            };
+            if (!dsv41_bind_named_io(*ka, in_a, out_a, sl.attn, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    std::fprintf(stderr, "[dsv41] ERROR: mtp_attn_batched(B=%d) bind failed rank=%d stage=%d\n", max_seqs, r, st);
+                    std::fflush(stderr);
+                    return false;
+                }
+                sl.attn.handle  = ka;
+                sl.attn.group   = 0;
+                sl.attn.inputs  = { { mb.residual.ptr, res_bytes } };
+                sl.attn.outputs = { { mb.attn_full.ptr, full_bytes } };
+            }
+
+            std::map<std::string, mc_io_tensor> in_m = {
+                { "residual",     { mb.residual_alt.ptr, res_bytes } },
+                { "incoming_pre", { mb.mhc_pre_b.ptr, pre_bytes } },
+                { "prev_branch",  { mb.attn_full.ptr, full_bytes } },
+                { "prev_post",    { mb.mhc_post_b.ptr, pre_bytes } },
+                { "prev_comb",    { mb.mhc_comb_b.ptr, comb_bytes } },
+                { "valid",        { mb.valid_mask.ptr, (size_t) rows } },
+            };
+            for (const auto & [wn, wb] : rw.mtp_moe[(size_t) st]) {
+                if (wb.ptr) in_m[wn] = { wb.ptr, wb.bytes };
+            }
+            const std::map<std::string, mc_io_tensor> out_m = {
+                { "residual_out", { mb.residual.ptr, res_bytes } },
+                { "next_pre",     { mb.mhc_pre_a.ptr, pre_bytes } },
+                { "partial",      { mb.moe_partial.ptr, full_bytes } },
+                { "post",         { mb.mhc_post_a.ptr, pre_bytes } },
+                { "comb",         { mb.mhc_comb_a.ptr, comb_bytes } },
+            };
+            if (!dsv41_bind_named_io(*km, in_m, out_m, sl.moe, 0)) {
+                if (rt_.kind() == mc_backend_kind::AXCL) {
+                    std::fprintf(stderr, "[dsv41] ERROR: mtp_moe(T=%d) bind failed rank=%d stage=%d\n", rows, r, st);
+                    std::fflush(stderr);
+                    return false;
+                }
+                sl.moe.handle  = km;
+                sl.moe.group   = 0;
+                sl.moe.inputs  = { { mb.attn_full.ptr, full_bytes } };
+                sl.moe.outputs = { { mb.moe_partial.ptr, full_bytes } };
+            }
+            sl.ar_send  = mb.moe_partial.ptr;
+            sl.ar_recv  = mb.ar_recv.ptr;
+            sl.ar_count = full_elems;
+        }
+
+        std::map<std::string, mc_io_tensor> in_h = {
+            { "residual",     { mb.residual.ptr, res_bytes } },
+            { "incoming_pre", { mb.mhc_pre_a.ptr, pre_bytes } },
+            { "prev_branch",  { mb.ar_recv.ptr, full_bytes } },
+            { "prev_post",    { mb.mhc_post_a.ptr, pre_bytes } },
+            { "prev_comb",    { mb.mhc_comb_a.ptr, comb_bytes } },
+            { "norm_weight",  { rw.mtp_norm.ptr, rw.mtp_norm.bytes } },
+        };
+        if (auto it = rw.lm_head.find("head_weight"); it != rw.lm_head.end() && it->second.ptr) {
+            in_h["head_weight"] = { it->second.ptr, it->second.bytes };
+        }
+        if (auto it = rw.lm_head.find("head_scale"); it != rw.lm_head.end() && it->second.ptr) {
+            in_h["head_scale"] = { it->second.ptr, it->second.bytes };
+        }
+        const std::map<std::string, mc_io_tensor> out_h = {
+            { "out_logits", { mb.logits_out.ptr, log_bytes } },
+        };
+        if (!dsv41_bind_named_io(*kh, in_h, out_h, plan.head, 0)) {
+            if (rt_.kind() == mc_backend_kind::AXCL) {
+                std::fprintf(stderr, "[dsv41] ERROR: mtp_head(T=%d) bind failed rank=%d\n", rows, r);
+                std::fflush(stderr);
+                return false;
+            }
+            plan.head.handle  = kh;
+            plan.head.group   = 0;
+            plan.head.inputs  = { { mb.residual.ptr, res_bytes } };
+            plan.head.outputs = { { mb.logits_out.ptr, log_bytes } };
+        }
+        plan.ready = true;
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::build_mtp_batched_exec_plan() {
+    return build_mtp_batched_plan_impl(DSV41_DSPARK_MTP_BATCH_SEQS, mtp_bat_bufs_, mtp_bat_plans_, mtp_bat_logits_host_);
+}
+
+bool dsv41_rank_engine::build_mtp_batched8_exec_plan() {
+    return build_mtp_batched_plan_impl(DSV41_DSPARK_MTP_BATCH8_SEQS, mtp_bat8_bufs_, mtp_bat8_plans_, mtp_bat8_logits_host_);
+}
+
+bool dsv41_rank_engine::dspark_mtp_ready() const {
+    return ready_ && mtp_aux_.loaded && !mtp_plans_.empty() && mtp_plans_[0].ready;
+}
+
+bool dsv41_rank_engine::dspark_mtp_batched_ready() const {
+    return ready_ && mtp_aux_.loaded && !mtp_bat_plans_.empty() && mtp_bat_plans_[0].ready;
+}
+
+bool dsv41_rank_engine::dspark_mtp_batched8_ready() const {
+    return ready_ && mtp_aux_.loaded && !mtp_bat8_plans_.empty() && mtp_bat8_plans_[0].ready;
+}
+
+void dsv41_rank_engine::reset_dspark_window_kv(int slot_id, int pos_from) {
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    if (pos_from <= 0) {
+        mtp_win_pos_host_[(size_t) sl].fill(-1);
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            std::fill(mtp_win_kv_host_[(size_t) sl][(size_t) st].begin(),
+                      mtp_win_kv_host_[(size_t) sl][(size_t) st].end(), 0);
+            std::fill(mtp_win_val_host_[(size_t) sl][(size_t) st].begin(),
+                      mtp_win_val_host_[(size_t) sl][(size_t) st].end(), 0);
+        }
+        return;
+    }
+    auto & wpos = mtp_win_pos_host_[(size_t) sl];
+    for (int w = 0; w < DSV41_DSPARK_WIN_SIZE; ++w) {
+        if (wpos[(size_t) w] >= pos_from) {
+            wpos[(size_t) w] = -1;
+            for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+                mtp_win_val_host_[(size_t) sl][(size_t) st][(size_t) w] = 0u;
+            }
+        }
+    }
+}
+
+int dsv41_rank_engine::dspark_window_valid_count(int slot_id) const {
+    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    int cnt = 0;
+    for (uint8_t v : mtp_win_val_host_[(size_t) sl][0]) {
+        if (v) ++cnt;
+    }
+    return cnt;
+}
+
+vocab_shard_top1 dsv41_markov_shard_argmax_exact(const uint16_t * base_bf16,
+                                                 const float *    head_f32,
+                                                 const float *    head_row_norm_f32,
+                                                 const float *    prev_emb_f32,
+                                                 float            emb_norm,
+                                                 int              v_shard,
+                                                 int              mrank,
+                                                 int              vocab_offset,
+                                                 float            initial_lb) {
+    vocab_shard_top1 res;
+    if (!base_bf16 || !head_f32 || !head_row_norm_f32 || !prev_emb_f32 || v_shard <= 0 || mrank <= 0) {
+        return res;
+    }
+    // Seed with the highest base-logit token so Cauchy-Schwarz prunes >99% of rows immediately.
+    int   seed_j = 0;
+    float seed_b = bf16_to_f32(base_bf16[0]);
+    for (int j = 1; j < v_shard; ++j) {
+        const float b = bf16_to_f32(base_bf16[j]);
+        if (b > seed_b) {
+            seed_b = b;
+            seed_j = j;
+        }
+    }
+    float bv = seed_b + dsv41_dot_f32(head_f32 + (size_t) seed_j * (size_t) mrank, prev_emb_f32, mrank);
+    int   bj = seed_j;
+    float lb = std::max(bv, initial_lb);
+
+    // Exact Cauchy-Schwarz branch-and-bound: dot(u, v) <= ||u||_2 * ||v||_2 (+ 1e-4 fp32 margin).
+    for (int j = 0; j < v_shard; ++j) {
+        const float b = bf16_to_f32(base_bf16[j]);
+        if (b + head_row_norm_f32[j] * emb_norm + 1e-4f <= lb) {
+            continue;
+        }
+        const float sc = b + dsv41_dot_f32(head_f32 + (size_t) j * (size_t) mrank, prev_emb_f32, mrank);
+        if (sc > bv) {
+            bv = sc;
+            bj = j;
+            if (bv > lb) lb = bv;
+        }
+    }
+    res.val = bv;
+    res.id  = vocab_offset + bj;
+    return res;
+}
+
+vocab_shard_top1 dsv41_markov_shard_argmax_topk(const uint16_t * base_bf16,
+                                                const float *    head_f32,
+                                                const float *    prev_emb_f32,
+                                                int              v_shard,
+                                                int              mrank,
+                                                int              vocab_offset,
+                                                int              k_cand) {
+    vocab_shard_top1 res;
+    if (!base_bf16 || !head_f32 || !prev_emb_f32 || v_shard <= 0 || mrank <= 0) {
+        return res;
+    }
+    const int K = std::clamp(k_cand, 1, v_shard);
+    // Maintain a tiny min-heap of the Top-K base logits (O(v_shard) scan with >98% fast reject).
+    struct cand_t {
+        float b;
+        int   j;
+    };
+    std::vector<cand_t> heap;
+    heap.reserve((size_t) K);
+    auto sift_down = [&](int idx) {
+        const int n = (int) heap.size();
+        while (true) {
+            int l = idx * 2 + 1;
+            int r = l + 1;
+            int m = idx;
+            if (l < n && heap[(size_t) l].b < heap[(size_t) m].b) m = l;
+            if (r < n && heap[(size_t) r].b < heap[(size_t) m].b) m = r;
+            if (m == idx) break;
+            std::swap(heap[(size_t) idx], heap[(size_t) m]);
+            idx = m;
+        }
+    };
+    for (int j = 0; j < K; ++j) {
+        heap.push_back({ bf16_to_f32(base_bf16[j]), j });
+    }
+    for (int i = K / 2 - 1; i >= 0; --i) sift_down(i);
+    float min_b = heap[0].b;
+    for (int j = K; j < v_shard; ++j) {
+        const float b = bf16_to_f32(base_bf16[j]);
+        if (b > min_b) {
+            heap[0] = { b, j };
+            sift_down(0);
+            min_b = heap[0].b;
+        }
+    }
+    float bv = -1e38f;
+    int   bj = heap[0].j;
+    for (const auto & c : heap) {
+        const float sc = c.b + dsv41_dot_f32(head_f32 + (size_t) c.j * (size_t) mrank, prev_emb_f32, mrank);
+        if (sc > bv) {
+            bv = sc;
+            bj = c.j;
+        }
+    }
+    res.val = bv;
+    res.id  = vocab_offset + bj;
+    return res;
+}
+
+bool dsv41_rank_engine::snapshot_dspark_main_x(int src_bank, int rows, std::vector<uint16_t> & out_bf16) {
+    if (!ready_ || rows <= 0) return false;
+    const int bank = std::clamp(src_bank, 0, DSV41_SHARED_BANK);
+    if (bufs_[(size_t) bank].empty()) return false;
+    auto & b0 = bufs_[(size_t) bank][0];
+    if (!b0.dspark_seed.ptr || rows > b0.cap_rows) return false;
+    const size_t elems  = (size_t) rows * (size_t) cfg_.hidden;
+    const size_t nbytes = elems * sizeof(uint16_t);
+    out_bf16.resize(elems);
+    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+        std::memcpy(out_bf16.data(), b0.dspark_seed.ptr, nbytes);
+        return true;
+    }
+    return rt_.memcpy_d2h(0, out_bf16.data(), b0.dspark_seed.ptr, nbytes, false);
+}
+
+bool dsv41_rank_engine::commit_dspark_main_x_host(int slot_id, const uint16_t * main_x_bf16, int n_acc,
+                                                  int accept_start_pos, multichip_scheduler * sched) {
+    if (!ready_ || !mtp_aux_.loaded || !main_x_bf16 || n_acc <= 0) return false;
+    const auto   t_cm0 = std::chrono::steady_clock::now();
+    const int    sl    = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    const size_t h     = (size_t) cfg_.hidden;
+
+    mtp_commit_f32_.resize((size_t) n_acc * h);
+    for (size_t i = 0; i < mtp_commit_f32_.size(); ++i) mtp_commit_f32_[i] = bf16_to_f32(main_x_bf16[i]);
+
+    ensure_rope_tables(std::max(4096, accept_start_pos + n_acc + 64));
+
+    // Exact match to dspark_mtp_opt.py::update_dspark_window_kv_cpu (parallelized across worker threads).
+    mtp_commit_raw_kv_.resize((size_t) DSV41_DSPARK_MTP_STAGES * (size_t) n_acc * 512u);
+    auto project_stage_range = [&](int st, int c_beg, int c_end) {
+        const float * wkv = mtp_aux_.stage_wkv_f32[(size_t) st].data();
+        for (int i = 0; i < n_acc; ++i) {
+            const float * xrow = mtp_commit_f32_.data() + (size_t) i * h;
+            float *       kv   = mtp_commit_raw_kv_.data() + ((size_t) st * (size_t) n_acc + (size_t) i) * 512u;
+            for (int c = c_beg; c < c_end; ++c) {
+                kv[c] = dsv41_dot_f32(xrow, wkv + (size_t) c * h, (int) h);
+            }
+        }
+    };
+    if (sched && cfg_.world > 1) {
+        const int chunk = 512 / cfg_.world;
+        sched->run_ranks([&](int r) {
+            const int cb = r * chunk;
+            const int ce = (r + 1 == cfg_.world) ? 512 : cb + chunk;
+            for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+                project_stage_range(st, cb, ce);
+            }
+        });
+    } else {
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            project_stage_range(st, 0, 512);
+        }
+    }
+
+    auto & wpos = mtp_win_pos_host_[(size_t) sl];
+    for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+        const float * kvn = mtp_aux_.stage_kvn_f32[(size_t) st].data();
+        auto &        wk  = mtp_win_kv_host_[(size_t) sl][(size_t) st];
+        auto &        wv  = mtp_win_val_host_[(size_t) sl][(size_t) st];
+        for (int i = 0; i < n_acc; ++i) {
+            const float * kv  = mtp_commit_raw_kv_.data() + ((size_t) st * (size_t) n_acc + (size_t) i) * 512u;
+            double        ssq = 0.0;
+            for (int c = 0; c < 512; ++c) ssq += (double) kv[c] * (double) kv[c];
+            const float inv_rms = 1.0f / std::sqrt(static_cast<float>(ssq / 512.0) + 1e-20f);
+            const int   pos_i   = std::clamp(accept_start_pos + i, 0, rope_max_pos_ - 1);
+            const int   wslot   = (accept_start_pos + i) % DSV41_DSPARK_WIN_SIZE;
+            uint16_t *  dst     = wk.data() + (size_t) wslot * 512u;
+            for (int c = 0; c < 448; ++c) {
+                dst[c] = f32_to_bf16(kv[c] * inv_rms * kvn[c]);
+            }
+            const float * cos_r = rope_cos_tbl_[0].data() + (size_t) pos_i * 32u;
+            const float * sin_r = rope_sin_tbl_[0].data() + (size_t) pos_i * 32u;
+            for (int d = 0; d < 32; ++d) {
+                const float x0       = bf16_to_f32(f32_to_bf16(kv[448 + 2 * d]     * inv_rms * kvn[448 + 2 * d]));
+                const float x1       = bf16_to_f32(f32_to_bf16(kv[448 + 2 * d + 1] * inv_rms * kvn[448 + 2 * d + 1]));
+                dst[448 + 2 * d]     = f32_to_bf16(x0 * cos_r[d] - x1 * sin_r[d]);
+                dst[448 + 2 * d + 1] = f32_to_bf16(x0 * sin_r[d] + x1 * cos_r[d]);
+            }
+            wv[(size_t) wslot] = 1u;
+            if (st == 0) wpos[(size_t) wslot] = accept_start_pos + i;
+        }
+    }
+    if (dsv41_profile_enabled()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
+        std::fprintf(stderr, "[dsv41-prof] commit_main_x slot=%d n=%d %.2f ms\n", sl, n_acc, ms);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::commit_dspark_main_x(int slot_id, int src_bank, int row_start, int n_acc, int accept_start_pos,
+                                             multichip_scheduler * sched) {
+    if (!dspark_mtp_ready() || n_acc <= 0) return false;
+    const int bank = std::clamp(src_bank, 0, DSV41_SHARED_BANK);
+    auto &    b0   = bufs_[(size_t) bank][0];
+    if (!b0.dspark_seed.ptr || row_start < 0 || row_start + n_acc > b0.cap_rows) return false;
+
+    const size_t h      = (size_t) cfg_.hidden;
+    const size_t nbytes = (size_t) n_acc * h * sizeof(uint16_t);
+    mtp_commit_bf16_.resize((size_t) n_acc * h);
+    if (rt_.kind() == mc_backend_kind::HOST_SIM) {
+        std::memcpy(mtp_commit_bf16_.data(),
+                    static_cast<const uint8_t *>(b0.dspark_seed.ptr) + (size_t) row_start * h * sizeof(uint16_t),
+                    nbytes);
+    } else if (!rt_.memcpy_d2h(0, mtp_commit_bf16_.data(),
+                               static_cast<const uint8_t *>(b0.dspark_seed.ptr) + (size_t) row_start * h * sizeof(uint16_t),
+                               nbytes, false)) {
+        return false;
+    }
+    return commit_dspark_main_x_host(slot_id, mtp_commit_bf16_.data(), n_acc, accept_start_pos, sched);
+}
+
+int dsv41_rank_engine::propose_dspark_draft(int                             slot_id,
+                                            const dsv41_safetensors_index & idx,
+                                            int32_t                         anchor_token,
+                                            int32_t                         anchor_pos,
+                                            int                             n_max,
+                                            comm_group &                    comm,
+                                            multichip_scheduler &           sched,
+                                            int32_t *                       out_drafts) {
+    if (!dspark_mtp_ready() || !out_drafts || n_max <= 0 || !idx.loaded()) return 0;
+    const int sl         = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    const int block_size = std::clamp(n_max, 1, DSV41_DSPARK_BLOCK_SIZE);
+    const int rows       = DSV41_DSPARK_MTP_ROWS;
+
+    // 1. Prepare [anchor_token, NOISE, NOISE, ...] 4-stream BF16 embeddings + L00 identity + ratio-0 RoPE
+    const int32_t noise_id = (cfg_.vocab_size > DSV41_DSPARK_NOISE_ID)
+        ? DSV41_DSPARK_NOISE_ID : std::max(0, cfg_.vocab_size - 1);
+    int32_t draft_ids[DSV41_DSPARK_MTP_ROWS];
+    draft_ids[0] = anchor_token;
+    for (int i = 1; i < rows; ++i) draft_ids[i] = noise_id;
+
+    std::vector<uint16_t> emb((size_t) rows * (size_t) cfg_.hidden, 0);
+    if (!idx.pread_embedding_rows_bf16("embed.weight", draft_ids, rows, cfg_.hidden, emb.data()) &&
+        !idx.pread_embedding_rows_bf16("model.embed_tokens.weight", draft_ids, rows, cfg_.hidden, emb.data())) {
+        return 0;
+    }
+    const size_t row_bytes = (size_t) cfg_.hidden * sizeof(uint16_t);
+    std::vector<uint16_t> res4((size_t) rows * DSV41_HC_STREAMS * (size_t) cfg_.hidden);
+    for (int t = 0; t < rows; ++t) {
+        const uint16_t * src = emb.data() + (size_t) t * (size_t) cfg_.hidden;
+        for (int st = 0; st < DSV41_HC_STREAMS; ++st) {
+            std::memcpy(res4.data() + ((size_t) t * DSV41_HC_STREAMS + (size_t) st) * (size_t) cfg_.hidden, src, row_bytes);
+        }
+    }
+
+    std::vector<uint16_t> l00_branch((size_t) rows * (size_t) cfg_.hidden, 0);
+    std::vector<float>    l00_post((size_t) rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_pre((size_t) rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_comb((size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+    std::vector<uint8_t>  vmask((size_t) rows, 0u);
+    for (int t = 0; t < rows; ++t) {
+        l00_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
+        for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
+            l00_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+        }
+        if (t < block_size) vmask[(size_t) t] = 1u;
+    }
+
+    ensure_rope_tables(std::max(4096, anchor_pos + rows + 64));
+    std::vector<float> hcos((size_t) rows * 32u), hsin((size_t) rows * 32u);
+    for (int t = 0; t < rows; ++t) {
+        const int p = std::clamp(anchor_pos + t, 0, rope_max_pos_ - 1);
+        std::memcpy(hcos.data() + (size_t) t * 32u, rope_cos_tbl_[0].data() + (size_t) p * 32u, 32u * sizeof(float));
+        std::memcpy(hsin.data() + (size_t) t * 32u, rope_sin_tbl_[0].data() + (size_t) p * 32u, 32u * sizeof(float));
+    }
+
+    // 2. Upload + execute 3 MTP stages + MTP head + D2H copy base logits across all 4 cards in parallel!
+    // Async H2D is safe because rt_.sync(rank) completes inside sched.run_ranks before host vectors go out of scope.
+    const auto t_mtp0 = std::chrono::steady_clock::now();
+    const size_t copy_elems = (size_t) block_size * (size_t) mtp_aux_.vocab_shard;
+    std::atomic<bool> all_ok{ true };
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        auto &       mb   = mtp_bufs_[(size_t) rank];
+        const auto & plan = mtp_plans_[(size_t) rank];
+        uint16_t *   ar_h = ar_host_buf_[(size_t) rank].data();
+
+        if (!rt_.memcpy_h2d(rank, mb.residual.ptr,   res4.data(),       res4.size() * sizeof(uint16_t), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.ar_recv.ptr,    l00_branch.data(), l00_branch.size() * sizeof(uint16_t), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_post_a.ptr, l00_post.data(),   l00_post.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_pre_a.ptr,  l00_pre.data(),    l00_pre.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_comb_a.ptr, l00_comb.data(),   l00_comb.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.valid_mask.ptr, vmask.data(),      vmask.size(), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.cos.ptr,        hcos.data(),       hcos.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.sin.ptr,        hsin.data(),       hsin.size() * sizeof(float), cfg_.async_stream)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            const auto & wk = mtp_win_kv_host_[(size_t) sl][(size_t) st];
+            const auto & wv = mtp_win_val_host_[(size_t) sl][(size_t) st];
+            if (!rt_.memcpy_h2d(rank, mb.window_kv[(size_t) st].ptr, wk.data(), wk.size() * sizeof(uint16_t), cfg_.async_stream) ||
+                !rt_.memcpy_h2d(rank, mb.window_valid[(size_t) st].ptr, wv.data(), wv.size(), cfg_.async_stream)) {
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            const auto & layer = plan.stages[(size_t) st];
+            if (!rt_.execute_raw(*layer.attn.handle, layer.attn.group,
+                                 layer.attn.inputs.data(), layer.attn.inputs.size(),
+                                 layer.attn.outputs.data(), layer.attn.outputs.size(), cfg_.async_stream) ||
+                !rt_.execute_raw(*layer.moe.handle, layer.moe.group,
+                                 layer.moe.inputs.data(), layer.moe.inputs.size(),
+                                 layer.moe.outputs.data(), layer.moe.outputs.size(), cfg_.async_stream)) {
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (comm.world() > 1 && layer.ar_count > 0 && layer.ar_send && layer.ar_recv) {
+                if (rt_.kind() == mc_backend_kind::AXCL &&
+                    rt_.ccl_allreduce_bf16(rank, layer.ar_send, layer.ar_recv, layer.ar_count, /*on_comm_stream=*/false)) {
+                } else {
+                    const size_t nbytes = layer.ar_count * sizeof(uint16_t);
+                    rt_.sync(rank);
+                    rt_.memcpy_d2h(rank, ar_h, layer.ar_send, nbytes, false);
+                    comm.all_reduce_sum_bf16(rank, ar_h, layer.ar_count);
+                    rt_.memcpy_h2d(rank, layer.ar_recv, ar_h, nbytes, false);
+                }
+            }
+        }
+        if (!rt_.execute_raw(*plan.head.handle, plan.head.group,
+                             plan.head.inputs.data(), plan.head.inputs.size(),
+                             plan.head.outputs.data(), plan.head.outputs.size(), cfg_.async_stream)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        rt_.sync(rank);
+        if (!rt_.memcpy_d2h(rank, mtp_logits_host_[(size_t) rank].data(), mb.logits_out.ptr,
+                            copy_elems * sizeof(uint16_t), false)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+    });
+    if (!all_ok.load(std::memory_order_acquire)) return 0;
+
+    // 3. 4-rank parallel Exact Cauchy-Schwarz Pruned AVX2 Markov 5-step decode (100% bit-exact, <1 ms!)
+    const auto    t_mk0  = std::chrono::steady_clock::now();
+    const int     v_sh   = mtp_aux_.vocab_shard;
+    const int     mrank  = mtp_aux_.markov_rank;
+    const float * emb_tb = mtp_aux_.markov_embed_f32.data();
+    int32_t       prev_t = std::clamp(anchor_token, 0, std::max(0, mtp_aux_.vocab_size - 1));
+
+    const int topk_tot  = dsv41_markov_topk_from_env();
+    const int topk_rank = topk_tot > 0 ? std::max(32, (topk_tot + cfg_.world - 1) / std::max(1, cfg_.world)) : 0;
+    std::vector<vocab_shard_top1> rank_best((size_t) cfg_.world);
+    for (int di = 0; di < block_size; ++di) {
+        const float * prev_emb = emb_tb + (size_t) prev_t * (size_t) mrank;
+        if (topk_rank > 0) {
+            sched.run_ranks([&](int rank) {
+                const uint16_t * base_row = mtp_logits_host_[(size_t) rank].data() + (size_t) di * (size_t) v_sh;
+                const float *    head_w   = mtp_aux_.markov_head_shard_f32[(size_t) rank].data();
+                rank_best[(size_t) rank]  = dsv41_markov_shard_argmax_topk(
+                    base_row, head_w, prev_emb, v_sh, mrank, rank * v_sh, topk_rank);
+            });
+        } else {
+            const float emb_norm = std::sqrt(std::max(0.0f, dsv41_dot_f32(prev_emb, prev_emb, mrank)));
+            float global_lb = -1e38f;
+            for (int r = 0; r < cfg_.world; ++r) {
+                const uint16_t * br = mtp_logits_host_[(size_t) r].data() + (size_t) di * (size_t) v_sh;
+                int   j0 = 0;
+                float b0 = bf16_to_f32(br[0]);
+                for (int j = 1; j < v_sh; ++j) {
+                    const float b = bf16_to_f32(br[j]);
+                    if (b > b0) { b0 = b; j0 = j; }
+                }
+                const float * hw = mtp_aux_.markov_head_shard_f32[(size_t) r].data();
+                const float   sc = b0 + dsv41_dot_f32(hw + (size_t) j0 * (size_t) mrank, prev_emb, mrank);
+                if (sc > global_lb) global_lb = sc;
+            }
+            sched.run_ranks([&](int rank) {
+                const uint16_t * base_row = mtp_logits_host_[(size_t) rank].data() + (size_t) di * (size_t) v_sh;
+                const float *    head_w   = mtp_aux_.markov_head_shard_f32[(size_t) rank].data();
+                const float *    head_nrm = mtp_aux_.markov_head_row_norm_f32[(size_t) rank].data();
+                rank_best[(size_t) rank]  = dsv41_markov_shard_argmax_exact(
+                    base_row, head_w, head_nrm, prev_emb, emb_norm, v_sh, mrank, rank * v_sh, global_lb);
+            });
+        }
+        const vocab_shard_top1 best = dsv41_reduce_vocab_top1(rank_best.data(), cfg_.world);
+        out_drafts[di]              = best.id;
+        prev_t                      = std::clamp(best.id, 0, std::max(0, mtp_aux_.vocab_size - 1));
+    }
+    if (dsv41_profile_enabled()) {
+        const double mtp_ms = std::chrono::duration<double, std::milli>(t_mk0 - t_mtp0).count();
+        const double mk_ms  = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mk0).count();
+        std::fprintf(stderr, "[dsv41-prof] propose slot=%d k=%d mtp_npu=%.2f ms markov_cpu=%.2f ms\n",
+                     sl, block_size, mtp_ms, mk_ms);
+        std::fflush(stderr);
+    }
+    return block_size;
+}
+
+bool dsv41_rank_engine::propose_dspark_draft_batch_impl(int                                   max_seqs,
+                                                        int                                   n_batch,
+                                                        const int *                           slot_ids,
+                                                        const dsv41_safetensors_index &       idx,
+                                                        const int32_t *                       anchor_tokens,
+                                                        const int32_t *                       anchor_pos,
+                                                        const int *                           n_max_per_seq,
+                                                        comm_group &                          comm,
+                                                        multichip_scheduler &                 sched,
+                                                        int32_t * const *                     out_drafts,
+                                                        int32_t *                             out_n_drafts,
+                                                        std::vector<dsv41_mtp_rank_buffers> & bufs_vec,
+                                                        std::vector<dsv41_mtp_exec_plan> &    plans_vec,
+                                                        std::vector<std::vector<uint16_t>> &  logits_host_vec) {
+    if (n_batch <= 0 || n_batch > max_seqs || !slot_ids || !anchor_tokens || !anchor_pos ||
+        !n_max_per_seq || !out_drafts || !out_n_drafts || !idx.loaded()) {
+        return false;
+    }
+
+    const int     rows     = max_seqs * DSV41_DSPARK_MTP_ROWS;
+    const int32_t noise_id = (cfg_.vocab_size > DSV41_DSPARK_NOISE_ID)
+        ? DSV41_DSPARK_NOISE_ID : std::max(0, cfg_.vocab_size - 1);
+    std::vector<int>     eff_slots((size_t) n_batch, 0);
+    std::vector<int>     block_sizes((size_t) n_batch, 1);
+    std::vector<int32_t> draft_ids((size_t) rows, noise_id);
+
+    int max_pos = 4096;
+    for (int bi = 0; bi < n_batch; ++bi) {
+        eff_slots[(size_t) bi]   = std::clamp(slot_ids[bi], 0, DSV41_MAX_SLOTS - 1);
+        block_sizes[(size_t) bi] = std::clamp(n_max_per_seq[bi], 1, DSV41_DSPARK_BLOCK_SIZE);
+        draft_ids[(size_t) (bi * DSV41_DSPARK_MTP_ROWS)] = anchor_tokens[bi];
+        if (anchor_pos[bi] + DSV41_DSPARK_MTP_ROWS + 64 > max_pos) {
+            max_pos = anchor_pos[bi] + DSV41_DSPARK_MTP_ROWS + 64;
+        }
+    }
+
+    // 1. Pack embeddings (anchor + NOISE), L00 identity mHC, valid_mask, ratio-0 RoPE, and B-lane window KV.
+    std::vector<uint16_t> emb((size_t) rows * (size_t) cfg_.hidden, 0);
+    if (!idx.pread_embedding_rows_bf16("embed.weight", draft_ids.data(), n_batch * DSV41_DSPARK_MTP_ROWS,
+                                       cfg_.hidden, emb.data()) &&
+        !idx.pread_embedding_rows_bf16("model.embed_tokens.weight", draft_ids.data(), n_batch * DSV41_DSPARK_MTP_ROWS,
+                                       cfg_.hidden, emb.data())) {
+        return false;
+    }
+    const size_t row_bytes = (size_t) cfg_.hidden * sizeof(uint16_t);
+    std::vector<uint16_t> res4((size_t) rows * DSV41_HC_STREAMS * (size_t) cfg_.hidden, 0);
+    for (int t = 0; t < n_batch * DSV41_DSPARK_MTP_ROWS; ++t) {
+        const uint16_t * src = emb.data() + (size_t) t * (size_t) cfg_.hidden;
+        for (int st = 0; st < DSV41_HC_STREAMS; ++st) {
+            std::memcpy(res4.data() + ((size_t) t * DSV41_HC_STREAMS + (size_t) st) * (size_t) cfg_.hidden, src, row_bytes);
+        }
+    }
+
+    std::vector<uint16_t> l00_branch((size_t) rows * (size_t) cfg_.hidden, 0);
+    std::vector<float>    l00_post((size_t) rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_pre((size_t) rows * DSV41_HC_STREAMS, 0.0f);
+    std::vector<float>    l00_comb((size_t) rows * DSV41_HC_STREAMS * DSV41_HC_STREAMS, 0.0f);
+    std::vector<uint8_t>  vmask((size_t) rows, 0u);
+    for (int t = 0; t < rows; ++t) {
+        l00_pre[(size_t) t * DSV41_HC_STREAMS] = 1.0f;
+        for (int d = 0; d < DSV41_HC_STREAMS; ++d) {
+            l00_comb[((size_t) t * DSV41_HC_STREAMS + (size_t) d) * DSV41_HC_STREAMS + (size_t) d] = 1.0f;
+        }
+    }
+
+    ensure_rope_tables(max_pos);
+    std::vector<float> hcos((size_t) rows * 32u, 0.0f);
+    std::vector<float> hsin((size_t) rows * 32u, 0.0f);
+    for (int bi = 0; bi < n_batch; ++bi) {
+        const int row0 = bi * DSV41_DSPARK_MTP_ROWS;
+        for (int t = 0; t < DSV41_DSPARK_MTP_ROWS; ++t) {
+            const int r = row0 + t;
+            const int p = std::clamp(anchor_pos[bi] + t, 0, rope_max_pos_ - 1);
+            std::memcpy(hcos.data() + (size_t) r * 32u, rope_cos_tbl_[0].data() + (size_t) p * 32u, 32u * sizeof(float));
+            std::memcpy(hsin.data() + (size_t) r * 32u, rope_sin_tbl_[0].data() + (size_t) p * 32u, 32u * sizeof(float));
+            if (t < block_sizes[(size_t) bi]) vmask[(size_t) r] = 1u;
+        }
+    }
+
+    const size_t win_kv_1  = (size_t) DSV41_DSPARK_WIN_SIZE * 512u;
+    const size_t win_val_1 = (size_t) DSV41_DSPARK_WIN_SIZE;
+    std::array<std::vector<uint16_t>, DSV41_DSPARK_MTP_STAGES> win_kv_pack;
+    std::array<std::vector<uint8_t>,  DSV41_DSPARK_MTP_STAGES> win_val_pack;
+    for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+        win_kv_pack[(size_t) st].assign((size_t) max_seqs * win_kv_1, 0);
+        win_val_pack[(size_t) st].assign((size_t) max_seqs * win_val_1, 0);
+        for (int bi = 0; bi < n_batch; ++bi) {
+            const int    sl = eff_slots[(size_t) bi];
+            const auto & wk = mtp_win_kv_host_[(size_t) sl][(size_t) st];
+            const auto & wv = mtp_win_val_host_[(size_t) sl][(size_t) st];
+            std::memcpy(win_kv_pack[(size_t) st].data() + (size_t) bi * win_kv_1, wk.data(), win_kv_1 * sizeof(uint16_t));
+            std::memcpy(win_val_pack[(size_t) st].data() + (size_t) bi * win_val_1, wv.data(), win_val_1);
+        }
+    }
+
+    // 2. ONE batched 3L MTP NPU pass across all 4 cards + ONE bulk D2H per card.
+    const auto        t_mtp0     = std::chrono::steady_clock::now();
+    const size_t      copy_elems = (size_t) n_batch * (size_t) DSV41_DSPARK_MTP_ROWS * (size_t) mtp_aux_.vocab_shard;
+    std::atomic<bool> all_ok{ true };
+    sched.run_ranks([&](int rank) {
+        rt_.bind_thread(rank);
+        auto &       mb   = bufs_vec[(size_t) rank];
+        const auto & plan = plans_vec[(size_t) rank];
+        uint16_t *   ar_h = ar_host_buf_[(size_t) rank].data();
+
+        if (!rt_.memcpy_h2d(rank, mb.residual.ptr,   res4.data(),       res4.size() * sizeof(uint16_t), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.ar_recv.ptr,    l00_branch.data(), l00_branch.size() * sizeof(uint16_t), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_post_a.ptr, l00_post.data(),   l00_post.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_pre_a.ptr,  l00_pre.data(),    l00_pre.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.mhc_comb_a.ptr, l00_comb.data(),   l00_comb.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.valid_mask.ptr, vmask.data(),      vmask.size(), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.cos.ptr,        hcos.data(),       hcos.size() * sizeof(float), cfg_.async_stream) ||
+            !rt_.memcpy_h2d(rank, mb.sin.ptr,        hsin.data(),       hsin.size() * sizeof(float), cfg_.async_stream)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            if (!rt_.memcpy_h2d(rank, mb.window_kv[(size_t) st].ptr, win_kv_pack[(size_t) st].data(),
+                                win_kv_pack[(size_t) st].size() * sizeof(uint16_t), cfg_.async_stream) ||
+                !rt_.memcpy_h2d(rank, mb.window_valid[(size_t) st].ptr, win_val_pack[(size_t) st].data(),
+                                win_val_pack[(size_t) st].size(), cfg_.async_stream)) {
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+        }
+        for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
+            const auto & layer = plan.stages[(size_t) st];
+            if (!rt_.execute_raw(*layer.attn.handle, layer.attn.group,
+                                 layer.attn.inputs.data(), layer.attn.inputs.size(),
+                                 layer.attn.outputs.data(), layer.attn.outputs.size(), cfg_.async_stream) ||
+                !rt_.execute_raw(*layer.moe.handle, layer.moe.group,
+                                 layer.moe.inputs.data(), layer.moe.inputs.size(),
+                                 layer.moe.outputs.data(), layer.moe.outputs.size(), cfg_.async_stream)) {
+                all_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (comm.world() > 1 && layer.ar_count > 0 && layer.ar_send && layer.ar_recv) {
+                if (rt_.kind() == mc_backend_kind::AXCL &&
+                    rt_.ccl_allreduce_bf16(rank, layer.ar_send, layer.ar_recv, layer.ar_count, /*on_comm_stream=*/false)) {
+                } else {
+                    const size_t nbytes = layer.ar_count * sizeof(uint16_t);
+                    rt_.sync(rank);
+                    rt_.memcpy_d2h(rank, ar_h, layer.ar_send, nbytes, false);
+                    comm.all_reduce_sum_bf16(rank, ar_h, layer.ar_count);
+                    rt_.memcpy_h2d(rank, layer.ar_recv, ar_h, nbytes, false);
+                }
+            }
+        }
+        if (!rt_.execute_raw(*plan.head.handle, plan.head.group,
+                             plan.head.inputs.data(), plan.head.inputs.size(),
+                             plan.head.outputs.data(), plan.head.outputs.size(), cfg_.async_stream)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+        rt_.sync(rank);
+        if (!rt_.memcpy_d2h(rank, logits_host_vec[(size_t) rank].data(), mb.logits_out.ptr,
+                            copy_elems * sizeof(uint16_t), false)) {
+            all_ok.store(false, std::memory_order_relaxed);
+            return;
+        }
+    });
+    if (!all_ok.load(std::memory_order_acquire)) return false;
+
+    // 3. Parallel multi-slot AVX2 Markov decode across host worker threads!
+    const auto    t_mk0     = std::chrono::steady_clock::now();
+    const int     v_sh      = mtp_aux_.vocab_shard;
+    const int     mrank     = mtp_aux_.markov_rank;
+    const float * emb_tb    = mtp_aux_.markov_embed_f32.data();
+    const int     topk_tot  = dsv41_markov_topk_from_env();
+    const int     topk_rank = topk_tot > 0 ? std::max(32, (topk_tot + cfg_.world - 1) / std::max(1, cfg_.world)) : 0;
+
+    sched.run_ranks([&](int tid) {
+        std::vector<vocab_shard_top1> rank_best((size_t) cfg_.world);
+        for (int bi = tid; bi < n_batch; bi += cfg_.world) {
+            const int bsz   = block_sizes[(size_t) bi];
+            const int row0  = bi * DSV41_DSPARK_MTP_ROWS;
+            int32_t   prev  = std::clamp(anchor_tokens[bi], 0, std::max(0, mtp_aux_.vocab_size - 1));
+            int32_t * dst_d = out_drafts[bi];
+            for (int di = 0; di < bsz; ++di) {
+                const float * prev_emb = emb_tb + (size_t) prev * (size_t) mrank;
+                if (topk_rank > 0) {
+                    for (int r = 0; r < cfg_.world; ++r) {
+                        const uint16_t * base_row = logits_host_vec[(size_t) r].data() + (size_t) (row0 + di) * (size_t) v_sh;
+                        const float *    head_w   = mtp_aux_.markov_head_shard_f32[(size_t) r].data();
+                        rank_best[(size_t) r]     = dsv41_markov_shard_argmax_topk(
+                            base_row, head_w, prev_emb, v_sh, mrank, r * v_sh, topk_rank);
+                    }
+                } else {
+                    const float emb_norm = std::sqrt(std::max(0.0f, dsv41_dot_f32(prev_emb, prev_emb, mrank)));
+                    float global_lb = -1e38f;
+                    for (int r = 0; r < cfg_.world; ++r) {
+                        const uint16_t * br = logits_host_vec[(size_t) r].data() + (size_t) (row0 + di) * (size_t) v_sh;
+                        int   j0 = 0;
+                        float b0 = bf16_to_f32(br[0]);
+                        for (int j = 1; j < v_sh; ++j) {
+                            const float b = bf16_to_f32(br[j]);
+                            if (b > b0) { b0 = b; j0 = j; }
+                        }
+                        const float * hw = mtp_aux_.markov_head_shard_f32[(size_t) r].data();
+                        const float   sc = b0 + dsv41_dot_f32(hw + (size_t) j0 * (size_t) mrank, prev_emb, mrank);
+                        if (sc > global_lb) global_lb = sc;
+                    }
+                    for (int r = 0; r < cfg_.world; ++r) {
+                        const uint16_t * base_row = logits_host_vec[(size_t) r].data() + (size_t) (row0 + di) * (size_t) v_sh;
+                        const float *    head_w   = mtp_aux_.markov_head_shard_f32[(size_t) r].data();
+                        const float *    head_nrm = mtp_aux_.markov_head_row_norm_f32[(size_t) r].data();
+                        rank_best[(size_t) r]     = dsv41_markov_shard_argmax_exact(
+                            base_row, head_w, head_nrm, prev_emb, emb_norm, v_sh, mrank, r * v_sh, global_lb);
+                    }
+                }
+                const vocab_shard_top1 best = dsv41_reduce_vocab_top1(rank_best.data(), cfg_.world);
+                dst_d[di]                   = best.id;
+                prev                        = std::clamp(best.id, 0, std::max(0, mtp_aux_.vocab_size - 1));
+            }
+            out_n_drafts[bi] = bsz;
+        }
+    });
+
+    if (dsv41_profile_enabled()) {
+        const double mtp_ms = std::chrono::duration<double, std::milli>(t_mk0 - t_mtp0).count();
+        const double mk_ms  = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mk0).count();
+        std::fprintf(stderr, "[dsv41-prof] propose_batch n=%d mtp_t%d=%.2f ms markov_par=%.2f ms\n",
+                     n_batch, rows, mtp_ms, mk_ms);
+        std::fflush(stderr);
+    }
+    return true;
+}
+
+bool dsv41_rank_engine::propose_dspark_draft_batch(int                             n_batch,
+                                                   const int *                     slot_ids,
+                                                   const dsv41_safetensors_index & idx,
+                                                   const int32_t *                 anchor_tokens,
+                                                   const int32_t *                 anchor_pos,
+                                                   const int *                     n_max_per_seq,
+                                                   comm_group &                    comm,
+                                                   multichip_scheduler &           sched,
+                                                   int32_t * const *               out_drafts,
+                                                   int32_t *                       out_n_drafts) {
+    if (n_batch >= 5 && n_batch <= DSV41_DSPARK_MTP_BATCH8_SEQS && dspark_mtp_batched8_ready()) {
+        return propose_dspark_draft_batch_impl(DSV41_DSPARK_MTP_BATCH8_SEQS, n_batch, slot_ids, idx,
+                                               anchor_tokens, anchor_pos, n_max_per_seq, comm, sched,
+                                               out_drafts, out_n_drafts,
+                                               mtp_bat8_bufs_, mtp_bat8_plans_, mtp_bat8_logits_host_);
+    }
+    if (n_batch >= 1 && n_batch <= DSV41_DSPARK_MTP_BATCH_SEQS && dspark_mtp_batched_ready()) {
+        return propose_dspark_draft_batch_impl(DSV41_DSPARK_MTP_BATCH_SEQS, n_batch, slot_ids, idx,
+                                               anchor_tokens, anchor_pos, n_max_per_seq, comm, sched,
+                                               out_drafts, out_n_drafts,
+                                               mtp_bat_bufs_, mtp_bat_plans_, mtp_bat_logits_host_);
+    }
+    if (n_batch >= 1 && n_batch <= DSV41_DSPARK_MTP_BATCH8_SEQS && dspark_mtp_batched8_ready()) {
+        return propose_dspark_draft_batch_impl(DSV41_DSPARK_MTP_BATCH8_SEQS, n_batch, slot_ids, idx,
+                                               anchor_tokens, anchor_pos, n_max_per_seq, comm, sched,
+                                               out_drafts, out_n_drafts,
+                                               mtp_bat8_bufs_, mtp_bat8_plans_, mtp_bat8_logits_host_);
+    }
+    return false;
+}
+
+}  // namespace axera

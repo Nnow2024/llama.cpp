@@ -1036,8 +1036,21 @@ struct server_slot {
             // Block-size-invariant tau (= 1 + accepted_per_round) gate: works identically for T=8 and T=16.
             // Break-even vs Plain T=1 is tau ~ 3.0-3.2; default 2.65 cleanly disables low-acceptance
             // open-ended chat (~2.0) while leaving doc/code/math (>=3.6) untouched.
+            static const bool dflash_ctx_adaptive = getenv("LLAMA_DFLASH_CTX_ADAPTIVE") == nullptr ||
+                atoi(getenv("LLAMA_DFLASH_CTX_ADAPTIVE")) != 0;
+            float default_close_tau = 1.95f;
+            if (dflash_ctx_adaptive) {
+                const int n_ctx_cur = prompt.n_tokens();
+                if (n_ctx_cur >= 98304) {
+                    default_close_tau = 1.30f;
+                } else if (n_ctx_cur >= 49152) {
+                    default_close_tau = 1.45f;
+                } else if (n_ctx_cur >= 16384) {
+                    default_close_tau = 1.60f;
+                }
+            }
             const float close_tau = getenv("LLAMA_DFLASH_CLOSE_TAU")
-                ? (float) atof(getenv("LLAMA_DFLASH_CLOSE_TAU")) : 1.95f;
+                ? (float) atof(getenv("LLAMA_DFLASH_CLOSE_TAU")) : default_close_tau;
             const int min_rounds = getenv("LLAMA_DFLASH_WINDOW_MIN")
                 ? std::max(4, atoi(getenv("LLAMA_DFLASH_WINDOW_MIN"))) : 10;
 
@@ -1799,6 +1812,8 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    size_t prefill_rr_cursor = 0;
+    std::vector<server_slot *> prefill_rr_order;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -4763,7 +4778,13 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        static const bool spec_fast_loop = getenv("LLAMA_SPEC_FAST_LOOP") == nullptr ||
+                            atoi(getenv("LLAMA_SPEC_FAST_LOOP")) != 0;
+                        if (!spec_fast_loop || !slot.spec_dflash) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4890,9 +4911,57 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+            static const bool prefill_rr_env = getenv("LLAMA_PREFILL_ROUND_ROBIN") == nullptr ||
+                atoi(getenv("LLAMA_PREFILL_ROUND_ROBIN")) != 0;
+            constexpr int rr_tail_sync = 256;
+            auto slot_prompt_rem = [](const server_slot & sl) -> int {
+                if (!sl.task) {
+                    return 0;
+                }
+                if (sl.state == SLOT_STATE_STARTED) {
+                    return sl.task->n_tokens();
+                }
+                return std::max(0, sl.task->n_tokens() - sl.prompt.n_tokens());
+            };
+            int n_prompt_slots = 0;
+            int n_peer_mid     = 0; // remaining in (rr_tail_sync, n_batch]
+            int n_peer_at_tail = 0; // remaining in (0, rr_tail_sync]
+            int64_t sum_prompt_rem = 0;
+            if (prefill_rr_env && slots.size() > 1) {
+                for (const auto & sl : slots) {
+                    if (sl.state == SLOT_STATE_STARTED || sl.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        const int rem = slot_prompt_rem(sl);
+                        ++n_prompt_slots;
+                        sum_prompt_rem += rem;
+                        if (rem > rr_tail_sync && rem <= n_batch) {
+                            ++n_peer_mid;
+                        } else if (rem > 0 && rem <= rr_tail_sync) {
+                            ++n_peer_at_tail;
+                        }
+                    }
+                }
+            }
+            const bool rr_active = prefill_rr_env && n_prompt_slots >= 2 &&
+                                   (sum_prompt_rem + (int64_t) batch.size() > (int64_t) n_batch);
+            bool rr_chunk_added = false;
+            const size_t n_slots_tot = slots.size();
+            const size_t rr_start    = (rr_active && n_slots_tot > 0) ? (prefill_rr_cursor % n_slots_tot) : 0;
+            prefill_rr_order.clear();
+            prefill_rr_order.reserve(n_slots_tot);
+            for (size_t step = 0; step < n_slots_tot; ++step) {
+                prefill_rr_order.push_back(&slots[(rr_start + step) % n_slots_tot]);
+            }
+
+            iterate(prefill_rr_order, [&](server_slot & slot) {
+                if (!add_ok || batch.size() >= n_batch || rr_chunk_added) {
                     return; // batch is full, skip remaining slots
+                }
+                if (rr_active && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    const int est_rem = slot_prompt_rem(slot);
+                    // Wait for peer prompts on their final chunk (>256, <=n_batch) so all peers coalesce their last 256 tokens together.
+                    if (est_rem > 0 && est_rem <= rr_tail_sync && n_peer_mid > 0) {
+                        return;
+                    }
                 }
 
                 if (!slot.is_processing()) {
@@ -5423,6 +5492,15 @@ private:
                             b_lim = batch.size() + (room & ~255);
                         }
                     }
+                    // Under round-robin concurrent prefill, coalesce the final 256-token page across peer slots
+                    // so concurrent requests finish prefill together and decode in lockstep without prefill stalls.
+                    const bool can_rr_coalesce = rr_active && !input_tokens.has_mtmd && !wait_shared &&
+                                                 n_decision_first < 0 && alora_scale <= 0.0f && !do_checkpoint &&
+                                                 n_rem > rr_tail_sync && n_rem <= room &&
+                                                 ((n_peer_mid >= 2) || (n_peer_at_tail > 0));
+                    if (can_rr_coalesce) {
+                        b_lim = batch.size() + (n_rem - rr_tail_sync);
+                    }
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < b_lim) {
@@ -5595,6 +5673,12 @@ private:
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                    }
+                    if (rr_active && n_tokens_cur > 0) {
+                        prefill_rr_cursor = ((size_t) slot.id + 1) % n_slots_tot;
+                        if (n_tokens_cur >= rr_tail_sync) {
+                            rr_chunk_added = true;
+                        }
                     }
                 }
 
@@ -6076,7 +6160,13 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                static const bool spec_fast_loop = getenv("LLAMA_SPEC_FAST_LOOP") == nullptr ||
+                    atoi(getenv("LLAMA_SPEC_FAST_LOOP")) != 0;
+                // smpl_save is only restored when use_ckpt_tgt triggers on rollback (n_rollback <= n_draft).
+                const bool need_smpl_save = !spec_fast_loop ||
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(need_smpl_save ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));

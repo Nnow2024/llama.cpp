@@ -1,16 +1,21 @@
 if (NOT GGML_AXERA_BSP_DIR)
-    message(FATAL_ERROR "GGML_AXERA requires GGML_AXERA_BSP_DIR (Axera BSP with include/ax_engine_api.h and lib/)")
+    message(FATAL_ERROR "GGML_AXERA requires GGML_AXERA_BSP_DIR (Axera BSP or AXCL SDK with include/ax_engine_api.h and lib/)")
 endif()
 
 find_path(AXERA_INCLUDE_DIR ax_engine_api.h PATHS ${GGML_AXERA_BSP_DIR}/include NO_DEFAULT_PATH REQUIRED)
-find_library(AXERA_ENGINE_LIB ax_engine PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH REQUIRED)
-find_library(AXERA_INTERPRETER_LIB ax_interpreter PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH REQUIRED)
-find_library(AXERA_SYS_LIB ax_sys PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH REQUIRED)
-message(STATUS "Axera BSP: ${GGML_AXERA_BSP_DIR}")
+# Support both on-board BSP (libax_engine / libax_sys / libax_interpreter) and host AXCL SDK (libaxcl_engine / libaxcl_sys / libaxcl_rt).
+find_library(AXERA_ENGINE_LIB NAMES ax_engine axcl_engine PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+find_library(AXERA_SYS_LIB NAMES ax_sys axcl_sys PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH REQUIRED)
+find_library(AXERA_INTERPRETER_LIB NAMES ax_interpreter PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH)
+find_library(AXERA_AXCL_RT_LIB NAMES axcl_rt PATHS ${GGML_AXERA_BSP_DIR}/lib NO_DEFAULT_PATH)
+message(STATUS "Axera BSP/SDK: ${GGML_AXERA_BSP_DIR} (engine=${AXERA_ENGINE_LIB}, sys=${AXERA_SYS_LIB})")
 
 ggml_add_backend_library(ggml-axera
                          ggml-axera.cpp
                          core/affinity.cpp
+                         core/axcl_runtime.cpp
+                         core/comm.cpp
+                         core/multichip_sched.cpp
                          core/runtime.cpp
                          core/manifest.cpp
                          core/quant.cpp
@@ -32,6 +37,9 @@ ggml_add_backend_library(ggml-axera
                          models/qwen4exp/qwen4exp_layers.cpp
                          models/qwen4exp/qwen4exp_state.cpp
                          models/minicpm5_moe/minicpm5_moe.cpp
+                         models/deepseek_v4_1_flash/dsv41_plan.cpp
+                         models/deepseek_v4_1_flash/dsv41_engine.cpp
+                         models/deepseek_v4_1_flash/dsv41_flash.cpp
                          models/qwen35_fused/qwen35_fused.cpp
                          models/qwen35_whole/qwen35_whole.cpp
                          models/minicpm_ocr/minicpm_ocr_vit_full.cpp
@@ -56,7 +64,18 @@ ggml_add_backend_library(ggml-axera
                          ggml-axera-buffer.cpp
                         )
 
+set(AXERA_EXTRA_LIBS "")
+if (AXERA_INTERPRETER_LIB)
+    list(APPEND AXERA_EXTRA_LIBS ${AXERA_INTERPRETER_LIB})
+endif()
+if (AXERA_AXCL_RT_LIB)
+    list(APPEND AXERA_EXTRA_LIBS ${AXERA_AXCL_RT_LIB})
+endif()
+if (UNIX AND NOT APPLE)
+    list(APPEND AXERA_EXTRA_LIBS rt)
+endif()
+
 target_include_directories(ggml-axera PRIVATE ${AXERA_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../../../vendor)
-target_link_libraries(ggml-axera PRIVATE ${AXERA_ENGINE_LIB} ${AXERA_INTERPRETER_LIB} ${AXERA_SYS_LIB})
-# the BSP libraries depend on further board libraries (/opt/lib) that are only resolved at run time
+target_link_libraries(ggml-axera PRIVATE ${AXERA_ENGINE_LIB} ${AXERA_SYS_LIB} ${AXERA_EXTRA_LIBS} ${CMAKE_DL_LIBS})
+# the BSP/AXCL libraries depend on further runtime libraries resolved at run time
 target_link_options(ggml-axera PUBLIC -Wl,--allow-shlib-undefined)

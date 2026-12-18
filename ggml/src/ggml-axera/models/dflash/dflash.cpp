@@ -159,6 +159,16 @@ struct dflash_model final : model {
     std::vector<int32_t>       pending_pos;
     std::vector<int32_t>       pending_loc;
 
+    // Pre-allocated hot-path scratch buffers and NOISE_EMB cache (zero per-round heap allocs).
+    std::vector<int32_t>       scratch_ids;
+    std::vector<int32_t>       scratch_pos;
+    std::vector<float>         scratch_emb_tmp;
+    std::vector<float>         scratch_hx_all;
+    std::vector<float>         scratch_grv_all;
+    std::vector<int32_t>       cached_noise_ids;
+    int                        cached_noise_cnt = -1;
+    const void *               cached_tok_embd  = nullptr;
+
     int64_t &                  s_kv_len(int32_t s) { return s == 0 ? kv_valid_len : slot_of(s).kv_valid_len; }
     int &                      s_pend_n(int32_t s) { return s == 0 ? pending_n : slot_of(s).pending_n; }
     bool &                     s_pend_cmm(int32_t s) { return s == 0 ? pending_in_cmm : slot_of(s).pending_in_cmm; }
@@ -1377,10 +1387,10 @@ struct dflash_model final : model {
 
         const ggml_tensor * tok_embd = get_rows->src[0];
         GGML_ASSERT(tok_embd && tok_embd->ne[0] == H);
-        std::vector<int32_t> ids_buf((const int32_t *) inp_tokens->data, (const int32_t *) inp_tokens->data + n_tok);
-        std::vector<int32_t> pos_buf((const int32_t *) inp_pos->data, (const int32_t *) inp_pos->data + n_tok);
-        const int32_t * ids       = ids_buf.data();
-        const int32_t * noise_pos = pos_buf.data();
+        scratch_ids.assign((const int32_t *) inp_tokens->data, (const int32_t *) inp_tokens->data + n_tok);
+        scratch_pos.assign((const int32_t *) inp_pos->data, (const int32_t *) inp_pos->data + n_tok);
+        const int32_t * ids       = scratch_ids.data();
+        const int32_t * noise_pos = scratch_pos.data();
         const auto *    traits    = ggml_get_type_traits(tok_embd->type);
         const int32_t * sids      = axera_ubatch_seq_ids(n_tok);
 
@@ -1686,24 +1696,49 @@ struct dflash_model final : model {
             const int32_t * r_ids = ids + beg;
             const int32_t * r_pos = noise_pos + beg;
 
-            memset(NOISE_EMB->vir, 0, NOISE_EMB->size);
-            {
-                std::vector<float> tmp((size_t) H);
-                for (int r = 0; r < cnt; ++r) {
-                    const int64_t id  = r_ids[r];
-                    const void *  src = (const char *) tok_embd->data + (size_t) id * tok_embd->nb[1];
-                    ggml_bf16_t * dst = (ggml_bf16_t *) NOISE_EMB->vir + (size_t) r * H;
-                    if (tok_embd->type == GGML_TYPE_BF16) {
-                        memcpy(dst, src, (size_t) H * sizeof(ggml_bf16_t));
-                    } else if (tok_embd->type == GGML_TYPE_F32) {
-                        ggml_fp32_to_bf16_row((const float *) src, dst, H);
-                    } else {
-                        traits->to_float(src, tmp.data(), H);
-                        ggml_fp32_to_bf16_row(tmp.data(), dst, H);
-                    }
-                }
+            static const bool fast_cpu = [] {
+                const char * e = std::getenv("GGML_AXERA_DFLASH_FAST_CPU");
+                return !e || std::atoi(e) != 0;
+            }();
+            const size_t row_bytes = (size_t) H * sizeof(ggml_bf16_t);
+            const bool cache_hit = fast_cpu && cached_tok_embd == tok_embd->data &&
+                                   cached_noise_cnt == cnt && (int) cached_noise_ids.size() == B;
+            if (!cache_hit) {
+                memset(NOISE_EMB->vir, 0, NOISE_EMB->size);
+                cached_noise_ids.assign((size_t) B, -1);
+                cached_noise_cnt = cnt;
+                cached_tok_embd  = tok_embd->data;
             }
-            NOISE_EMB->flush();
+            if ((int) scratch_emb_tmp.size() < H) {
+                scratch_emb_tmp.resize((size_t) H);
+            }
+            int dirty_lo = cnt;
+            int dirty_hi = -1;
+            for (int r = 0; r < cnt; ++r) {
+                const int32_t id = r_ids[r];
+                if (cache_hit && cached_noise_ids[(size_t) r] == id) {
+                    continue;
+                }
+                const void *  src = (const char *) tok_embd->data + (size_t) id * tok_embd->nb[1];
+                ggml_bf16_t * dst = (ggml_bf16_t *) NOISE_EMB->vir + (size_t) r * H;
+                if (tok_embd->type == GGML_TYPE_BF16) {
+                    memcpy(dst, src, row_bytes);
+                } else if (tok_embd->type == GGML_TYPE_F32) {
+                    ggml_fp32_to_bf16_row((const float *) src, dst, H);
+                } else {
+                    traits->to_float(src, scratch_emb_tmp.data(), H);
+                    ggml_fp32_to_bf16_row(scratch_emb_tmp.data(), dst, H);
+                }
+                cached_noise_ids[(size_t) r] = id;
+                if (r < dirty_lo) dirty_lo = r;
+                if (r > dirty_hi) dirty_hi = r;
+            }
+            if (!cache_hit) {
+                NOISE_EMB->flush();
+            } else if (dirty_hi >= dirty_lo) {
+                NOISE_EMB->flush((char *) NOISE_EMB->vir + (size_t) dirty_lo * row_bytes,
+                                 (size_t) (dirty_hi - dirty_lo + 1) * row_bytes);
+            }
 
             auto & pn   = s_pend_n(seq_id);
             auto & pcmm = s_pend_cmm(seq_id);
@@ -1760,7 +1795,13 @@ struct dflash_model final : model {
             ((int32_t *) INDPTR->vir)[0] = 0;
             ((int32_t *) INDPTR->vir)[1] = (int32_t) hist_pages;
             *(int32_t *) VALID_KV->vir   = (int32_t) hist_len;
-            INDICES->flush();
+            if (fast_cpu) {
+                const size_t idx_bytes = std::min<size_t>(
+                    INDICES->size, std::max<size_t>(64, (size_t) hist_pages * sizeof(int32_t)));
+                INDICES->flush(INDICES->vir, idx_bytes);
+            } else {
+                INDICES->flush();
+            }
             INDPTR->flush();
             VALID_KV->flush();
 
@@ -1895,61 +1936,162 @@ struct dflash_model final : model {
                     const char * e = std::getenv("LLAMA_DFLASH_FAST_SEL_N1");
                     return !e || std::atoi(e) != 0;
                 }();
-                std::vector<float> hx_all_n1;
-                std::vector<float> grv_all_n1;
                 if (fast_sel_n1) {
-                    hx_all_n1.resize((size_t) n_pos * (size_t) H);
-                    grv_all_n1.resize((size_t) n_pos * (size_t) R);
+                    scratch_hx_all.resize((size_t) n_pos * (size_t) H);
+                    scratch_grv_all.resize((size_t) n_pos * (size_t) R);
                     for (int pi = 0; pi < n_pos; ++pi) {
                         ggml_bf16_to_fp32_row(all_hx + (size_t) (pi + 1) * (size_t) H,
-                                              hx_all_n1.data() + (size_t) pi * (size_t) H, H);
+                                              scratch_hx_all.data() + (size_t) pi * (size_t) H, H);
                     }
-                    project_sel_hidden_batch(n_pos, hx_all_n1.data(), grv_all_n1.data());
+                    project_sel_hidden_batch(n_pos, scratch_hx_all.data(), scratch_grv_all.data());
                 }
-                axera_host_pool().run(n_pos, [&](int64_t pi) {
-                    const int       r   = (int) pi + 1;
-                    float *         dst = (float *) ((char *) lattice->data + (size_t) (beg + r) * lattice->nb[1]);
-                    const float *   ur  = unary_ptr + (size_t) r * TOP_K;
-                    const int32_t * cr  = cand_ptr + (size_t) r * TOP_K;
-
-                    thread_local std::vector<float> hx, gr_buf, next_e, cond;
-                    next_e.resize((size_t) TOP_K * (size_t) R);
-                    cond.resize((size_t) R);
-                    const float * gr = nullptr;
-                    if (fast_sel_n1) {
-                        gr = grv_all_n1.data() + (size_t) pi * (size_t) R;
-                    } else {
-                        hx.resize((size_t) H);
-                        gr_buf.resize((size_t) R);
-                        ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
-                        for (int d = 0; d < R; ++d) {
-                            gr_buf[(size_t) d] = dot_f32(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
-                        }
-                        gr = gr_buf.data();
+                auto dot4_f32 = [&](const float * a, const float * b0, const float * b1,
+                                    const float * b2, const float * b3, int n, float * out4) {
+#if defined(__ARM_NEON)
+                    float32x4_t a00 = vdupq_n_f32(0.0f), a01 = a00, a02 = a00, a03 = a00;
+                    float32x4_t a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+                    float32x4_t a20 = a00, a21 = a00, a22 = a00, a23 = a00;
+                    float32x4_t a30 = a00, a31 = a00, a32 = a00, a33 = a00;
+                    int i = 0;
+                    for (; i + 16 <= n; i += 16) {
+                        const float32x4_t x0 = vld1q_f32(a + i);
+                        const float32x4_t x1 = vld1q_f32(a + i + 4);
+                        const float32x4_t x2 = vld1q_f32(a + i + 8);
+                        const float32x4_t x3 = vld1q_f32(a + i + 12);
+                        a00 = vfmaq_f32(a00, x0, vld1q_f32(b0 + i));
+                        a01 = vfmaq_f32(a01, x1, vld1q_f32(b0 + i + 4));
+                        a02 = vfmaq_f32(a02, x2, vld1q_f32(b0 + i + 8));
+                        a03 = vfmaq_f32(a03, x3, vld1q_f32(b0 + i + 12));
+                        a10 = vfmaq_f32(a10, x0, vld1q_f32(b1 + i));
+                        a11 = vfmaq_f32(a11, x1, vld1q_f32(b1 + i + 4));
+                        a12 = vfmaq_f32(a12, x2, vld1q_f32(b1 + i + 8));
+                        a13 = vfmaq_f32(a13, x3, vld1q_f32(b1 + i + 12));
+                        a20 = vfmaq_f32(a20, x0, vld1q_f32(b2 + i));
+                        a21 = vfmaq_f32(a21, x1, vld1q_f32(b2 + i + 4));
+                        a22 = vfmaq_f32(a22, x2, vld1q_f32(b2 + i + 8));
+                        a23 = vfmaq_f32(a23, x3, vld1q_f32(b2 + i + 12));
+                        a30 = vfmaq_f32(a30, x0, vld1q_f32(b3 + i));
+                        a31 = vfmaq_f32(a31, x1, vld1q_f32(b3 + i + 4));
+                        a32 = vfmaq_f32(a32, x2, vld1q_f32(b3 + i + 8));
+                        a33 = vfmaq_f32(a33, x3, vld1q_f32(b3 + i + 12));
                     }
-                    for (int s = 0; s < TOP_K; ++s) {
-                        dst[s] = (float) cr[s];
-                        read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
+                    float r0 = vaddvq_f32(vaddq_f32(vaddq_f32(a00, a01), vaddq_f32(a02, a03)));
+                    float r1 = vaddvq_f32(vaddq_f32(vaddq_f32(a10, a11), vaddq_f32(a12, a13)));
+                    float r2 = vaddvq_f32(vaddq_f32(vaddq_f32(a20, a21), vaddq_f32(a22, a23)));
+                    float r3 = vaddvq_f32(vaddq_f32(vaddq_f32(a30, a31), vaddq_f32(a32, a33)));
+                    for (; i < n; ++i) {
+                        const float x = a[i];
+                        r0 += x * b0[i];
+                        r1 += x * b1[i];
+                        r2 += x * b2[i];
+                        r3 += x * b3[i];
                     }
-                    const int n_pred = (r == 1) ? 1 : TOP_K;
-                    for (int p = 0; p < n_pred; ++p) {
-                        const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
-                        read_cb_row(sel_prev_t, pid, cond.data());
-                        for (int d = 0; d < R; ++d) {
-                            cond[(size_t) d] *= gr[(size_t) d];
-                        }
-                        float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
+                    out4[0] = r0;
+                    out4[1] = r1;
+                    out4[2] = r2;
+                    out4[3] = r3;
+#else
+                    out4[0] = dot_f32(a, b0, n);
+                    out4[1] = dot_f32(a, b1, n);
+                    out4[2] = dot_f32(a, b2, n);
+                    out4[3] = dot_f32(a, b3, n);
+#endif
+                };
+                if (fast_cpu && fast_sel_n1) {
+                    axera_host_pool().run(n_pos, [&](int64_t pi) {
+                        const int       r   = (int) pi + 1;
+                        float *         dst = (float *) ((char *) lattice->data + (size_t) (beg + r) * lattice->nb[1]);
+                        const float *   ur  = unary_ptr + (size_t) r * TOP_K;
+                        const int32_t * cr  = cand_ptr + (size_t) r * TOP_K;
+                        const float *   gr  = scratch_grv_all.data() + (size_t) pi * (size_t) R;
+                        thread_local std::vector<float> next_e, cond;
+                        next_e.resize((size_t) TOP_K * (size_t) R);
+                        cond.resize((size_t) R);
                         for (int s = 0; s < TOP_K; ++s) {
-                            sc_row[s] = dot_f32(cond.data(), next_e.data() + (size_t) s * (size_t) R, R) + ur[s];
+                            dst[s] = (float) cr[s];
+                            read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
                         }
-                    }
-                    if (n_pred == 1) {
-                        for (int p = 1; p < TOP_K; ++p) {
-                            memcpy(dst + TOP_K + (size_t) p * TOP_K, dst + TOP_K, (size_t) TOP_K * sizeof(float));
+                        const int n_pred = (r == 1) ? 1 : TOP_K;
+                        for (int p = 0; p < n_pred; ++p) {
+                            const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
+                            read_cb_row(sel_prev_t, pid, cond.data());
+                            int d = 0;
+#if defined(__ARM_NEON)
+                            for (; d + 4 <= R; d += 4) {
+                                vst1q_f32(cond.data() + d, vmulq_f32(vld1q_f32(cond.data() + d), vld1q_f32(gr + d)));
+                            }
+#endif
+                            for (; d < R; ++d) {
+                                cond[(size_t) d] *= gr[(size_t) d];
+                            }
+                            float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
+                            for (int s = 0; s < TOP_K; s += 4) {
+                                float d4[4];
+                                dot4_f32(cond.data(),
+                                         next_e.data() + (size_t) (s + 0) * (size_t) R,
+                                         next_e.data() + (size_t) (s + 1) * (size_t) R,
+                                         next_e.data() + (size_t) (s + 2) * (size_t) R,
+                                         next_e.data() + (size_t) (s + 3) * (size_t) R,
+                                         R, d4);
+                                sc_row[s + 0] = d4[0] + ur[s + 0];
+                                sc_row[s + 1] = d4[1] + ur[s + 1];
+                                sc_row[s + 2] = d4[2] + ur[s + 2];
+                                sc_row[s + 3] = d4[3] + ur[s + 3];
+                            }
                         }
-                    }
-                    memset(dst + TOP_K + TOP_K * TOP_K, 0, (size_t) (H - TOP_K - TOP_K * TOP_K) * sizeof(float));
-                });
+                        if (n_pred == 1) {
+                            for (int p = 1; p < TOP_K; ++p) {
+                                memcpy(dst + TOP_K + (size_t) p * TOP_K, dst + TOP_K, (size_t) TOP_K * sizeof(float));
+                            }
+                        }
+                        memset(dst + TOP_K + TOP_K * TOP_K, 0, (size_t) (H - TOP_K - TOP_K * TOP_K) * sizeof(float));
+                    });
+                } else {
+                    axera_host_pool().run(n_pos, [&](int64_t pi) {
+                        const int       r   = (int) pi + 1;
+                        float *         dst = (float *) ((char *) lattice->data + (size_t) (beg + r) * lattice->nb[1]);
+                        const float *   ur  = unary_ptr + (size_t) r * TOP_K;
+                        const int32_t * cr  = cand_ptr + (size_t) r * TOP_K;
+
+                        thread_local std::vector<float> hx, gr_buf, next_e, cond;
+                        next_e.resize((size_t) TOP_K * (size_t) R);
+                        cond.resize((size_t) R);
+                        const float * gr = nullptr;
+                        if (fast_sel_n1) {
+                            gr = scratch_grv_all.data() + (size_t) pi * (size_t) R;
+                        } else {
+                            hx.resize((size_t) H);
+                            gr_buf.resize((size_t) R);
+                            ggml_bf16_to_fp32_row(all_hx + (size_t) r * (size_t) H, hx.data(), H);
+                            for (int d = 0; d < R; ++d) {
+                                gr_buf[(size_t) d] = dot_f32(sel_hidden_f32.data() + (size_t) d * (size_t) H, hx.data(), H);
+                            }
+                            gr = gr_buf.data();
+                        }
+                        for (int s = 0; s < TOP_K; ++s) {
+                            dst[s] = (float) cr[s];
+                            read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
+                        }
+                        const int n_pred = (r == 1) ? 1 : TOP_K;
+                        for (int p = 0; p < n_pred; ++p) {
+                            const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
+                            read_cb_row(sel_prev_t, pid, cond.data());
+                            for (int d = 0; d < R; ++d) {
+                                cond[(size_t) d] *= gr[(size_t) d];
+                            }
+                            float * sc_row = dst + TOP_K + (size_t) p * TOP_K;
+                            for (int s = 0; s < TOP_K; ++s) {
+                                sc_row[s] = dot_f32(cond.data(), next_e.data() + (size_t) s * (size_t) R, R) + ur[s];
+                            }
+                        }
+                        if (n_pred == 1) {
+                            for (int p = 1; p < TOP_K; ++p) {
+                                memcpy(dst + TOP_K + (size_t) p * TOP_K, dst + TOP_K, (size_t) TOP_K * sizeof(float));
+                            }
+                        }
+                        memset(dst + TOP_K + TOP_K * TOP_K, 0, (size_t) (H - TOP_K - TOP_K * TOP_K) * sizeof(float));
+                    });
+                }
                 continue;
             }
 
