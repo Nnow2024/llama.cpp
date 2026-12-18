@@ -14,6 +14,7 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 
 #include <algorithm>
+#include <random>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -1220,12 +1221,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n", __func__,
                 block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
 
-        // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
-        // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
-        const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        // DFlash input is [id_last, <mask> * (block_size-1)]: single-pass denoising yields at most
+        // block_size-1 draft tokens; chained multi-pass DFlash2 (LLAMA_DFLASH_CHAIN_MAX_PASSES > 1)
+        // allows up to 15 drafts for T=16 target verification.
+        const int32_t chain_max_passes = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_CHAIN_MAX_PASSES");
+            return v ? std::max(1, std::min(4, std::atoi(v))) : 1;
+        }();
+        const int32_t base_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        const int32_t n_draft_max    = (is_dflash2 && chain_max_passes > 1) ? std::max(base_draft_max, 15) : base_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
-            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
-                    __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
+            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds max draft %d (block_size=%d) -- clamping\n",
+                    __func__, this->params.n_max, this->params.n_min, n_draft_max, block_size);
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
@@ -1467,7 +1474,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t single_pass_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+            const int32_t n_draft = std::min(params.n_max, single_pass_max);
             const int32_t n_block_tokens = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1518,33 +1526,152 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & result = *dp.result;
 
             if (is_dflash2 || is_lilicorr) {
-                // Both DFlash and LiliCorr greedily walk the candidate lattice.
+                static const bool sample_rej_on = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_SAMPLE_REJ");
+                    return !v || std::atoi(v) != 0;
+                }();
+                static const float rej_temp_scale = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_REJ_TEMP_SCALE");
+                    return v ? std::max(0.05f, (float) std::atof(v)) : 0.5f;
+                }();
+                static const int32_t chain_max_passes = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_MAX_PASSES");
+                    return v ? std::max(1, std::min(4, std::atoi(v))) : 1;
+                }();
+                static const int32_t chain_prefix = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_PREFIX");
+                    return v ? std::max(1, std::min(5, std::atoi(v))) : 1;
+                }();
+                static const float chain_conf_thr = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_CONF_THR");
+                    return v ? (float) std::atof(v) : 0.15f;
+                }();
+                static const float chain_step_min_p = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_STEP_MIN_P");
+                    return v ? (float) std::atof(v) : 0.0f;
+                }();
+
+                const bool do_sample_rej = is_dflash2 && sample_rej_on && dp.result_q != nullptr && dp.temp > 0.0f;
+                const float inv_t = do_sample_rej ? (1.0f / std::max(1e-4f, dp.temp * rej_temp_scale)) : 1.0f;
+                std::mt19937 rng((uint32_t) (dp.seed ^ ((uint32_t) seq_id * 2654435761u) ^ ((uint32_t) dp.pos0 * 2246822519u)));
+
+                auto walk_lattice = [&](const float * lat, int32_t row_beg, int32_t start_i, int32_t end_i,
+                                        int32_t max_emit, float & prod_prob, float & min_prob) {
+                    const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
+                    int32_t predecessor = 0;
+                    std::vector<float> probs((size_t) top_k);
+                    for (int32_t i = start_i; i < end_i && (int32_t) result.size() < max_emit; ++i) {
+                        const float * row    = lat + (size_t) (row_beg + i) * n_embd_dec;
+                        const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+                        float s_max = scores[0];
+                        for (int32_t k = 1; k < top_k; ++k) {
+                            if (scores[k] > s_max) {
+                                s_max = scores[k];
+                            }
+                        }
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[(size_t) k] = std::exp((scores[k] - s_max) * inv_t);
+                            sum += probs[(size_t) k];
+                        }
+                        const float inv_sum = 1.0f / std::max(sum, 1e-30f);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[(size_t) k] *= inv_sum;
+                        }
+
+                        if (do_sample_rej) {
+                            const float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+                            float cdf = 0.0f;
+                            int32_t pick = top_k - 1;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                cdf += probs[(size_t) k];
+                                if (u <= cdf) {
+                                    pick = k;
+                                    break;
+                                }
+                            }
+                            predecessor = pick;
+                        } else {
+                            predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
+                        }
+
+                        const float p_chosen = probs[(size_t) predecessor];
+                        if (params.p_min > 0.0f && p_chosen < params.p_min) {
+                            break;
+                        }
+                        if (start_i > 1 && chain_step_min_p > 0.0f && p_chosen < chain_step_min_p) {
+                            break;
+                        }
+                        prod_prob *= p_chosen;
+                        if (p_chosen < min_prob) {
+                            min_prob = p_chosen;
+                        }
+                        result.push_back((llama_token) row[predecessor]);
+                        if (do_sample_rej) {
+                            std::vector<llama_token_data> q_vec((size_t) top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                q_vec[(size_t) k] = llama_token_data{ (llama_token) row[k], scores[k], probs[(size_t) k] };
+                            }
+                            dp.result_q->push_back(std::move(q_vec));
+                        }
+                    }
+                };
+
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-                int32_t predecessor = 0;
-                for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
-                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
-                    const float * scores = row + top_k + (size_t) predecessor * top_k;
+                float p1_prod = 1.0f;
+                float p1_min  = 1.0f;
+                walk_lattice(lattice, beg, 1, is_dflash2 ? n_block_tokens : params.n_max + 1,
+                             params.n_max, p1_prod, p1_min);
 
-                    predecessor = (int32_t) std::distance(scores,
-                            std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f) {
-                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
-                        float sum = 0.0f;
-                        for (int32_t k = 0; k < top_k; ++k) {
-                            sum += std::exp(scores[k] - scores[predecessor]);
+                // Confidence-gated adaptive multi-pass overlapped-prefix chaining for T=16 verify!
+                if (is_dflash2 && n_seq == 1 && chain_max_passes > 1 &&
+                    (int32_t) result.size() == block_size - 1 &&
+                    (int32_t) result.size() < params.n_max &&
+                    p1_prod >= chain_conf_thr) {
+                    const int32_t pfx = std::min(chain_prefix, block_size - 2);
+                    float prev_prod = p1_prod;
+                    for (int32_t pass = 2; pass <= chain_max_passes && (int32_t) result.size() < params.n_max; ++pass) {
+                        if (pass > 2 && prev_prod < chain_conf_thr) {
+                            break;
                         }
-                        if (1.0f / sum < params.p_min) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
+
+                        common_batch chain_batch(ctx_dft);
+                        const int32_t cur_n      = (int32_t) result.size();
+                        const int32_t start_off  = cur_n - pfx;
+                        const llama_pos base_pos = dp.pos0 + 1 + start_off;
+                        for (int32_t i = 0; i < block_size; ++i) {
+                            const llama_token tok = (i < pfx) ? result[(size_t) (start_off + i)] : mask_token_id;
+                            chain_batch.add(tok, base_pos + i, seq_id, false);
+                        }
+                        const int cret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, chain_batch.get());
+                        if (cret != 0) {
+                            LOG_WRN("%s: DFlash2 chain pass %d returned %d\n", __func__, pass, cret);
+                            break;
+                        }
+                        const float * clat = llama_get_embeddings_nextn(ctx_dft);
+                        if (!clat) {
+                            break;
+                        }
+                        const size_t before_sz = result.size();
+                        float pk_prod = 1.0f;
+                        float pk_min  = 1.0f;
+                        walk_lattice(clat, 0, pfx, block_size, params.n_max, pk_prod, pk_min);
+                        prev_prod = pk_prod;
+                        if (result.size() == before_sz) {
                             break;
                         }
                     }
-                    result.push_back((llama_token) row[predecessor]);
                 }
 
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
                 }
                 continue;
             }

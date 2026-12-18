@@ -1184,16 +1184,19 @@ output_head::combined_multi * output_head::pick_combined4(int T) {
             return &e;
         }
     }
+    // Prefer the smallest kernel with R >= T so single-call direct_xb works for all T in 2..16 (e.g. T=9..15 -> R=16).
     for (auto & e : c4) {
-        if (e.R <= T && (!best || e.R > best->R)) {
+        if (e.R >= T && (!best || e.R < best->R)) {
             best = &e;
         }
     }
-    if (!best) {
-        for (auto & e : c4) {
-            if (!best || e.R < best->R) {
-                best = &e;
-            }
+    if (best) {
+        return best;
+    }
+    // For T > max(R) (e.g. T=32 for 4x8), pick the largest kernel with R <= T.
+    for (auto & e : c4) {
+        if (e.R <= T && (!best || e.R > best->R)) {
+            best = &e;
         }
     }
     return best;
@@ -1243,6 +1246,7 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
             h4.x->flush(h4.x->vir, (size_t) R * K * sizeof(ggml_bf16_t));
         }
         void * chunk_dst = (char *) logits->data + (size_t) r0 * logits->nb[1];
+        const bool fast_argmax_only = publish_argmax && axera::argmax_wanted();
         if (r_live == R) {
             h4.out[h4.k->output("out")] = axera_io(dctx, chunk_dst, (size_t) R * N * sizeof(float));
             {
@@ -1260,13 +1264,24 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
                 h4.k->run(h4.in, h4.out, "output head (combined verify pad)");
                 tk.stop();
             }
-            h4.pad->invalidate(h4.pad->vir, (size_t) r_live * N * sizeof(float));
-            memcpy(chunk_dst, h4.pad->vir, (size_t) r_live * N * sizeof(float));
         }
         h4.ids->invalidate(h4.ids->vir, (size_t) r_live * sizeof(int32_t));
         h4.top->invalidate(h4.top->vir, (size_t) r_live * sizeof(float));
         memcpy(pids.data() + r0, h4.ids->vir, (size_t) r_live * sizeof(int32_t));
         memcpy(pvals.data() + r0, h4.top->vir, (size_t) r_live * sizeof(float));
+        if (r_live < R) {
+            if (fast_argmax_only) {
+                for (int r = 0; r < r_live; ++r) {
+                    const int32_t id = pids[(size_t) (r0 + r)];
+                    if (id >= 0 && id < N) {
+                        ((float *) ((char *) chunk_dst + (size_t) r * logits->nb[1]))[id] = pvals[(size_t) (r0 + r)];
+                    }
+                }
+            } else {
+                h4.pad->invalidate(h4.pad->vir, (size_t) r_live * N * sizeof(float));
+                memcpy(chunk_dst, h4.pad->vir, (size_t) r_live * N * sizeof(float));
+            }
+        }
     }
     const bool published = publish_argmax && axera::argmax_publish(pids.data(), pvals.data(), T, logits->data,
                                                                    (size_t) logits->nb[1]);

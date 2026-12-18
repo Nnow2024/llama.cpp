@@ -108,6 +108,7 @@ struct dflash_model final : model {
     npu_call             fc_pre_call;
     axera_cmm            FC_W, FC_SCALE, FC_SCALE2;
     axera_cmm            FC_OUT_T8, FC_PRE_TAPS, FC_OUT_T256;
+    axera_cmm FC_TAPS_STAGE;
     const ggml_tensor *  fc_w_tensor = nullptr;  // cached pointer for CPU fallback if dflash.fc absent
     // Cached DFlash2 selector weights for zero-copy 7-thread C++ lattice path (replaces ~10 ms ggml cpu_compute).
     const ggml_tensor *  sel_prev_t  = nullptr;
@@ -133,7 +134,7 @@ struct dflash_model final : model {
                 const int64_t x = std::atoll(v);
                 return x > 0 ? x : 0;
             }
-            return 2;
+            return 8;
         }();
         return cap > 0 ? std::min<int64_t>(base, cap) : base;
     }
@@ -1064,6 +1065,52 @@ struct dflash_model final : model {
                 }
                 return true;
             }
+            // Chunked NPU FC path for rows_stride != FC_ROWS (e.g. T=16 verify taps with rows_stride=16).
+            if (fc_call.k && FC_TAPS > 0 && vtaps->tap_slots >= FC_TAPS && vtaps->cmm_ctx != nullptr) {
+                if (!FC_TAPS_STAGE) {
+                    FC_TAPS_STAGE = axera_cmm_alloc(fc_call.k->in_bytes("dflash_taps"));
+                }
+                auto * src_cmm = (const ggml_backend_axera_buffer_context *) vtaps->cmm_ctx;
+                fc_call.in[fc_call.k->input("dflash_taps")] = axera_io(FC_TAPS_STAGE, fc_call.k->in_bytes("dflash_taps"));
+                fc_call.out[fc_call.k->output("ctx_raw")]    = axera_io(FC_OUT_T8, fc_call.k->out_bytes("ctx_raw"));
+                if (pcmm) {
+                    flush_pending_ctx(seq_id);
+                }
+                for (int off = 0; off < n_rows; off += FC_ROWS) {
+                    const int chunk = std::min(FC_ROWS, n_rows - off);
+                    for (int tap = 0; tap < FC_TAPS; ++tap) {
+                        const auto * src = (const ggml_bf16_t *) vtaps->vir +
+                                           ((size_t) tap * (size_t) vtaps->rows_stride + (size_t) (local_row0 + off)) * H;
+                        auto *       dst = (ggml_bf16_t *) FC_TAPS_STAGE->vir + (size_t) tap * (size_t) FC_ROWS * H;
+                        src_cmm->invalidate(const_cast<ggml_bf16_t *>(src), (size_t) chunk * H * sizeof(ggml_bf16_t));
+                        memcpy(dst, src, (size_t) chunk * H * sizeof(ggml_bf16_t));
+                        if (chunk < FC_ROWS) {
+                            memset(dst + (size_t) chunk * H, 0, (size_t) (FC_ROWS - chunk) * H * sizeof(ggml_bf16_t));
+                        }
+                    }
+                    FC_TAPS_STAGE->flush();
+                    {
+                        axera_timer tfc("dflash: npu fc (chunked t16)");
+                        fc_call.k->run(fc_call.in, fc_call.out, "dflash fc chunked");
+                    }
+                    FC_OUT_T8->invalidate(FC_OUT_T8->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
+                    if (pn + chunk > B) {
+                        flush_pending_ctx(seq_id);
+                    }
+                    if (pn + chunk <= B) {
+                        memcpy(praw.data() + (size_t) pn * H, FC_OUT_T8->vir, (size_t) chunk * H * sizeof(ggml_bf16_t));
+                        for (int i = 0; i < chunk; ++i) {
+                            ppos[(size_t) (pn + i)]         = pos[off + i];
+                            ploc[(size_t) (pn + i) * 2]     = loc2[2 * (off + i)];
+                            ploc[(size_t) (pn + i) * 2 + 1] = loc2[2 * (off + i) + 1];
+                        }
+                        pn += chunk;
+                    } else {
+                        commit_ctx_rows((const ggml_bf16_t *) FC_OUT_T8->vir, pos + off, loc2.data() + 2 * off, chunk, seq_id);
+                    }
+                }
+                return true;
+            }
             if (!fc_w_tensor) {
                 return false;
             }
@@ -1639,9 +1686,10 @@ struct dflash_model final : model {
                     dst[k] = (float) cr[k];
                     read_cb_row(sel_next_t, cr[k], next_e.data() + (size_t) k * (size_t) R);
                 }
-                const int n_pred = (r == 1) ? 1 : TOP_K;
+                const bool prev_fixed = (r == 1) || (ids[run.beg + r - 1] != ids[run.beg + B - 1]);
+                const int  n_pred     = prev_fixed ? 1 : TOP_K;
                 for (int p = 0; p < n_pred; ++p) {
-                    const int32_t pid = (r == 1) ? ids[run.beg] : npu_ti[(size_t) (gr - 1) * TOP_K + p];
+                    const int32_t pid = prev_fixed ? ids[run.beg + r - 1] : npu_ti[(size_t) (gr - 1) * TOP_K + p];
                     read_cb_row(sel_prev_t, pid, cond.data());
                     for (int d = 0; d < R; ++d) {
                         cond[(size_t) d] *= grv[d];
@@ -2011,9 +2059,10 @@ struct dflash_model final : model {
                             dst[s] = (float) cr[s];
                             read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
                         }
-                        const int n_pred = (r == 1) ? 1 : TOP_K;
+                        const bool prev_fixed = (r == 1) || (r_ids[r - 1] != r_ids[cnt - 1]);
+                        const int  n_pred     = prev_fixed ? 1 : TOP_K;
                         for (int p = 0; p < n_pred; ++p) {
-                            const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
+                            const int32_t pid = prev_fixed ? r_ids[r - 1] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
                             read_cb_row(sel_prev_t, pid, cond.data());
                             int d = 0;
 #if defined(__ARM_NEON)
@@ -2072,9 +2121,10 @@ struct dflash_model final : model {
                             dst[s] = (float) cr[s];
                             read_cb_row(sel_next_t, cr[s], next_e.data() + (size_t) s * (size_t) R);
                         }
-                        const int n_pred = (r == 1) ? 1 : TOP_K;
+                        const bool prev_fixed = (r == 1) || (r_ids[r - 1] != r_ids[cnt - 1]);
+                        const int  n_pred     = prev_fixed ? 1 : TOP_K;
                         for (int p = 0; p < n_pred; ++p) {
-                            const int32_t pid = (r == 1) ? r_ids[0] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
+                            const int32_t pid = prev_fixed ? r_ids[r - 1] : cand_ptr[(size_t) (r - 1) * TOP_K + p];
                             read_cb_row(sel_prev_t, pid, cond.data());
                             for (int d = 0; d < R; ++d) {
                                 cond[(size_t) d] *= gr[(size_t) d];
