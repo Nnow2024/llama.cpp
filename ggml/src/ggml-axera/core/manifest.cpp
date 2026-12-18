@@ -661,8 +661,13 @@ static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel
 
 static bool is_lazy_role(const std::string & model_name, const std::string & role) {
     if (model_name == "qwen38_27b") {
-        // the multi-concurrency kernels load only at -np > 1 (the -np 1 path never runs them)
-        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" || role == "lm_head.verify8";
+        // multi-concurrency & DFlash2 kernels load only on demand (the -np 1 / MTP=1 path never runs them)
+        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" ||
+               role == "mixed.step.t128.dflash" || role == "lm_head.verify8" ||
+               role == "lm_head.verify16" || role == "lm_head.verify32" ||
+               role == "gdn.apply" ||
+               role.rfind("decode.verify.dflash", 0) == 0 ||
+               role.rfind("dflash.", 0) == 0;
     }
     if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
         model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
