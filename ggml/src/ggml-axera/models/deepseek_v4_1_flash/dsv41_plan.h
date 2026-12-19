@@ -347,8 +347,8 @@ std::vector<dsv41_topk_item> dsv41_fast_sparse_penalty_topk(const float * logits
 // Controlled by GGML_AXERA_DSV41_TRIBUCKET (default 1; 0 reverts to legacy role dispatch).
 // Buckets 0..2 (T=8/16/32) are core decode/prefill; 3..4 (T=64/128) are optional prefill buckets
 // activated automatically when present in manifest (0 extra weight CMM, safe fallback to T=32).
-constexpr int DSV41_NUM_BUCKETS = 5;
-constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128 };
+constexpr int DSV41_NUM_BUCKETS = 6;
+constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128, 256 };
 
 bool dsv41_tribucket_enabled();
 bool dsv41_prefill_skip_tail_enabled();  // GGML_AXERA_PREFILL_SKIP_TAIL=1|0 (default 1)
@@ -381,7 +381,8 @@ dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
                                                 int  n_tokens,
                                                 int  context_len,
                                                 int  max_bucket        = 32,
-                                                bool zero_replay_carry = false);
+                                                bool zero_replay_carry = false,
+                                                int  max_final_bucket  = 0);
 
 enum class dsv41_lm_head_fmt {
     AUTO  = 0,  // prefer MXFP8 when lm_head_fused_mxfp8 is present in manifest, else BF16
@@ -390,8 +391,9 @@ enum class dsv41_lm_head_fmt {
 };
 
 enum class dsv41_weight_precision {
-    NATIVE = 0,  // MXFP8 Attention/Dense/Shared + MXFP4 Routed Experts + BF16 Vec/Router/mHC
-    MXFP4  = 1,  // Full-stack MXFP4 Attention/Dense/Shared/mHC + MXFP4 Routed Experts
+    NATIVE  = 0,  // MXFP8 Attention/Dense/Shared + MXFP4 Routed Experts + BF16 Vec/Router/mHC
+    MXFP4   = 1,  // Full-stack MXFP4 Attention/Dense/Shared/mHC + MXFP4 Routed Experts
+    HYBRID4 = 2,  // Lossless hybrid: BF16 mHC/router + FP32 sink + MXFP8 wqa/wkv/indexer + MXFP4 wqb/woa/wob/shared
 };
 
 // Runtime env toggles: GGML_AXERA_LM_HEAD_FMT=mxfp8|bf16, GGML_AXERA_DSV41_PRECISION=native|mxfp4,
@@ -408,8 +410,6 @@ bool                   dsv41_batched_attn_enabled();
 bool                   dsv41_batched_mtp_enabled();
 bool                   dsv41_zero_replay_carry_enabled();
 bool                   dsv41_iso_zerocopy_enabled();
-bool                   dsv41_profile_enabled();
-int                    dsv41_markov_topk_from_env();
 
 // Lightweight in-process C ABI bridge for ggml_backend_axera_dspark_draft (common/speculative.cpp).
 struct dsv41_dspark_draft_callbacks {
@@ -433,23 +433,33 @@ void         dsv41_register_dspark_draft_callbacks(const dsv41_dspark_draft_call
 void         dsv41_unregister_dspark_draft_callbacks(void * user_data);
 const void * dsv41_dspark_draft_c_api();
 
+struct dsv41_neulink_patch_meta {
+    bool        neulink_fused = false;
+    std::string parity;       // "even" or "odd"
+    std::string sym_slot;     // "attn" or "moe"
+    std::string patch_table;  // filename relative to cache_dir
+};
+
 struct dsv41_aot_manifest {
-    int                                             schema_version    = 0;
-    int                                             entry_count       = 0;
-    int                                             mapped_entries    = 0;
-    int                                             optional_entries  = 0;
-    int                                             context_len       = 4096;
-    int                                             slab              = 256;
-    int                                             max_bucket_rows   = 32;
-    bool                                            dspark_v2         = false;
-    bool                                            has_mxfp8_lm_head     = false;
-    bool                                            has_batched_attn      = false;
+    int                                             schema_version         = 0;
+    int                                             entry_count            = 0;
+    int                                             mapped_entries         = 0;
+    int                                             optional_entries       = 0;
+    int                                             context_len            = 4096;
+    int                                             slab                   = 256;
+    int                                             max_bucket_rows        = 32;
+    bool                                            dspark_v2              = false;
+    bool                                            has_mxfp8_lm_head      = false;
+    bool                                            has_batched_attn       = false;
     bool                                            has_batched_attn_carry = false;
-    bool                                            has_batched_mtp       = false;
-    bool                                            has_batched_mtp8      = false;
+    bool                                            has_batched_mtp        = false;
+    bool                                            has_batched_mtp8       = false;
+    bool                                            has_neulink_fused      = false;
     std::map<std::string, std::string>              shared_roles;
     std::map<std::string, std::string>              optional_roles;
     std::vector<std::map<std::string, std::string>> rank_roles;
+    std::map<std::string, dsv41_neulink_patch_meta>              shared_neulink_meta;
+    std::vector<std::map<std::string, dsv41_neulink_patch_meta>> rank_neulink_meta;
 };
 
 // Descriptor & metadata builder for multi-sequence attention_batched_opt (T in {8,16,32}, MAX_SEQS=8).

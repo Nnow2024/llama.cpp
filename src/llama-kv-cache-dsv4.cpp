@@ -1244,10 +1244,13 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
         return true;
     };
 
-    // Keep DSV4 KV/state streams per sequence on CPU/GPU, but honor --kv-unified for
-    // Axera batched NPU backend so multi-seq decode packs via split_simple without shattering.
-    const char * axera_mc_env_ctor = std::getenv("GGML_AXERA_MC_BACKEND");
-    const bool   unified_raw       = unified && (axera_mc_env_ctor != nullptr && axera_mc_env_ctor[0] != '\0');
+    // Keep DSV4 KV/state streams per sequence on CPU/GPU, but automatically honor --kv-unified
+    // whenever Axera DSV4.1 NPU backend is active so multi-seq decode packs via split_simple without shattering.
+    const char * axera_mc_env_ctor   = std::getenv("GGML_AXERA_MC_BACKEND");
+    const char * axera_ckpt_env_ctor = std::getenv("GGML_AXERA_DSV41_CHECKPOINT");
+    const bool   is_axera_dsv4       = (axera_mc_env_ctor   != nullptr && axera_mc_env_ctor[0]   != '\0') ||
+                                       (axera_ckpt_env_ctor != nullptr && axera_ckpt_env_ctor[0] != '\0');
+    const bool   unified_raw         = unified && is_axera_dsv4;
 
     hparams_raw.n_layer_nextn = 0;
     hparams_csa.n_layer_nextn = 0;
@@ -1260,7 +1263,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
             model, hparams_raw, type_k, type_v,
-            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch, n_pad,
+            v_trans, offload, swa_full || is_axera_dsv4, unified_raw, kv_size, n_seq_max, n_ubatch, n_pad,
             nullptr, filter_raw, reuse, nullptr);
 
     dsv4_make_k_only(hparams_csa);
@@ -1505,11 +1508,26 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
             return res;
         }
 
+        const char * ax_ckpt = std::getenv("GGML_AXERA_DSV41_CHECKPOINT");
+        const bool   ax_npu  = (ax_ckpt != nullptr && ax_ckpt[0] != '\0');
+        const llama_pos rollback = pos_max - (p0 - 1);
+        // On Axera NPU, the 256-row SWA ring buffer preserves the full 128-token SWA window for
+        // any short suffix rollback < 128 tokens (enabling lossless Multi-Turn Prefix KV warm reuse).
+        if (ax_npu && rollback >= 1 && (rollback < 128 || pos_max < 256)) {
+            bool res = kv_raw->seq_rm(seq_id, p0, -1);
+            res = res & kv_csa->seq_rm(seq_id, p0 / csa_ratio, -1);
+            res = res & kv_hca->seq_rm(seq_id, p0 / hca_ratio, -1);
+            res = res & kv_lid->seq_rm(seq_id, p0 / csa_ratio, -1);
+            if (res) {
+                rs_idx[seq_id] = 0;
+            }
+            return res;
+        }
+
         if (n_rs_seq == 0) {
             return false;
         }
 
-        const llama_pos rollback = pos_max - (p0 - 1);
         if (rollback < 1 || rollback > (llama_pos) n_rs_seq) {
             return false;
         }
@@ -1581,10 +1599,19 @@ llama_pos llama_kv_cache_dsv4::seq_pos_min(llama_seq_id seq_id) const {
         return -1;
     }
 
+    const llama_pos pos_max = kv_raw->seq_pos_max(seq_id);
+    if (pos_max < 0) {
+        return -1;
+    }
+    const char * ax_ckpt = std::getenv("GGML_AXERA_DSV41_CHECKPOINT");
+    if (ax_ckpt != nullptr && ax_ckpt[0] != '\0') {
+        // AX8860 256-row SWA ring preserves the full 128-token SWA window for rollbacks < 128 tokens.
+        return std::max<llama_pos>(0, pos_max - 126);
+    }
     // The raw SWA cache may contain a wider window, but the compressed DSV4
     // state cannot be rolled back within that window. Report only the current
     // boundary so server-context uses checkpoints for rollback.
-    return kv_raw->seq_pos_max(seq_id);
+    return pos_max;
 }
 
 llama_pos llama_kv_cache_dsv4::seq_pos_max(llama_seq_id seq_id) const {

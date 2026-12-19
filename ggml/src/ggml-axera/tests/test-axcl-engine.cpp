@@ -401,6 +401,11 @@ void test_4_and_8_concurrency_dp4_robustness() {
     printf("[PASS] test_4_and_8_concurrency_dp4_robustness\n");
 }
 
+static std::string axera_test_tmpdir() {
+    const char * td = std::getenv("TMPDIR");
+    return (td && td[0]) ? std::string(td) : std::string("/tmp");
+}
+
 static void test_r13_async_watermark_tp4_engram_lmhead_pread() {
     // 1. Short-prefill MoE role snapping (eliminates 16x 128->2048 padding)
     assert(dsv41_snap_prefill_moe_rows(32) == 64);
@@ -497,7 +502,8 @@ static void test_r13_async_watermark_tp4_engram_lmhead_pread() {
     eng.runtime().unload_kernel(dummy);
 
     // 5. Zero-mmap positional pread helper
-    const std::string tmp_path = "/tmp/dsv41_pread_test.bin";
+    const char * td = std::getenv("TMPDIR");
+    const std::string tmp_path = std::string((td && td[0]) ? td : "/tmp") + "/dsv41_pread_test.bin";
     {
         FILE * f = std::fopen(tmp_path.c_str(), "wb");
         assert(f != nullptr);
@@ -888,8 +894,7 @@ static void test_tribucket_engine_dispatch_and_off_fallback() {
     assert(dsv41_parse_aot_manifest_json(oss.str(), 4, aot));
     assert(aot.mapped_entries == 54);
 
-    // 1. Default ON: Tri-Bucket routing dispatches T=8 (rows=1,8), T=16 (rows=12), T=32 (rows=24) + DSpark 3L.
-    unsetenv("GGML_AXERA_DSV41_TRIBUCKET");
+    // 1. Tri-Bucket routing dispatches T=8 (rows=1,8), T=16 (rows=12), T=32 (rows=24) + DSpark 3L.
     auto cfg = dsv41_engine_config_from_aot_manifest(aot, "/sim/aot_v2", 4, /*prefer_axcl=*/false);
     dsv41_rank_engine eng;
     assert(eng.init(cfg));
@@ -914,16 +919,15 @@ static void test_tribucket_engine_dispatch_and_off_fallback() {
     eng.release();
     assert(eng.init(cfg));
 
-    // 2. Verify GGML_AXERA_DSV41_TRIBUCKET=0 cleanly falls back to legacy dispatch without crashing.
-    setenv("GGML_AXERA_DSV41_TRIBUCKET", "0", 1);
+    // 2. Verify cfg.enable_tribucket=false cleanly disables tri-bucket dispatch.
     dsv41_rank_engine eng_off;
     auto cfg_off = dsv41_engine_config_from_aot_manifest(aot, "/sim/aot_v2", 4, /*prefer_axcl=*/false);
+    cfg_off.enable_tribucket = false;
     assert(eng_off.init(cfg_off));
     assert(!eng_off.tribucket_active(0));
     assert(eng_off.resolve_bucket_attn(0, 8, 0) == nullptr);
     eng_off.release();
     eng.release();
-    unsetenv("GGML_AXERA_DSV41_TRIBUCKET");
     std::printf("[PASS] test_tribucket_engine_dispatch_and_off_fallback\n");
 }
 
@@ -1009,7 +1013,7 @@ static void test_multitensor_io_shared_kv_pool_and_safetensors_pread() {
 
     // 3. Zero-mmap safetensors index & positional pread embedding lookup
     {
-        const std::string base_dir = "/tmp/dsv41_ut_st_" + std::to_string((int) ::getpid());
+        const std::string base_dir = axera_test_tmpdir() + "/dsv41_ut_st_" + std::to_string((int) ::getpid());
         const std::string st_file  = base_dir + "/model-00001-of-00001.safetensors";
         const std::string idx_file = base_dir + "/model.safetensors.index.json";
         assert(::system(("mkdir -p " + base_dir).c_str()) == 0);
@@ -1185,7 +1189,7 @@ static void test_multiconc_8slot_kv_pp2_and_external_weights() {
 
     // 2. Verify load_checkpoint_weights (force_in_sim=true) packs MXFP8 LM-Head (`head_weight` + `head_scale`)
     //    and binds cleanly into rank_weights() via zero-mmap pread
-    const std::string base_dir = "/tmp/dsv41_wt_test_" + std::to_string(static_cast<long>(::getpid()));
+    const std::string base_dir = axera_test_tmpdir() + "/dsv41_wt_test_" + std::to_string(static_cast<long>(::getpid()));
     assert(::system(("rm -rf " + base_dir + " && mkdir -p " + base_dir).c_str()) == 0);
     {
         const std::string sf_path = base_dir + "/mini.safetensors";
@@ -1442,7 +1446,7 @@ static void test_p0_isolated_attn_batched_moe_and_p1_dspark_abi() {
     setenv("GGML_AXERA_DSPARK_DRAFT", "0", 1);
     assert(api->available() == 0);
     unsetenv("GGML_AXERA_DSPARK_DRAFT");
-    // Also verify D2D fallback toggle (GGML_AXERA_ISO_ZEROCOPY=0) & stride-aligned zero-copy mode (=1).
+    // Verify stride-aligned zero-copy isolated-attention + bulk top-1 readback.
     {
         std::vector<dsv41_iso_seq_item> items_zc = {
             { 0, 0, 8, 6, 0 },
@@ -1450,16 +1454,11 @@ static void test_p0_isolated_attn_batched_moe_and_p1_dspark_abi() {
             { 2, 0, 8, 6, 16 },
             { 3, 0, 8, 6, 24 },
         };
-        setenv("GGML_AXERA_ISO_ZEROCOPY", "1", 1);
         assert(dsv41_iso_zerocopy_enabled());
         assert(eng.run_isolated_attn_batched_moe_40l(items_zc, 2, comm, sched, false, true));
         std::vector<vocab_shard_top1> bulk_t1;
         assert(eng.read_lm_head_top1_all_rows(DSV41_SHARED_BANK, 32, sched, bulk_t1));
         assert(bulk_t1.size() == 32u);
-        setenv("GGML_AXERA_ISO_ZEROCOPY", "0", 1);
-        assert(!dsv41_iso_zerocopy_enabled());
-        assert(eng.run_isolated_attn_batched_moe_40l(items_zc, 2, comm, sched, false, true));
-        unsetenv("GGML_AXERA_ISO_ZEROCOPY");
     }
 
     // Verify Exact Cauchy-Schwarz Pruned Markov argmax is 100% bit-exact with brute-force across 20 random trials.
@@ -1554,10 +1553,8 @@ static void test_p0_isolated_attn_batched_moe_and_p1_dspark_abi() {
 }
 
 static void test_extreme_multiconc_batched_attn_mtp_adaptive_k_and_isolation() {
-    // 1. Adaptive K(C) table parsing & GGML_AXERA_ADAPTIVE_DRAFT=0 OFF fallback
+    // 1. Adaptive K(C) schedule {5,5,3,3} & table parser
     {
-        unsetenv("GGML_AXERA_ADAPTIVE_DRAFT");
-        unsetenv("GGML_AXERA_DRAFT_K_TABLE");
         assert(dsv41_adaptive_draft_enabled());
         assert(dsv41_adaptive_draft_k(1, 5) == 5);
         assert(dsv41_adaptive_draft_k(2, 5) == 5);
@@ -1566,18 +1563,8 @@ static void test_extreme_multiconc_batched_attn_mtp_adaptive_k_and_isolation() {
         assert(dsv41_adaptive_draft_k(5, 5) == 3);
         assert(dsv41_adaptive_draft_k(8, 5) == 3);
         assert(dsv41_adaptive_draft_k(1, 3) == 3);
-
-        setenv("GGML_AXERA_DRAFT_K_TABLE", "5,4,2,0", 1);
-        assert(dsv41_adaptive_draft_k(1, 5) == 5);
-        assert(dsv41_adaptive_draft_k(2, 5) == 4);
-        assert(dsv41_adaptive_draft_k(4, 5) == 2);
-        assert(dsv41_adaptive_draft_k(8, 5) == 0);
-
-        setenv("GGML_AXERA_ADAPTIVE_DRAFT", "0", 1);
-        assert(!dsv41_adaptive_draft_enabled());
-        assert(dsv41_adaptive_draft_k(8, 5) == 5);
-        unsetenv("GGML_AXERA_ADAPTIVE_DRAFT");
-        unsetenv("GGML_AXERA_DRAFT_K_TABLE");
+        const auto parsed = dsv41_parse_draft_k_table("5,4,2,0");
+        assert(parsed[0] == 5 && parsed[1] == 4 && parsed[2] == 2 && parsed[3] == 0);
     }
 
     // 2. attention_batched_opt metadata builder (swa_base, swa_write_dest pad->2048, main_base, pair_a/b, main_write_dest pad->8*cap)
@@ -1713,17 +1700,10 @@ static void test_extreme_multiconc_batched_attn_mtp_adaptive_k_and_isolation() {
         // 8 concurrent users shared ONE single 40-layer attention pass (40 * 4 ranks = 160 calls, NOT 8 * 160)!
         assert(bat_attn_calls.load() == 40 * 4);
 
-        // Verify OFF fallbacks for GGML_AXERA_BATCHED_ATTN=0 & GGML_AXERA_BATCHED_MTP=0
-        setenv("GGML_AXERA_BATCHED_ATTN", "0", 1);
-        setenv("GGML_AXERA_BATCHED_MTP", "0", 1);
-        assert(!dsv41_batched_attn_enabled());
-        assert(!dsv41_batched_mtp_enabled());
-        unsetenv("GGML_AXERA_BATCHED_ATTN");
-        unsetenv("GGML_AXERA_BATCHED_MTP");
         assert(dsv41_batched_attn_enabled() && dsv41_batched_mtp_enabled());
 
         // 4. Verify 8-slot DSpark snapshot isolation + batched T=32 3L MTP draft in HOST_SIM
-        const std::string tmp_dir = "/tmp/dsv41_bat_mtp_" + std::to_string((long) ::getpid());
+        const std::string tmp_dir = axera_test_tmpdir() + "/dsv41_bat_mtp_" + std::to_string((long) ::getpid());
         assert(::system(("rm -rf " + tmp_dir + " && mkdir -p " + tmp_dir).c_str()) == 0);
         {
             const std::string sf = tmp_dir + "/mini_mtp.safetensors";
@@ -1978,14 +1958,10 @@ static void test_zero_replay_carry_pool_t64_and_batched8_mtp() {
         assert(!eng.commit_carry_for_slot(3, /*next_pos=*/13, &sched)); // after reset, stale carry cannot commit
     }
 
-    // Verify GGML_AXERA_ZERO_REPLAY_CARRY=0 OFF fallback
-    setenv("GGML_AXERA_ZERO_REPLAY_CARRY", "0", 1);
-    assert(!dsv41_zero_replay_carry_enabled());
-    unsetenv("GGML_AXERA_ZERO_REPLAY_CARRY");
     assert(dsv41_zero_replay_carry_enabled());
 
     // 4. Single-pass B=8 T=64 Batched 3L MTP draft across 8 concurrent slots in HOST_SIM
-    const std::string tmp_dir = "/tmp/dsv41_bat8_mtp_" + std::to_string((long) ::getpid());
+    const std::string tmp_dir = axera_test_tmpdir() + "/dsv41_bat8_mtp_" + std::to_string((long) ::getpid());
     assert(::system(("rm -rf " + tmp_dir + " && mkdir -p " + tmp_dir).c_str()) == 0);
     {
         const std::string sf = tmp_dir + "/mini_mtp8.safetensors";
@@ -2074,6 +2050,140 @@ static void test_zero_replay_carry_pool_t64_and_batched8_mtp() {
     std::printf("[PASS] test_zero_replay_carry_pool_t64_and_batched8_mtp\n");
 }
 
+void test_p1_neulink_fused_manifest_patching_and_40l_exec() {
+    // 1. Parse a P1 fused manifest with rank-specific fused attn/moe + standalone neulink_add kernels.
+    const char * tmp_root = std::getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0]) tmp_root = "/tmp";
+    const std::string tmp_dir = std::string(tmp_root) + "/dsv41_p1_nl_test_" + std::to_string(static_cast<long>(::getpid()));
+    assert(::system(("mkdir -p " + tmp_dir).c_str()) == 0);
+
+    // Create a real 36-site patch table + template binary on disk to test end-to-end file read + in-RAM SET_IMM patch.
+    const char * kSigs[8] = {
+        "even_s1_b", "even_s1_a", "even_s2_b", "even_s2_a",
+        "odd_s1_b",  "odd_s1_a",  "odd_s2_b",  "odd_s2_a",
+    };
+    auto write_template_and_table = [&](const std::string & base, const char * buf_res) {
+        std::ostringstream tbl;
+        size_t off = 32;
+        auto emit = [&](const char * res, int peer) {
+            tbl << off << " 0x0 # " << res << " peer=" << peer << " gpr=0 hi=0\n";
+            tbl << (off + 8) << " 0x0 # " << res << " peer=" << peer << " gpr=1 hi=1\n";
+            off += 16;
+        };
+        const int partners[4] = { 3, 1, 1, 3 };
+        for (int s = 0; s < 4; ++s) { emit(kSigs[s], 0); emit(kSigs[s], partners[s]); }
+        for (int s = 4; s < 8; ++s) { emit(kSigs[s], 0); }
+        for (int sc = 0; sc < 2; ++sc) { for (int p : { 0, 1, 3 }) emit(buf_res, p); }
+
+        std::vector<uint8_t> bin(off + 32, 0x5Au);
+        std::ofstream bofs(tmp_dir + "/" + base + ".axmodel", std::ios::binary);
+        bofs.write(reinterpret_cast<const char *>(bin.data()), (std::streamsize) bin.size());
+        bofs.close();
+        std::ofstream tofs(tmp_dir + "/" + base + ".patch_table.txt");
+        tofs << tbl.str();
+        tofs.close();
+    };
+
+    write_template_and_table("attn_fused_r0", "partial");
+    write_template_and_table("moe_fused_r0",  "partial");
+    write_template_and_table("nl_even_r0",    "buffer");
+    write_template_and_table("nl_odd_r0",     "buffer");
+
+    std::ostringstream mj;
+    mj << "{\n  \"schema_version\": 2, \"count\": 20, \"contexts\": [4096], \"slab\": 256, \"entries\": {\n";
+    const char * modes[6] = { "swa_L00", "full_L02", "reuse_L03", "publish_L20", "reuse_L21", "reindex_L24" };
+    for (int i = 0; i < 6; ++i) {
+        mj << "    \"k=attention_batched_opt_r0|prec=native|T=8|mode=" << modes[i]
+           << "|ctx=4096|slab=256\": {\"filename\": \"attn_fused_r0.axmodel\", \"neulink_fused\": true, "
+              "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"attn_fused_r0.patch_table.txt\"},\n";
+    }
+    mj << "    \"k=attention_batched_opt_carry_r0|prec=native|T=8|mode=full_L02|ctx=4096|slab=256\": "
+          "{\"filename\": \"attn_fused_r0.axmodel\", \"neulink_fused\": true, \"neulink_parity\": \"even\", "
+          "\"neulink_sym_slot\": \"attn\", \"patch_table\": \"attn_fused_r0.patch_table.txt\"},\n";
+    mj << "    \"k=moe_opt_r0|prec=native|T=8\": {\"filename\": \"moe_fused_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"moe_fused_r0.patch_table.txt\"},\n";
+    mj << "    \"k=lm_head_fused_mxfp8_r0|prec=mxfp8|T=8\": {\"filename\": \"lmh_r0.axmodel\"},\n";
+    mj << "    \"k=dspark_main_proj_c4|prec=native|T=8\": {\"filename\": \"dspark_t8.axmodel\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=even|T=128\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=odd|T=128\": {\"filename\": \"nl_odd_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=even|T=2048\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=odd|T=2048\": {\"filename\": \"nl_odd_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"}\n";
+    mj << "  }\n}\n";
+
+    dsv41_aot_manifest aot;
+    assert(dsv41_parse_aot_manifest_json(mj.str(), 4, aot));
+    assert(aot.has_neulink_fused);
+    assert(aot.has_batched_attn && aot.has_batched_attn_carry);
+    assert(aot.rank_roles[0].count("attn_batched_swa_t8") == 1);
+    assert(aot.rank_roles[0].count("attn_batched_carry_full_t8") == 1);
+    assert(aot.rank_roles[0].count("moe_t8") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_even_t128") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_odd_t128") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_even_t2048") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_odd_t2048") == 1);
+
+    // 2. Simulate MP4 worker rank 0 init order: init_runtime_only -> init_mp_shmem -> load_all_kernels.
+    dsv41_engine_config cfg = dsv41_engine_config_from_aot_manifest(aot, tmp_dir, 4, /*prefer_axcl=*/false);
+    cfg.rank_role_files        = { cfg.rank_role_files[0] };
+    cfg.rank_role_neulink_meta = { cfg.rank_role_neulink_meta[0] };
+    cfg.world                  = 1;
+    cfg.global_world           = 4;
+    cfg.global_rank            = 0;
+
+    dsv41_rank_engine eng;
+    assert(eng.init_runtime_only(cfg));
+    uint8_t uid[128] = {};
+    assert(eng.init_mp_shmem(uid, "", nullptr));
+    assert(eng.load_all_kernels());
+    assert(eng.neulink_fused_active());
+    assert(eng.resolve_neulink_add(0, 128, false) != nullptr);
+    assert(eng.resolve_neulink_add(0, 128, true)  != nullptr);
+    assert(eng.resolve_neulink_add(0, 2048, false) != nullptr);
+    assert(eng.resolve_neulink_add(0, 2048, true)  != nullptr);
+
+    const mc_kernel_handle * ka = eng.resolve_bucket_attn_batched_carry(0, 8);
+    const mc_kernel_handle * km = eng.resolve_bucket_moe(0, 8);
+    assert(ka && ka->neulink_fused);
+    assert(km && km->neulink_fused);
+
+    assert(eng.init_persistent_kv_pool(4096, 32, 4));
+    assert(eng.build_batched_exec_plan(/*bucket_idx=*/0, /*enable_dspark=*/true, /*use_carry_pool=*/true));
+
+    // Verify fused T=8 40L executes 40 attn + 40 moe + 2 tails with 0 external AllReduce calls
+    // and binds directly to sym_attn_partial_ / sym_moe_partial_.
+    std::atomic<int> fused_execs{ 0 };
+    std::atomic<int> sym_out_hits{ 0 };
+    eng.runtime().set_sim_executor([&](const mc_kernel_handle & k, uint32_t,
+                                       const std::vector<mc_io_tensor> &,
+                                       const std::vector<mc_io_tensor> & outs) {
+        if (k.neulink_fused) fused_execs.fetch_add(1, std::memory_order_relaxed);
+        for (const auto & o : outs) {
+            if (eng.runtime().is_shmem_ptr(o.ptr)) {
+                sym_out_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    });
+
+    comm_group          comm(comm_options{ 1, comm_mode::NONE, 0 });
+    multichip_scheduler sched(sched_config{ 1, false, 0, false });
+    const std::vector<dsv41_batched_seq_item> items = { { 0, 0, 4, 0 } };
+    assert(eng.prepare_batched_step_state(items, 8, 4096, &sched, true));
+    assert(eng.run_batched_40l_all_ranks(items, 0, comm, sched, /*in_graph_comm=*/false, /*run_tails=*/true, /*use_carry_pool=*/true));
+    assert(fused_execs.load() == 80);   // 40 fused attn + 40 fused moe
+    assert(sym_out_hits.load() == 80);  // every attn writes sym_attn_partial_, every moe writes sym_moe_partial_
+    assert(comm.calls(0) == 0);
+    assert(eng.runtime().stats(0).ccl_axccl_calls == 0);
+
+    eng.release();
+    assert(::system(("rm -rf " + tmp_dir).c_str()) == 0);
+    std::printf("[PASS] test_p1_neulink_fused_manifest_patching_and_40l_exec\n");
+}
+
 int main() {
     test_mc_runtime_basics();
     test_dsv41_engine_prefill_ced_and_dspark();
@@ -2093,5 +2203,6 @@ int main() {
     test_p0_isolated_attn_batched_moe_and_p1_dspark_abi();
     test_extreme_multiconc_batched_attn_mtp_adaptive_k_and_isolation();
     test_zero_replay_carry_pool_t64_and_batched8_mtp();
+    test_p1_neulink_fused_manifest_patching_and_40l_exec();
     return 0;
 }

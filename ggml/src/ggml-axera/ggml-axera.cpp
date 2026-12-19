@@ -7,6 +7,7 @@
 #include "core/argmax_state.h"
 #include "core/dflash_bridge.h"
 #include "models/deepseek_v4_1_flash/dsv41_plan.h"
+#include "models/deepseek_v4_1_flash/dsv41_mp.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -972,7 +973,10 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
         return (void *) &g_axera_dflash;
     }
     if (strcmp(name, "ggml_backend_axera_dspark_draft") == 0) {
-        return (void *) axera::dsv41_dspark_draft_c_api();
+        return const_cast<void *>(axera::dsv41_dspark_draft_c_api());
+    }
+    if (strcmp(name, "ggml_backend_axera_mp_worker_main") == 0) {
+        return (void *) axera::dsv41_mp_worker_main;
     }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;

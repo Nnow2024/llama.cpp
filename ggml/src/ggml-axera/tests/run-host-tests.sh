@@ -22,6 +22,6 @@ ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/comm.cpp" "$d/../c
 "$o/test-dsv41-adapter"
 ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/axcl_runtime.cpp" "$d/../core/comm.cpp" "$d/test-axcl-runtime.cpp" -ldl $RT_LIB -o "$o/test-axcl-runtime"
 "$o/test-axcl-runtime"
-${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/axcl_runtime.cpp" "$d/../core/comm.cpp" "$d/../core/multichip_sched.cpp" "$d/../core/dflash_bridge.cpp" "$d/../models/deepseek_v4_1_flash/dsv41_plan.cpp" "$d/../models/deepseek_v4_1_flash/dsv41_engine.cpp" "$d/test-axcl-engine.cpp" -ldl $RT_LIB -o "$o/test-axcl-engine"
+${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/axcl_runtime.cpp" "$d/../core/comm.cpp" "$d/../core/multichip_sched.cpp" "$d/../core/dflash_bridge.cpp" "$d/../models/deepseek_v4_1_flash/dsv41_plan.cpp" "$d/../models/deepseek_v4_1_flash/dsv41_engine.cpp" "$d/../models/deepseek_v4_1_flash/dsv41_mp.cpp" "$d/test-axcl-engine.cpp" -ldl $RT_LIB -o "$o/test-axcl-engine"
 "$o/test-axcl-engine"
 rm -rf "$o"
