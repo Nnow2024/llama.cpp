@@ -962,18 +962,15 @@ std::vector<dsv41_topk_item> dsv41_fast_sparse_penalty_topk(const float * logits
 
 
 bool dsv41_tribucket_enabled() {
-    const char * env = std::getenv("GGML_AXERA_DSV41_TRIBUCKET");
-    return !(env && env[0] == '0' && env[1] == '\0');
+    return true;
 }
 
 bool dsv41_prefill_skip_tail_enabled() {
-    const char * env = std::getenv("GGML_AXERA_PREFILL_SKIP_TAIL");
-    return !(env && env[0] == '0' && env[1] == '\0');
+    return true;
 }
 
 bool dsv41_fast_pack_enabled() {
-    const char * env = std::getenv("GGML_AXERA_FAST_PACK");
-    return !(env && env[0] == '0' && env[1] == '\0');
+    return true;
 }
 
 int dsv41_load_threads() {
@@ -990,7 +987,8 @@ int dsv41_bucket_index(int rows) {
     if (rows <= 16) return 1;
     if (rows <= 32) return 2;
     if (rows <= 64) return 3;
-    return 4;
+    if (rows <= 128) return 4;
+    return 5;
 }
 
 int dsv41_bucket_rows(int rows) {
@@ -1001,7 +999,8 @@ dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
                                                 int  n_tokens,
                                                 int  context_len,
                                                 int  max_bucket,
-                                                bool zero_replay_carry) {
+                                                bool zero_replay_carry,
+                                                int  max_final_bucket) {
     dsv41_tribucket_plan plan;
     plan.start_pos   = start_pos;
     plan.n_tokens    = n_tokens;
@@ -1015,7 +1014,10 @@ dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
     else if (max_bucket <= 16) cap = 16;
     else if (max_bucket <= 32) cap = 32;
     else if (max_bucket <= 64) cap = 64;
-    else cap = 128;
+    else if (max_bucket <= 128) cap = 128;
+    else cap = 256;
+
+    const int final_cap = (max_final_bucket > 0 && max_final_bucket < cap) ? max_final_bucket : cap;
 
     int cur_pos   = start_pos;
     int remaining = n_tokens;
@@ -1023,7 +1025,14 @@ dsv41_tribucket_plan dsv41_plan_tribucket_steps(int  start_pos,
         const int carry      = zero_replay_carry ? 0 : (cur_pos & 1);
         const int step_start = cur_pos - carry;
         const int max_new    = cap - carry;
-        const int take       = std::min(remaining, max_new);
+        int       take       = std::min(remaining, max_new);
+        if (take == remaining && carry + take > final_cap && remaining > (final_cap - carry)) {
+            const int leave = std::max(1, std::min(final_cap - carry, 32));
+            const int big   = remaining - leave;
+            if (big > 0) {
+                take = std::min(big, max_new);
+            }
+        }
         const int total_rows = carry + take;
         const int bi         = dsv41_bucket_index(total_rows);
 
@@ -1060,6 +1069,37 @@ bool extract_json_string_after(const std::string & text, size_t start, const cha
     if (end == std::string::npos || end >= limit) return false;
     val = text.substr(pos + 1, end - pos - 1);
     return true;
+}
+
+bool extract_json_bool_after(const std::string & text, size_t start, const char * key, bool & val, size_t limit) {
+    const std::string pat = std::string("\"") + key + "\"";
+    size_t            pos = text.find(pat, start);
+    if (pos == std::string::npos || pos >= limit) return false;
+    pos = text.find(':', pos + pat.size());
+    if (pos == std::string::npos || pos >= limit) return false;
+    ++pos;
+    while (pos < limit && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\n' || text[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos + 4 <= limit && text.compare(pos, 4, "true") == 0) {
+        val = true;
+        return true;
+    }
+    if (pos + 5 <= limit && text.compare(pos, 5, "false") == 0) {
+        val = false;
+        return true;
+    }
+    return false;
+}
+
+std::string map_attn_mode_suffix(const std::string & mode_val) {
+    if (mode_val.rfind("swa_", 0) == 0) return "swa";
+    if (mode_val.rfind("full_", 0) == 0) return "full";
+    if (mode_val == "reuse_L03") return "reuse_r2";
+    if (mode_val.rfind("publish_", 0) == 0) return "publish";
+    if (mode_val == "reuse_L21") return "reuse_r1";
+    if (mode_val.rfind("reindex_", 0) == 0) return "reindex";
+    return {};
 }
 
 bool extract_json_int(const std::string & text, const char * key, int & val) {
@@ -1108,6 +1148,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
     out = {};
     if (world <= 0) world = 1;
     out.rank_roles.resize((size_t) world);
+    out.rank_neulink_meta.resize((size_t) world);
 
     extract_json_int(json_text, "schema_version", out.schema_version);
     extract_json_int(json_text, "count", out.entry_count);
@@ -1150,29 +1191,94 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
 
         std::string filename;
         if (extract_json_string_after(json_text, obj_open, "filename", filename, obj_close)) {
+            dsv41_neulink_patch_meta nl_meta;
+            bool                     is_nl_fused = false;
+            if (extract_json_bool_after(json_text, obj_open, "neulink_fused", is_nl_fused, obj_close) && is_nl_fused) {
+                nl_meta.neulink_fused = true;
+                extract_json_string_after(json_text, obj_open, "neulink_parity", nl_meta.parity, obj_close);
+                extract_json_string_after(json_text, obj_open, "neulink_sym_slot", nl_meta.sym_slot, obj_close);
+                extract_json_string_after(json_text, obj_open, "patch_table", nl_meta.patch_table, obj_close);
+            }
+            auto record_nl_meta = [&](int rank_idx, const std::string & role_name, const std::string & fallback_parity) {
+                if (!nl_meta.neulink_fused) return;
+                dsv41_neulink_patch_meta m = nl_meta;
+                if (m.parity.empty()) m.parity = fallback_parity;
+                if (m.sym_slot.empty()) m.sym_slot = (m.parity == "odd") ? "moe" : "attn";
+                if (rank_idx >= 0 && rank_idx < world) {
+                    out.rank_neulink_meta[(size_t) rank_idx][role_name] = std::move(m);
+                } else {
+                    out.shared_neulink_meta[role_name] = std::move(m);
+                }
+                out.has_neulink_fused = true;
+            };
+
             std::string k_val, t_val, mode_val;
             if (parse_kv_token(entry_key, "k", k_val) && parse_kv_token(entry_key, "T", t_val)) {
                 const int rows = std::atoi(t_val.c_str());
-                if (rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128) {
+                if (rows == 2048) {
+                    int         rank = -1;
+                    std::string parity_val;
+                    if (parse_rank_suffix(k_val, "moe_prefill_opt_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["moe_t2048"] = filename;
+                        record_nl_meta(rank, "moe_t2048", "odd");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) && rank >= 0 && rank < world &&
+                               parse_kv_token(entry_key, "parity", parity_val) &&
+                               (parity_val == "even" || parity_val == "odd")) {
+                        const std::string role = "neulink_add_" + parity_val + "_t2048";
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, parity_val);
+                        ++out.mapped_entries;
+                    }
+                } else if (rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int               rank = -1;
+                    std::string       parity_val;
                     if (k_val == "attention_opt" && parse_kv_token(entry_key, "mode", mode_val)) {
-                        std::string pfx;
-                        if (mode_val.rfind("swa_", 0) == 0) pfx = "attn_swa";
-                        else if (mode_val.rfind("full_", 0) == 0) pfx = "attn_full";
-                        else if (mode_val == "reuse_L03") pfx = "attn_reuse_r2";
-                        else if (mode_val.rfind("publish_", 0) == 0) pfx = "attn_publish";
-                        else if (mode_val == "reuse_L21") pfx = "attn_reuse_r1";
-                        else if (mode_val.rfind("reindex_", 0) == 0) pfx = "attn_reindex";
-                        if (!pfx.empty()) {
-                            out.shared_roles[pfx + tsfx] = filename;
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (!ms.empty()) {
+                            const std::string role = "attn_" + ms + tsfx;
+                            out.shared_roles[role] = filename;
+                            record_nl_meta(-1, role, "even");
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "attention_opt_r", rank) &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (rank >= 0 && rank < world && !ms.empty()) {
+                            const std::string role = "attn_" + ms + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "moe_prefill_opt_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "moe" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "odd");
                             if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
                             ++out.mapped_entries;
                         }
                     } else if (parse_rank_suffix(k_val, "moe_opt_r", rank)) {
                         if (rank >= 0 && rank < world) {
-                            out.rank_roles[(size_t) rank]["moe" + tsfx] = filename;
+                            const std::string role = "moe" + tsfx;
+                            if (out.rank_roles[(size_t) rank].find(role) == out.rank_roles[(size_t) rank].end() ||
+                                nl_meta.neulink_fused) {
+                                out.rank_roles[(size_t) rank][role] = filename;
+                                record_nl_meta(rank, role, "odd");
+                            }
                             if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) &&
+                               parse_kv_token(entry_key, "parity", parity_val) &&
+                               (parity_val == "even" || parity_val == "odd")) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "neulink_add_" + parity_val + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, parity_val);
                             ++out.mapped_entries;
                         }
                     } else if (parse_rank_suffix(k_val, "lm_head_fused_mxfp8_r", rank) ||
@@ -1194,23 +1300,48 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                             }
                             ++out.mapped_entries;
                         }
-                    } else if (k_val == "attention_batched_opt_carry" && parse_kv_token(entry_key, "mode", mode_val)) {
+                    } else if ((k_val == "attention_batched_opt_carry" || k_val == "attention_prefill_opt_carry") &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
                         if (mode_val.rfind("full_", 0) == 0) {
-                            out.shared_roles["attn_batched_carry_full" + tsfx] = filename;
-                            out.has_batched_attn_carry                         = true;
+                            const std::string role = "attn_batched_carry_full" + tsfx;
+                            out.shared_roles[role]    = filename;
+                            record_nl_meta(-1, role, "even");
+                            out.has_batched_attn_carry = true;
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
                             ++out.mapped_entries;
                         }
-                    } else if (k_val == "attention_batched_opt" && parse_kv_token(entry_key, "mode", mode_val)) {
-                        std::string pfx;
-                        if (mode_val.rfind("swa_", 0) == 0) pfx = "attn_batched_swa";
-                        else if (mode_val.rfind("full_", 0) == 0) pfx = "attn_batched_full";
-                        else if (mode_val == "reuse_L03") pfx = "attn_batched_reuse_r2";
-                        else if (mode_val.rfind("publish_", 0) == 0) pfx = "attn_batched_publish";
-                        else if (mode_val == "reuse_L21") pfx = "attn_batched_reuse_r1";
-                        else if (mode_val.rfind("reindex_", 0) == 0) pfx = "attn_batched_reindex";
-                        if (!pfx.empty()) {
-                            out.shared_roles[pfx + tsfx] = filename;
-                            out.has_batched_attn         = true;
+                    } else if ((parse_rank_suffix(k_val, "attention_batched_opt_carry_r", rank) ||
+                                parse_rank_suffix(k_val, "attention_prefill_opt_carry_r", rank)) &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        if (rank >= 0 && rank < world && mode_val.rfind("full_", 0) == 0) {
+                            const std::string role = "attn_batched_carry_full" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            out.has_batched_attn_carry = true;
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if ((k_val == "attention_batched_opt" || k_val == "attention_prefill_opt") &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (!ms.empty()) {
+                            const std::string role = "attn_batched_" + ms + tsfx;
+                            out.shared_roles[role] = filename;
+                            record_nl_meta(-1, role, "even");
+                            out.has_batched_attn   = true;
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if ((parse_rank_suffix(k_val, "attention_batched_opt_r", rank) ||
+                                parse_rank_suffix(k_val, "attention_prefill_opt_r", rank)) &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (rank >= 0 && rank < world && !ms.empty()) {
+                            const std::string role = "attn_batched_" + ms + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            out.has_batched_attn = true;
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
                             ++out.mapped_entries;
                         }
                     } else if (k_val == "mtp_attn_batched8" || k_val == "dspark_mtp_attn_batched8_c4") {
@@ -1287,6 +1418,7 @@ dsv41_lm_head_fmt dsv41_resolve_lm_head_fmt_from_env() {
 dsv41_weight_precision dsv41_resolve_precision_from_env() {
     if (const char * e = std::getenv("GGML_AXERA_DSV41_PRECISION")) {
         if (std::strcmp(e, "mxfp4") == 0 || std::strcmp(e, "MXFP4") == 0) return dsv41_weight_precision::MXFP4;
+        if (std::strcmp(e, "hybrid4") == 0 || std::strcmp(e, "HYBRID4") == 0) return dsv41_weight_precision::HYBRID4;
     }
     return dsv41_weight_precision::NATIVE;
 }
@@ -1305,9 +1437,7 @@ bool dsv41_dspark_draft_enabled() {
 }
 
 bool dsv41_adaptive_draft_enabled() {
-    const char * e = std::getenv("GGML_AXERA_ADAPTIVE_DRAFT");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
+    return true;
 }
 
 std::array<int, 4> dsv41_parse_draft_k_table(const char * spec) {
@@ -1335,48 +1465,25 @@ std::array<int, 4> dsv41_parse_draft_k_table(const char * spec) {
 
 int dsv41_adaptive_draft_k(int active_seqs, int user_n_max) {
     const int base_max = std::clamp(user_n_max, 0, DSV41_DSPARK_BLOCK_SIZE);
-    if (!dsv41_adaptive_draft_enabled()) {
-        return base_max;
-    }
-    const std::array<int, 4> tbl = dsv41_parse_draft_k_table(std::getenv("GGML_AXERA_DRAFT_K_TABLE"));
+    constexpr std::array<int, 4> tbl = { 5, 5, 3, 3 };
     const int tier = (active_seqs <= 1) ? 0 : (active_seqs == 2 ? 1 : (active_seqs <= 4 ? 2 : 3));
     return std::min(base_max, tbl[(size_t) tier]);
 }
 
 bool dsv41_batched_attn_enabled() {
-    const char * e = std::getenv("GGML_AXERA_BATCHED_ATTN");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
+    return true;
 }
 
 bool dsv41_batched_mtp_enabled() {
-    const char * e = std::getenv("GGML_AXERA_BATCHED_MTP");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
+    return true;
 }
 
 bool dsv41_zero_replay_carry_enabled() {
-    const char * e = std::getenv("GGML_AXERA_ZERO_REPLAY_CARRY");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
+    return true;
 }
 
 bool dsv41_iso_zerocopy_enabled() {
-    const char * e = std::getenv("GGML_AXERA_ISO_ZEROCOPY");
-    if (!e || !e[0]) return true;
-    return std::atoi(e) != 0;
-}
-
-bool dsv41_profile_enabled() {
-    const char * e = std::getenv("GGML_AXERA_PROFILE");
-    if (!e || !e[0]) return false;
-    return std::atoi(e) != 0;
-}
-
-int dsv41_markov_topk_from_env() {
-    const char * e = std::getenv("GGML_AXERA_MARKOV_TOPK");
-    if (!e || !e[0]) return 1024;
-    return std::max(0, std::atoi(e));
+    return true;
 }
 
 namespace {
@@ -1487,6 +1594,9 @@ const void * dsv41_dspark_draft_c_api() {
 
 int dsv41_kv_pool_capacity(int context_len, int max_bucket, int ratio) {
     const int eff_ratio  = std::max(1, ratio);
+    if (context_len >= 65536 && (context_len & (context_len - 1)) == 0) {
+        return std::max(8, context_len / eff_ratio);
+    }
     const int compressed = std::max(1, (std::max(0, context_len) + std::max(0, max_bucket)) / eff_ratio);
     int       bits       = 0;
     int       v          = compressed - 1;
@@ -1507,8 +1617,9 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
     const int T         = std::max(1, bucket_rows);
     const int swa_trash = DSV41_MAX_SLOTS * DSV41_SWA_RING_SLOTS;  // 2048
     out.bucket_rows     = T;
+    const int solo_sl = (items.size() == 1) ? std::clamp(items[0].slot_id, 0, DSV41_MAX_SLOTS - 1) : 0;
     out.positions.assign((size_t) T, 0);
-    out.swa_base.assign((size_t) T, 0);
+    out.swa_base.assign((size_t) T, solo_sl * DSV41_SWA_RING_SLOTS);
     out.swa_write_dest.assign((size_t) T, swa_trash);
     out.valid_mask.assign((size_t) T, 0u);
 
@@ -1535,7 +1646,7 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
         rm.cap_per_seq  = cap;
         rm.trash_row    = trash;
         rm.n_pairs      = M;
-        rm.main_base.assign((size_t) T, 0);
+        rm.main_base.assign((size_t) T, solo_sl * cap);
         rm.valid_lengths.assign((size_t) T, 0);
         rm.block_counts.assign((size_t) T, 0);
         rm.pair_a_idx.assign((size_t) M, 0);
@@ -1549,7 +1660,7 @@ dsv41_batched_attn_meta dsv41_build_batched_attn_meta(const std::vector<dsv41_ba
             const int vl                 = std::min(cap, (out.positions[(size_t) r] + 1) / ratio);
             rm.main_base[(size_t) r]     = sl * cap;
             rm.valid_lengths[(size_t) r] = vl;
-            rm.block_counts[(size_t) r]  = std::min(2048, (vl + 7) / 8);
+            rm.block_counts[(size_t) r]  = std::min(std::max(1, cap / 8), (vl + 7) / 8);
         }
 
         if (ratio == 1) {

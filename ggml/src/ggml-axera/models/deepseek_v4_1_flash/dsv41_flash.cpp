@@ -5,6 +5,7 @@
 #include "../../core/multichip_sched.h"
 #include "../../ops/llm.h"
 #include "dsv41_engine.h"
+#include "dsv41_mp.h"
 #include "dsv41_plan.h"
 
 #include <algorithm>
@@ -37,6 +38,8 @@ struct dsv41_slot_seed_info {
     int                   base_pos       = 0;
     bool                  pending_commit = false;
     std::vector<uint16_t> staged_main_x;  // per-slot isolated snapshot (prevents C=8 multi-group clobber)
+    bool                  worker_staged      = false;
+    int                   accepted_to_commit = 0;
 };
 
 struct dsv41_flash_model final : model {
@@ -118,17 +121,49 @@ struct dsv41_flash_model final : model {
         sd.pending_commit = (n_rows > 0);
     }
 
+    void collect_worker_staged_commits(std::vector<dsv41_mp_commit_desc> & out, int only_slot = -1) {
+        const int lo = (only_slot >= 0) ? std::clamp(only_slot, 0, DSV41_MAX_SLOTS - 1) : 0;
+        const int hi = (only_slot >= 0) ? lo : (DSV41_MAX_SLOTS - 1);
+        for (int sl = lo; sl <= hi; ++sl) {
+            auto & sd = slot_seed[(size_t) sl];
+            if (sd.pending_commit && sd.worker_staged && sd.n_rows > 0) {
+                const int cnt = (sd.accepted_to_commit > 0)
+                    ? std::clamp(sd.accepted_to_commit, 1, sd.n_rows)
+                    : sd.n_rows;
+                out.push_back({ sl, cnt, sd.base_pos });
+                sd.pending_commit     = false;
+                sd.worker_staged      = false;
+                sd.accepted_to_commit = 0;
+            }
+        }
+    }
+
+    void flush_worker_staged_commits(int only_slot = -1) {
+        if (!engine.mp_active() || !engine.dspark_mtp_ready()) return;
+        std::vector<dsv41_mp_commit_desc> commits;
+        collect_worker_staged_commits(commits, only_slot);
+        if (!commits.empty()) {
+            engine.commit_and_propose_dspark_mp(commits, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
+    }
+
     void commit_slot_seed(int slot_id, int n_commit) {
         const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
         auto &    sd = slot_seed[(size_t) sl];
         if (!sd.pending_commit || sd.n_rows <= 0 || !engine.dspark_mtp_ready()) return;
         const int cnt = std::clamp(n_commit, 1, sd.n_rows);
+        if (sd.worker_staged && engine.mp_active()) {
+            sd.accepted_to_commit = cnt;
+            return;
+        }
         if (sd.staged_main_x.size() >= (size_t) cnt * (size_t) DSV41_HIDDEN) {
             engine.commit_dspark_main_x_host(sl, sd.staged_main_x.data(), cnt, sd.base_pos, sched.get());
         } else {
             engine.commit_dspark_main_x(sl, sd.src_bank, sd.row_start, cnt, sd.base_pos, sched.get());
         }
-        sd.pending_commit = false;
+        sd.pending_commit     = false;
+        sd.worker_staged      = false;
+        sd.accepted_to_commit = 0;
         sd.staged_main_x.clear();
     }
 
@@ -169,19 +204,41 @@ struct dsv41_flash_model final : model {
         const int lim = dsv41_adaptive_draft_k(/*active_seqs=*/1, (int) n_max);
         if (lim <= 0) return 0;
 
-        // Flush any pending per-slot staged main_x commit before drafting.
-        self->commit_slot_seed(sl, self->slot_seed[(size_t) sl].n_rows);
+        std::vector<dsv41_mp_commit_desc> mp_commits;
+        if (self->engine.mp_active()) {
+            self->collect_worker_staged_commits(mp_commits, sl);
+        }
+        if (self->slot_seed[(size_t) sl].pending_commit && !self->slot_seed[(size_t) sl].worker_staged) {
+            self->commit_slot_seed(sl, self->slot_seed[(size_t) sl].n_rows);
+        }
 
         // P0 N-Gram prompt-lookup fast-path (< 0.02 ms, 0 NPU MTP cost on exact >= 4-token suffix hits).
         if (self->enable_ngram) {
             const int take = try_ngram_lookup(prompt_tokens, n_prompt, anchor_token, lim, out_drafts);
-            if (take > 0) return take;
+            if (take > 0) {
+                if (!mp_commits.empty() && self->engine.dspark_mtp_ready()) {
+                    self->engine.commit_and_propose_dspark_mp(mp_commits, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                }
+                return take;
+            }
         }
 
-        // P1 DSpark 3-Layer MTP + AVX2 Markov (in-process 4-card NPU, ~11 ms for K=5 drafts).
+        // P1 DSpark 3-Layer MTP + AVX2 Markov (fused with pending worker-staged commit in 1 MP IPC!).
         if (dsv41_dspark_draft_enabled() && self->engine.dspark_mtp_ready()) {
+            if (self->engine.mp_active()) {
+                int32_t * out_ptr = out_drafts;
+                int32_t   got     = 0;
+                if (self->engine.commit_and_propose_dspark_mp(
+                        mp_commits, 1, &sl, &anchor_token, &anchor_pos, &lim, &out_ptr, &got)) {
+                    return got;
+                }
+                return 0;
+            }
             return self->engine.propose_dspark_draft(sl, self->ckpt_index, anchor_token, anchor_pos,
                                                      lim, *self->comm, *self->sched, out_drafts);
+        }
+        if (!mp_commits.empty() && self->engine.dspark_mtp_ready()) {
+            self->engine.commit_and_propose_dspark_mp(mp_commits, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
         }
         return 0;
     }
@@ -213,11 +270,16 @@ struct dsv41_flash_model final : model {
         std::vector<mtp_req> mtp_pending;
         mtp_pending.reserve((size_t) n_seqs);
 
+        std::vector<dsv41_mp_commit_desc> mp_commits;
+        if (self->engine.mp_active()) {
+            self->collect_worker_staged_commits(mp_commits);
+        }
         for (int32_t i = 0; i < n_seqs; ++i) {
             out_n_drafts[i] = 0;
             const int sl = std::clamp(seq_ids[i] % DSV41_MAX_SLOTS, 0, DSV41_MAX_SLOTS - 1);
-            // Flush any pending per-slot isolated main_x commit before drafting.
-            self->commit_slot_seed(sl, self->slot_seed[(size_t) sl].n_rows);
+            if (self->slot_seed[(size_t) sl].pending_commit && !self->slot_seed[(size_t) sl].worker_staged) {
+                self->commit_slot_seed(sl, self->slot_seed[(size_t) sl].n_rows);
+            }
 
             const int lim = dsv41_adaptive_draft_k((int) n_seqs, (int) n_max_per_seq[i]);
             if (lim <= 0 || !out_drafts[i]) {
@@ -236,11 +298,48 @@ struct dsv41_flash_model final : model {
         }
 
         if (mtp_pending.empty() || !dsv41_dspark_draft_enabled()) {
+            if (!mp_commits.empty() && self->engine.dspark_mtp_ready()) {
+                self->engine.commit_and_propose_dspark_mp(mp_commits, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            }
             return;
         }
 
         const bool use_bat4_mtp = dsv41_batched_mtp_enabled() && self->engine.dspark_mtp_batched_ready();
         const bool use_bat8_mtp = dsv41_batched_mtp_enabled() && self->engine.dspark_mtp_batched8_ready();
+        if (self->engine.mp_active() && self->engine.dspark_mtp_ready()) {
+            const size_t max_chunk = (use_bat8_mtp && mtp_pending.size() >= 5)
+                ? (size_t) DSV41_DSPARK_MTP_BATCH8_SEQS
+                : ((use_bat4_mtp || use_bat8_mtp) ? (size_t) DSV41_DSPARK_MTP_BATCH_SEQS : 1u);
+            size_t off = 0;
+            while (off < mtp_pending.size()) {
+                const int cnt = (int) std::min<size_t>(max_chunk, mtp_pending.size() - off);
+                std::array<int, DSV41_DSPARK_MTP_BATCH8_SEQS>       c_slots{};
+                std::array<int32_t, DSV41_DSPARK_MTP_BATCH8_SEQS>   c_anch{};
+                std::array<int32_t, DSV41_DSPARK_MTP_BATCH8_SEQS>   c_pos{};
+                std::array<int, DSV41_DSPARK_MTP_BATCH8_SEQS>       c_lims{};
+                std::array<int32_t *, DSV41_DSPARK_MTP_BATCH8_SEQS> c_outs{};
+                std::array<int32_t, DSV41_DSPARK_MTP_BATCH8_SEQS>   c_got{};
+                for (int k = 0; k < cnt; ++k) {
+                    const auto & r      = mtp_pending[off + (size_t) k];
+                    c_slots[(size_t) k] = r.slot_id;
+                    c_anch[(size_t) k]  = r.anchor;
+                    c_pos[(size_t) k]   = r.pos;
+                    c_lims[(size_t) k]  = r.lim;
+                    c_outs[(size_t) k]  = r.dst;
+                }
+                if (self->engine.commit_and_propose_dspark_mp(
+                        mp_commits, cnt, c_slots.data(), c_anch.data(), c_pos.data(), c_lims.data(),
+                        c_outs.data(), c_got.data())) {
+                    for (int k = 0; k < cnt; ++k) {
+                        out_n_drafts[mtp_pending[off + (size_t) k].out_idx] = c_got[(size_t) k];
+                    }
+                }
+                mp_commits.clear();
+                off += (size_t) cnt;
+            }
+            return;
+        }
+
         if ((use_bat8_mtp || use_bat4_mtp) && mtp_pending.size() >= 2) {
             const size_t max_chunk = (use_bat8_mtp && mtp_pending.size() >= 5)
                 ? (size_t) DSV41_DSPARK_MTP_BATCH8_SEQS
@@ -363,7 +462,17 @@ struct dsv41_flash_model final : model {
             }
         }
 
-        engine.init(cfg);
+        const std::string ckpt_dir_str = (ckpt && ckpt[0]) ? std::string(ckpt) : std::string();
+        const char * mc_be = std::getenv("GGML_AXERA_MC_BACKEND");
+        const bool   is_sim = (mc_be && std::strcmp(mc_be, "sim") == 0);
+        if (!is_sim && cfg.world > 1 && cfg.prefer_axcl) {
+            if (!engine.init_mp(cfg, aot_path, ckpt_dir_str)) {
+                std::fprintf(stderr, "[dsv41] WARN: 4-process MP worker init failed; falling back to 1-process mode\n");
+                engine.init(cfg);
+            }
+        } else {
+            engine.init(cfg);
+        }
         const int max_bucket = std::max(engine.max_loaded_bucket_rows(0),
                                         engine.max_batched_bucket_rows(/*need_tails=*/false, /*require_carry=*/false));
         engine.init_persistent_kv_pool(context_len, max_bucket, max_slots);
@@ -374,7 +483,7 @@ struct dsv41_flash_model final : model {
             for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
                 const int rows = DSV41_BUCKET_ROWS[bi];
                 if (rows <= max_bucket && engine.bucket_loaded(0, bi) &&
-                    engine.resolve_bucket_attn(0, rows, 0) != nullptr) {
+                    engine.has_bucket_attn(bi)) {
                     engine.build_bucket_exec_plan(bi, enable_dspark, 0);
                 }
             }
@@ -398,10 +507,11 @@ struct dsv41_flash_model final : model {
                                   engine.batched_attn_ready(2) || engine.batched_attn_ready(3);
         const bool any_bat_carry = engine.batched_attn_carry_ready(0) || engine.batched_attn_carry_ready(1) ||
                                    engine.batched_attn_carry_ready(2) || engine.batched_attn_carry_ready(3);
-        GGML_LOG_INFO("axera dsv41: world=%d backend=%s kernels/rank=%d comm=%s ar_mode=%s tribucket=%d ctx=%d max_slots=%d lm_mxfp8=%d dspark_mtp=%d batched_attn=%d zero_replay=%d batched_mtp=%d batched_mtp8=%d ngram=%d ced=%d dspark=%d async_overlap=%d\n",
-                      comm->world(), mc_backend_name(engine.runtime().kind()),
+        GGML_LOG_INFO("axera dsv41: world=%d backend=%s kernels/rank=%d comm=%s ar_mode=%s neulink_fused=%d tribucket=%d ctx=%d max_slots=%d lm_mxfp8=%d dspark_mtp=%d batched_attn=%d zero_replay=%d batched_mtp=%d batched_mtp8=%d ngram=%d ced=%d dspark=%d async_overlap=%d\n",
+                      comm->world(), engine.mp_active() ? "axcl-mp4" : mc_backend_name(engine.runtime().kind()),
                       engine.loaded_kernel_count(0), comm_mode_name(comm->mode()),
-                      ar_mode_name(comm->configured_ar_mode()), (int) engine.tribucket_active(0),
+                      ar_mode_name(comm->configured_ar_mode()), (int) engine.neulink_fused_active(),
+                      (int) engine.tribucket_active(0),
                       context_len, max_slots, (int) engine.using_mxfp8_lm_head(0),
                       (int) engine.dspark_mtp_ready(), (int) (dsv41_batched_attn_enabled() && (any_bat_attn || any_bat_carry)),
                       (int) (dsv41_zero_replay_carry_enabled() && dsv41_batched_attn_enabled() && any_bat_carry),
@@ -578,20 +688,22 @@ struct dsv41_flash_model final : model {
                 if (r >= 0 && r < n_tok) row_to_oi[(size_t) r] = oi;
             }
 
-            const bool any_bat_carry = dsv41_zero_replay_carry_enabled() && dsv41_batched_attn_enabled() &&
-                (engine.batched_attn_carry_ready(0) || engine.batched_attn_carry_ready(1) ||
-                 engine.batched_attn_carry_ready(2) || engine.batched_attn_carry_ready(3));
-            const bool any_bat_std = dsv41_batched_attn_enabled() &&
-                (engine.batched_attn_ready(0) || engine.batched_attn_ready(1) ||
-                 engine.batched_attn_ready(2) || engine.batched_attn_ready(3));
+            bool any_bat_carry_raw = false;
+            bool any_bat_std_raw   = false;
+            for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+                if (engine.batched_attn_carry_ready(bi)) any_bat_carry_raw = true;
+                if (engine.batched_attn_ready(bi)) any_bat_std_raw = true;
+            }
+            const bool any_bat_carry = dsv41_zero_replay_carry_enabled() && dsv41_batched_attn_enabled() && any_bat_carry_raw;
+            const bool any_bat_std   = dsv41_batched_attn_enabled() && any_bat_std_raw;
 
             if (spans.size() >= 2) {
                 // P0 ZERO-CORRUPTION MULTI-CONCURRENCY (C=2..8):
-                // 1) Any sequence with prompt tokens exceeding chunk cap runs non-final prefill chunks solo.
-                // 2) Remaining steps pack contiguously into ONE T=8/16/32/64 batched pass (with zero-replay carry_pool when ready!).
+                // 1) Any sequence with prompt tokens exceeding chunk cap runs non-final prefill chunks solo (up to T=128/256!).
+                // 2) Remaining multi-seq steps pack contiguously into ONE T=8/16/32/64 batched pass (strictly <=64 for attention_batched_opt!).
                 const bool use_zero_replay = any_bat_carry;
                 const bool use_bat_attn    = use_zero_replay || any_bat_std;
-                const int  max_grp_rows    = use_bat_attn ? engine.max_batched_bucket_rows(need_logits, use_zero_replay) : 32;
+                const int  max_grp_rows    = use_bat_attn ? std::min(64, engine.max_batched_bucket_rows(need_logits, use_zero_replay)) : 32;
                 const int  max_prefill_b   = use_zero_replay
                     ? std::min(engine.max_loaded_bucket_rows(0), engine.max_batched_bucket_rows(/*need_tails=*/false, true))
                     : std::min(need_logits ? engine.max_tail_bucket_rows(0) : engine.max_loaded_bucket_rows(0), 32);
@@ -602,13 +714,43 @@ struct dsv41_flash_model final : model {
                     std::vector<int> batch_rows;  // exact ubatch row indices for st.valid_tokens
                     int              orig_start_pos = 0;
                 };
-                std::vector<pending_step> ready_steps;
+                std::vector<pending_step>              ready_steps;
+                std::vector<std::vector<pending_step>> prefill_waves;
                 ready_steps.reserve(spans.size());
 
+                // Multi-slot wave packing for concurrent mid-length prompts (33..128 tok):
+                // splitting into 32-tok non-final chunks + >=4-tok final remainder packs 2x32=64 per T=64 pass
+                // instead of running 8 solo T=64 passes (~45% faster C=8 TTFT).
+                bool pack_mid_prefill = false;
+                if (use_zero_replay && use_bat_attn && max_grp_rows >= 64) {
+                    int mid_cnt = 0;
+                    for (const auto & sp : spans) {
+                        const int n_sp = (int) sp.rows.size();
+                        if (n_sp > 32 && n_sp <= 128) ++mid_cnt;
+                    }
+                    pack_mid_prefill = (mid_cnt >= 2);
+                }
+
                 for (const auto & sp : spans) {
-                    const int  n_sp    = (int) sp.rows.size();
-                    const auto tb_plan = dsv41_plan_tribucket_steps(sp.start_pos, n_sp, context_len,
-                                                                    std::min(max_prefill_b, max_grp_rows), use_zero_replay);
+                    const int  n_sp       = (int) sp.rows.size();
+                    const bool wave_split = pack_mid_prefill && n_sp > 32 && n_sp <= 128;
+                    const int  sp_prefill = wave_split ? 32 : max_prefill_b;
+                    const int  sp_final   = wave_split ? 32 : max_grp_rows;
+                    dsv41_tribucket_plan tb_plan = dsv41_plan_tribucket_steps(sp.start_pos, n_sp, context_len,
+                                                                              sp_prefill, use_zero_replay, sp_final);
+                    // Ensure final wave retains >= DSV41_DSPARK_WIN_SIZE tokens so non-final waves can safely skip tails.
+                    if (wave_split && tb_plan.ok && tb_plan.steps.size() >= 2 &&
+                        tb_plan.steps.back().valid_tokens < DSV41_DSPARK_WIN_SIZE) {
+                        const int need = DSV41_DSPARK_WIN_SIZE - tb_plan.steps.back().valid_tokens;
+                        auto &    prev = tb_plan.steps[tb_plan.steps.size() - 2];
+                        auto &    last = tb_plan.steps.back();
+                        if (prev.valid_tokens > need + 2) {
+                            const int shift = (need + 1) & ~1;  // keep even boundary
+                            prev.valid_tokens -= shift;
+                            last.start_pos    -= shift;
+                            last.valid_tokens += shift;
+                        }
+                    }
                     if (!tb_plan.ok) {
                         std::fprintf(stderr, "[dsv41] ERROR: multiseq tri-bucket plan failed slot=%d pos=%d n=%d\n",
                                      sp.slot_id, sp.start_pos, n_sp);
@@ -624,6 +766,12 @@ struct dsv41_flash_model final : model {
                             chunk_rows.push_back(sp.rows[(size_t) (consumed + k)]);
                         }
                         if (si + 1 < tb_plan.steps.size()) {
+                            if (wave_split && st.replay_tokens == 0 && st.valid_tokens <= 32) {
+                                if (prefill_waves.size() <= si) prefill_waves.resize(si + 1);
+                                prefill_waves[si].push_back({ sp.slot_id, st, std::move(chunk_rows), sp.start_pos + consumed });
+                                consumed += st.valid_tokens;
+                                continue;
+                            }
                             // Non-final prefill chunk: execute solo on this slot (zero-replay carry_pool when ready!).
                             const bool in_dspark_win = engine.dspark_mtp_ready() &&
                                 (st.start_pos + st.replay_tokens + st.valid_tokens > sp.start_pos + n_sp - DSV41_DSPARK_WIN_SIZE);
@@ -698,6 +846,52 @@ struct dsv41_flash_model final : model {
                     slot_tx[(size_t) sp.slot_id].carry_pending = tb_plan.end_carry_pending;
                 }
 
+                // Execute batched non-final prefill waves first (2x32=64 per T=64 pass, tails=0).
+                for (const auto & wave : prefill_waves) {
+                    size_t wi = 0;
+                    while (wi < wave.size()) {
+                        std::vector<dsv41_batched_seq_item> w_items;
+                        std::vector<size_t>                 w_idx;
+                        int                                 w_span = 0;
+                        while (wi < wave.size()) {
+                            const auto & ps  = wave[wi];
+                            const int    act = ps.st.valid_tokens;
+                            if (!w_items.empty() && (w_span + act > max_grp_rows || (int) w_items.size() >= DSV41_MAX_SLOTS)) break;
+                            w_items.push_back({ ps.slot_id, ps.st.start_pos, act, w_span });
+                            w_idx.push_back(wi);
+                            w_span += act;
+                            ++wi;
+                        }
+                        int w_bi   = (w_span <= 8) ? 0 : (w_span <= 16 ? 1 : (w_span <= 32 ? 2 : 3));
+                        int w_rows = DSV41_BUCKET_ROWS[w_bi];
+                        if (staged_emb) {
+                            step_emb_scratch.assign((size_t) w_rows * DSV41_HIDDEN, 0);
+                            for (size_t ii = 0; ii < w_items.size(); ++ii) {
+                                const auto & ps   = wave[w_idx[ii]];
+                                const int    dst0 = w_items[ii].dst_row_off;
+                                for (size_t k = 0; k < ps.batch_rows.size(); ++k) {
+                                    const int br   = ps.batch_rows[k];
+                                    const int dstR = dst0 + (int) k;
+                                    if (br < stage_rows && dstR < w_rows) {
+                                        std::memcpy(step_emb_scratch.data() + (size_t) dstR * DSV41_HIDDEN,
+                                                    host_emb_scratch.data() + (size_t) br * DSV41_HIDDEN,
+                                                    (size_t) DSV41_HIDDEN * sizeof(uint16_t));
+                                    }
+                                }
+                            }
+                            engine.upload_input_bf16_slot(DSV41_SHARED_BANK, step_emb_scratch.data(), w_rows, sched.get());
+                        }
+                        if (!engine.prepare_batched_step_state(w_items, w_rows, context_len, sched.get(), true) ||
+                            !engine.run_batched_40l_all_ranks(w_items, w_bi, *comm, *sched,
+                                                              in_graph_comm, !prefill_skip_tail, true)) {
+                            std::fprintf(stderr, "[dsv41] ERROR: wave batched prefill failed (n_seq=%zu, T=%d)\n",
+                                         w_items.size(), w_rows);
+                            std::fflush(stderr);
+                            return GGML_STATUS_FAILED;
+                        }
+                    }
+                }
+
                 // Batch ready_steps into groups:
                 // - When attention_batched_opt(_carry) is enabled & ready, pack ALL active sequences (up to 8) contiguously
                 //   into ONE single T=8/16/32/64 pass whenever sum(active_rows) <= max_grp_rows!
@@ -748,7 +942,11 @@ struct dsv41_flash_model final : model {
                         }
                     }
 
+                    bool                          did_mega = false;
+                    std::vector<vocab_shard_top1> mega_top1;
+                    bool                          mega_staged_seed = false;
                     if (use_bat_attn && bat_ok(moe_bi)) {
+                        flush_worker_staged_commits();
                         if (staged_emb) {
                             step_emb_scratch.assign((size_t) moe_rows * DSV41_HIDDEN, 0);
                             for (size_t ii = 0; ii < b_items.size(); ++ii) {
@@ -768,20 +966,52 @@ struct dsv41_flash_model final : model {
                                     }
                                 }
                             }
-                            engine.upload_input_bf16_slot(DSV41_SHARED_BANK, step_emb_scratch.data(), moe_rows, sched.get());
                         }
-                        if (!engine.prepare_batched_step_state(b_items, moe_rows, context_len, sched.get(), use_zero_replay)) {
-                            std::fprintf(stderr, "[dsv41] ERROR: prepare_batched_step_state failed (n_seq=%zu, T=%d, carry=%d)\n",
-                                         b_items.size(), moe_rows, use_zero_replay ? 1 : 0);
-                            std::fflush(stderr);
-                            return GGML_STATUS_FAILED;
-                        }
-                        if (!engine.run_batched_40l_all_ranks(b_items, moe_bi, *comm, *sched,
-                                                              in_graph_comm, group_need_tails, use_zero_replay)) {
-                            std::fprintf(stderr, "[dsv41] ERROR: run_batched_40l_all_ranks failed (n_seq=%zu, T=%d, carry=%d)\n",
-                                         b_items.size(), moe_rows, use_zero_replay ? 1 : 0);
-                            std::fflush(stderr);
-                            return GGML_STATUS_FAILED;
+                        if (engine.mp_active()) {
+                            std::vector<dsv41_mp_seed_stage_desc> s_descs;
+                            if (group_need_tails && engine.dspark_mtp_ready()) {
+                                bool all_fit = true;
+                                for (size_t ii = 0; ii < items.size(); ++ii) {
+                                    const auto & ps = ready_steps[group_idx[ii]];
+                                    if ((int) ps.batch_rows.size() > DSV41_DSPARK_MTP_ROWS) { all_fit = false; break; }
+                                }
+                                if (all_fit) {
+                                    s_descs.reserve(items.size());
+                                    for (size_t ii = 0; ii < items.size(); ++ii) {
+                                        const auto & ps = ready_steps[group_idx[ii]];
+                                        s_descs.push_back({ ps.slot_id, items[ii].dst_row_off + ps.st.replay_tokens, (int) ps.batch_rows.size() });
+                                    }
+                                    mega_staged_seed = true;
+                                }
+                            }
+                            if (!engine.run_batched_mega_mp(DSV41_SHARED_BANK,
+                                                            staged_emb ? step_emb_scratch.data() : nullptr,
+                                                            moe_rows, b_items, moe_bi, context_len,
+                                                            in_graph_comm, group_need_tails, use_zero_replay,
+                                                            need_logits && group_need_tails, s_descs, mega_top1)) {
+                                std::fprintf(stderr, "[dsv41] ERROR: run_batched_mega_mp failed (n_seq=%zu, T=%d, carry=%d)\n",
+                                             b_items.size(), moe_rows, use_zero_replay ? 1 : 0);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
+                            did_mega = true;
+                        } else {
+                            if (staged_emb) {
+                                engine.upload_input_bf16_slot(DSV41_SHARED_BANK, step_emb_scratch.data(), moe_rows, sched.get());
+                            }
+                            if (!engine.prepare_batched_step_state(b_items, moe_rows, context_len, sched.get(), use_zero_replay)) {
+                                std::fprintf(stderr, "[dsv41] ERROR: prepare_batched_step_state failed (n_seq=%zu, T=%d, carry=%d)\n",
+                                             b_items.size(), moe_rows, use_zero_replay ? 1 : 0);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
+                            if (!engine.run_batched_40l_all_ranks(b_items, moe_bi, *comm, *sched,
+                                                                  in_graph_comm, group_need_tails, use_zero_replay)) {
+                                std::fprintf(stderr, "[dsv41] ERROR: run_batched_40l_all_ranks failed (n_seq=%zu, T=%d, carry=%d)\n",
+                                             b_items.size(), moe_rows, use_zero_replay ? 1 : 0);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
                         }
                     } else {
                         for (size_t ii = 0; ii < items.size(); ++ii) {
@@ -815,16 +1045,20 @@ struct dsv41_flash_model final : model {
                         }
                     }
 
-                    // Snapshot DSpark main_x ONCE for this group into per-slot private buffers (100% immune to C=8 multi-group overwrite!).
+                    // Snapshot DSpark main_x ONCE for this group (already staged in SHM if did_mega && mega_staged_seed!).
                     bool have_seed_snap = false;
-                    if (group_need_tails && engine.dspark_mtp_ready()) {
+                    if (!mega_staged_seed && group_need_tails && engine.dspark_mtp_ready()) {
                         have_seed_snap = engine.snapshot_dspark_main_x(DSV41_SHARED_BANK, moe_rows, group_seed_snap);
                     }
 
-                    // Bulk read back global Top-1 for all rows in ONE D2H per rank!
+                    // Bulk read back global Top-1 for all rows (already fetched inside RUN_BATCHED_MEGA if did_mega!).
                     if (need_logits && group_need_tails) {
                         std::vector<vocab_shard_top1> all_top1;
-                        engine.read_lm_head_top1_all_rows(DSV41_SHARED_BANK, moe_rows, *sched, all_top1);
+                        if (did_mega) {
+                            all_top1 = std::move(mega_top1);
+                        } else {
+                            engine.read_lm_head_top1_all_rows(DSV41_SHARED_BANK, moe_rows, *sched, all_top1);
+                        }
                         for (size_t ii = 0; ii < items.size(); ++ii) {
                             const auto & ps = ready_steps[group_idx[ii]];
                             for (size_t k = 0; k < ps.batch_rows.size(); ++k) {
@@ -836,7 +1070,17 @@ struct dsv41_flash_model final : model {
                                 pub_vals_scratch[(size_t) oi] = all_top1[(size_t) row_in_moe].val;
                             }
                             if (engine.dspark_mtp_ready()) {
-                                if (have_seed_snap) {
+                                if (mega_staged_seed) {
+                                    auto & sd = slot_seed[(size_t) std::clamp(ps.slot_id, 0, DSV41_MAX_SLOTS - 1)];
+                                    sd.src_bank           = DSV41_SHARED_BANK;
+                                    sd.row_start          = items[ii].dst_row_off + ps.st.replay_tokens;
+                                    sd.n_rows             = (int) ps.batch_rows.size();
+                                    sd.base_pos           = ps.orig_start_pos;
+                                    sd.pending_commit     = (sd.n_rows > 0);
+                                    sd.worker_staged      = (sd.n_rows > 0);
+                                    sd.accepted_to_commit = 0;
+                                    sd.staged_main_x.clear();
+                                } else if (have_seed_snap) {
                                     stage_slot_seed(ps.slot_id, DSV41_SHARED_BANK, group_seed_snap,
                                                     items[ii].dst_row_off + ps.st.replay_tokens,
                                                     (int) ps.batch_rows.size(), ps.orig_start_pos);
@@ -848,6 +1092,8 @@ struct dsv41_flash_model final : model {
                                         ps.orig_start_pos,
                                         true,
                                         {},
+                                        false,
+                                        0,
                                     };
                                 }
                             }
@@ -868,19 +1114,50 @@ struct dsv41_flash_model final : model {
                 const int  start_pos       = !spans.empty() ? spans[0].start_pos : (int) std::max<int64_t>(0, stx.committed_pos);
                 const bool use_c1_carry    = any_bat_carry;
                 int        step_max_b      = use_c1_carry
-                    ? std::min(engine.max_loaded_bucket_rows(0), engine.max_batched_bucket_rows(need_logits, true))
-                    : (need_logits ? engine.max_tail_bucket_rows(0) : engine.max_loaded_bucket_rows(0));
-                if (!use_c1_carry && step_max_b > 32 && engine.resolve_bucket_attn(0, step_max_b, 0) == nullptr) {
+                    ? std::min(engine.max_loaded_bucket_rows(0), engine.max_batched_bucket_rows(/*need_tails=*/false, true))
+                    : engine.max_loaded_bucket_rows(0);
+                if (!use_c1_carry && step_max_b > 32 && !engine.has_bucket_attn(dsv41_bucket_index(step_max_b))) {
                     step_max_b = 32;
                 }
-                const auto tb_plan         = dsv41_plan_tribucket_steps(start_pos, n_tok, context_len, step_max_b, use_c1_carry);
+                const int  final_max_b     = need_logits
+                    ? (use_c1_carry ? std::min(64, engine.max_batched_bucket_rows(/*need_tails=*/true, true))
+                                    : engine.max_tail_bucket_rows(0))
+                    : 0;
+                int macro_consumed = 0;
+                if (staged_emb && use_c1_carry && engine.macro_prefill_2048_ready()) {
+                    const int reserve_tail = need_logits ? 1 : 0;
+                    while ((n_tok - macro_consumed) >= 2048 + reserve_tail && ((start_pos + macro_consumed) & 1) == 0) {
+                        const uint16_t * emb_ptr = host_emb_scratch.data() + (size_t) macro_consumed * DSV41_HIDDEN;
+                        if (!engine.run_macro_prefill_2048_all_ranks_slot(primary_slot, start_pos + macro_consumed,
+                                                                          emb_ptr, context_len, *comm, *sched, in_graph_comm)) {
+                            std::fprintf(stderr, "[dsv41] ERROR: macro_prefill_2048 failed slot=%d pos=%d\n",
+                                         primary_slot, start_pos + macro_consumed);
+                            std::fflush(stderr);
+                            return GGML_STATUS_FAILED;
+                        }
+                        macro_consumed += 2048;
+                    }
+                }
+                if (macro_consumed >= n_tok) {
+                    stx.committed_pos = start_pos + macro_consumed;
+                    stx.carry_pending = false;
+                    tx.committed_pos  = stx.committed_pos;
+                    tx.carry_pending  = stx.carry_pending;
+                    slot_carry_bf16[(size_t) primary_slot].clear();
+                    executed_rows  = 2048;
+                    executed_bank  = DSV41_SHARED_BANK;
+                    last_ran_tails = false;
+                } else {
+                const int  rem_start_pos   = start_pos + macro_consumed;
+                const int  rem_n_tok       = n_tok - macro_consumed;
+                const auto tb_plan         = dsv41_plan_tribucket_steps(rem_start_pos, rem_n_tok, context_len, step_max_b, use_c1_carry, final_max_b);
                 if (!tb_plan.ok) {
                     std::fprintf(stderr, "[dsv41] ERROR: tri-bucket step out of bounds (slot=%d, pos=%d, n_tok=%d, ctx=%d, max_b=%d)\n",
                                  primary_slot, start_pos, n_tok, context_len, step_max_b);
                     std::fflush(stderr);
                     return GGML_STATUS_FAILED;
                 }
-                int consumed = 0;
+                int consumed = macro_consumed;
                 for (const auto & st : tb_plan.steps) {
                     const bool step_use_carry = use_c1_carry && engine.batched_attn_carry_ready(st.bucket_idx);
                     const int  exec_bank      = step_use_carry ? DSV41_SHARED_BANK : primary_slot;
@@ -896,7 +1173,6 @@ struct dsv41_flash_model final : model {
                                         host_emb_scratch.data() + (size_t) consumed * DSV41_HIDDEN,
                                         (size_t) copy_rows * DSV41_HIDDEN * sizeof(uint16_t));
                         }
-                        engine.upload_input_bf16_slot(exec_bank, step_emb_scratch.data(), st.bucket_rows, sched.get());
                     }
                     bool chunk_has_out = false;
                     if (need_logits) {
@@ -907,41 +1183,78 @@ struct dsv41_flash_model final : model {
                             }
                         }
                     }
-                    const bool in_dspark_win = engine.dspark_mtp_ready() &&
+                    const bool in_dspark_win = engine.dspark_mtp_ready() && st.bucket_rows <= 64 &&
                         (st.start_pos + st.replay_tokens + st.valid_tokens > start_pos + n_tok - DSV41_DSPARK_WIN_SIZE);
                     const bool run_tails = (need_logits && (st.is_final_chunk || chunk_has_out)) || in_dspark_win || !prefill_skip_tail;
 
-                    if (step_use_carry) {
+                    bool                          solo_did_mega    = false;
+                    bool                          solo_mega_staged = false;
+                    std::vector<vocab_shard_top1> solo_mega_top1;
+                    flush_worker_staged_commits(primary_slot);
+
+                    if (step_use_carry && engine.mp_active()) {
                         const std::vector<dsv41_batched_seq_item> solo_it = {
                             { primary_slot, st.start_pos, st.valid_tokens, 0 }
                         };
-                        if (!engine.prepare_batched_step_state(solo_it, st.bucket_rows, context_len, sched.get(), true) ||
-                            !engine.run_batched_40l_all_ranks(solo_it, st.bucket_idx, *comm, *sched, in_graph_comm, run_tails, true)) {
+                        std::vector<dsv41_mp_seed_stage_desc> s_descs;
+                        if (in_dspark_win && run_tails && st.is_final_chunk &&
+                            n_tok <= DSV41_DSPARK_BLOCK_SIZE + 1 && st.valid_tokens <= DSV41_DSPARK_MTP_ROWS) {
+                            s_descs.push_back({ primary_slot, st.replay_tokens, st.valid_tokens });
+                            solo_mega_staged = true;
+                        }
+                        if (!engine.run_batched_mega_mp(exec_bank,
+                                                        staged_emb ? step_emb_scratch.data() : nullptr,
+                                                        st.bucket_rows, solo_it, st.bucket_idx, context_len,
+                                                        in_graph_comm, run_tails, true,
+                                                        need_logits && chunk_has_out && run_tails,
+                                                        s_descs, solo_mega_top1)) {
                             std::fprintf(stderr,
-                                         "[dsv41] ERROR: zero-replay C=1 batched40l failed (slot=%d, pos=%d, T=%d, bi=%d, tails=%d)\n",
+                                         "[dsv41] ERROR: zero-replay C=1 run_batched_mega_mp failed (slot=%d, pos=%d, T=%d, bi=%d, tails=%d)\n",
                                          primary_slot, st.start_pos, st.bucket_rows, st.bucket_idx, run_tails ? 1 : 0);
                             std::fflush(stderr);
                             return GGML_STATUS_FAILED;
                         }
+                        solo_did_mega = true;
                     } else {
-                        if (!engine.prepare_step_state_slot(primary_slot, st.start_pos, st.bucket_rows,
-                                                            st.replay_tokens + st.valid_tokens, context_len, sched.get())) {
-                            std::fprintf(stderr, "[dsv41] ERROR: prepare_step_state_slot failed (slot=%d, pos=%d, T=%d)\n",
-                                         primary_slot, st.start_pos, st.bucket_rows);
-                            std::fflush(stderr);
-                            return GGML_STATUS_FAILED;
+                        if (staged_emb) {
+                            engine.upload_input_bf16_slot(exec_bank, step_emb_scratch.data(), st.bucket_rows, sched.get());
                         }
-                        if (!engine.run_bucket_40l_all_ranks_slot(primary_slot, st.bucket_idx, *comm, *sched, in_graph_comm, run_tails)) {
-                            std::fprintf(stderr,
-                                         "[dsv41] ERROR: run_bucket_40l_all_ranks_slot failed (slot=%d, pos=%d, T=%d, bi=%d, tails=%d)\n",
-                                         primary_slot, st.start_pos, st.bucket_rows, st.bucket_idx, run_tails ? 1 : 0);
-                            std::fflush(stderr);
-                            return GGML_STATUS_FAILED;
+                        if (step_use_carry) {
+                            const std::vector<dsv41_batched_seq_item> solo_it = {
+                                { primary_slot, st.start_pos, st.valid_tokens, 0 }
+                            };
+                            if (!engine.prepare_batched_step_state(solo_it, st.bucket_rows, context_len, sched.get(), true) ||
+                                !engine.run_batched_40l_all_ranks(solo_it, st.bucket_idx, *comm, *sched, in_graph_comm, run_tails, true)) {
+                                std::fprintf(stderr,
+                                             "[dsv41] ERROR: zero-replay C=1 batched40l failed (slot=%d, pos=%d, T=%d, bi=%d, tails=%d)\n",
+                                             primary_slot, st.start_pos, st.bucket_rows, st.bucket_idx, run_tails ? 1 : 0);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
+                        } else {
+                            if (!engine.prepare_step_state_slot(primary_slot, st.start_pos, st.bucket_rows,
+                                                                st.replay_tokens + st.valid_tokens, context_len, sched.get())) {
+                                std::fprintf(stderr, "[dsv41] ERROR: prepare_step_state_slot failed (slot=%d, pos=%d, T=%d)\n",
+                                             primary_slot, st.start_pos, st.bucket_rows);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
+                            if (!engine.run_bucket_40l_all_ranks_slot(primary_slot, st.bucket_idx, *comm, *sched, in_graph_comm, run_tails)) {
+                                std::fprintf(stderr,
+                                             "[dsv41] ERROR: run_bucket_40l_all_ranks_slot failed (slot=%d, pos=%d, T=%d, bi=%d, tails=%d)\n",
+                                             primary_slot, st.start_pos, st.bucket_rows, st.bucket_idx, run_tails ? 1 : 0);
+                                std::fflush(stderr);
+                                return GGML_STATUS_FAILED;
+                            }
                         }
                     }
                     if (need_logits && chunk_has_out && run_tails) {
                         std::vector<vocab_shard_top1> all_top1;
-                        engine.read_lm_head_top1_all_rows(exec_bank, st.bucket_rows, *sched, all_top1);
+                        if (solo_did_mega) {
+                            all_top1 = std::move(solo_mega_top1);
+                        } else {
+                            engine.read_lm_head_top1_all_rows(exec_bank, st.bucket_rows, *sched, all_top1);
+                        }
                         for (int oi = 0; oi < n_pub; ++oi) {
                             const int orow = out_rows_scratch[(size_t) oi];
                             if (orow >= consumed && orow < consumed + st.valid_tokens) {
@@ -958,6 +1271,17 @@ struct dsv41_flash_model final : model {
                             engine.commit_dspark_main_x(primary_slot, exec_bank, st.replay_tokens, st.valid_tokens,
                                                         st.start_pos + st.replay_tokens, sched.get());
                             slot_seed[(size_t) primary_slot].pending_commit = false;
+                            slot_seed[(size_t) primary_slot].worker_staged  = false;
+                        } else if (solo_mega_staged) {
+                            auto & sd = slot_seed[(size_t) std::clamp(primary_slot, 0, DSV41_MAX_SLOTS - 1)];
+                            sd.src_bank           = exec_bank;
+                            sd.row_start          = st.replay_tokens;
+                            sd.n_rows             = st.valid_tokens;
+                            sd.base_pos           = st.start_pos + st.replay_tokens;
+                            sd.pending_commit     = (st.valid_tokens > 0);
+                            sd.worker_staged      = (st.valid_tokens > 0);
+                            sd.accepted_to_commit = 0;
+                            sd.staged_main_x.clear();
                         } else {
                             // Decode / verify chunk: snapshot main_x into per-slot isolated buffer until on_accept()!
                             if (engine.snapshot_dspark_main_x(exec_bank, st.bucket_rows, group_seed_snap)) {
@@ -971,6 +1295,8 @@ struct dsv41_flash_model final : model {
                                     st.start_pos + st.replay_tokens,
                                     true,
                                     {},
+                                    false,
+                                    0,
                                 };
                             }
                         }
@@ -994,6 +1320,7 @@ struct dsv41_flash_model final : model {
                 stx.carry_pending = tb_plan.end_carry_pending;
                 tx.committed_pos  = stx.committed_pos;
                 tx.carry_pending  = stx.carry_pending;
+                }
             }
         } else {
             std::vector<dsv41_req_desc> batch_reqs;
@@ -1014,8 +1341,7 @@ struct dsv41_flash_model final : model {
 
             if (batch_reqs.size() >= 2 && comm->world() > 1) {
                 const bool   run_draft = enable_dspark && (batch_reqs[0].n_tokens >= 2);
-                const char * pp_env    = std::getenv("LLAMA_DSV41_PINGPONG");
-                const bool   use_pp    = (!pp_env || std::atoi(pp_env) != 0) && (batch_reqs.size() >= 4) && ((batch_reqs.size() & 1u) == 0);
+                const bool   use_pp    = (batch_reqs.size() >= 4) && ((batch_reqs.size() & 1u) == 0);
                 if (use_pp) {
                     const int      mb_tok = std::max(1, n_tok / 2);
                     dsv41_step_ops ops    = engine.make_replicated_decode_ops(mb_tok, in_graph_comm);
@@ -1039,8 +1365,7 @@ struct dsv41_flash_model final : model {
                 tx.carry_pending  = ((tx.committed_pos & 1) != 0);
             } else {
                 const bool     run_draft = enable_dspark && tx.dspark_active && (n_tok == 4 || n_tok == 5);
-                const char *   rep_env   = std::getenv("LLAMA_DSV41_REPLICATED_ATTN");
-                const bool     use_rep   = (!rep_env || std::atoi(rep_env) != 0) && (n_tok <= 16);
+                const bool     use_rep   = (n_tok <= 16);
                 dsv41_step_ops ops       = use_rep
                     ? engine.make_replicated_decode_ops(n_tok, in_graph_comm)
                     : engine.make_step_ops(/*is_prefill=*/false, n_tok, in_graph_comm);
@@ -1054,7 +1379,7 @@ struct dsv41_flash_model final : model {
 
         // Intermediate chunked prefill batch (no logits requested): skip LM-Head & D2H readback completely!
         if (!need_logits && prefill_skip_tail) {
-            engine.runtime().sync_all();
+            if (!engine.mp_active()) engine.runtime().sync_all();
             return GGML_STATUS_SUCCESS;
         }
 
@@ -1071,17 +1396,6 @@ struct dsv41_flash_model final : model {
                 pub_ids_scratch[(size_t) oi]  = best.id;
                 pub_vals_scratch[(size_t) oi] = best.val;
             }
-        }
-
-        static const bool trace_step = (std::getenv("GGML_AXERA_DSV41_TRACE") && std::atoi(std::getenv("GGML_AXERA_DSV41_TRACE")) != 0);
-        if (trace_step) {
-            const int32_t t0 = (tids && n_tok > 0) ? tids[0] : -1;
-            const int32_t tl = (tids && n_tok > 0) ? tids[n_tok - 1] : -1;
-            const int32_t p0 = !pub_ids_scratch.empty() ? pub_ids_scratch.back() : -1;
-            const float   v0 = !pub_vals_scratch.empty() ? pub_vals_scratch.back() : 0.0f;
-            std::fprintf(stderr, "[dsv41] TRACE n_tok=%d emb_ckpt=%d tok=[%d..%d] T=%d bank=%d out_rows=%d top1=(id=%d, val=%.4f)\n",
-                         n_tok, used_ckpt_emb ? 1 : 0, t0, tl, executed_rows, executed_bank, n_pub, p0, v0);
-            std::fflush(stderr);
         }
 
         if (logits && logits->data && logits->type == GGML_TYPE_F32) {
@@ -1104,7 +1418,7 @@ struct dsv41_flash_model final : model {
             }
         }
 
-        engine.runtime().sync_all();
+        if (!engine.mp_active()) engine.runtime().sync_all();
         return GGML_STATUS_SUCCESS;
     }
 

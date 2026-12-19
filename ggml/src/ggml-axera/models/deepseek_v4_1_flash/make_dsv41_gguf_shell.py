@@ -195,7 +195,7 @@ def build_shell_gguf(ckpt_dir: Path, out_path: Path, context_override: int | Non
         _pack_kv_uint32("deepseek4.vocab_size", vocab_size),
         # Tokenizer metadata
         _pack_kv_string("tokenizer.ggml.model", "gpt2"),
-        _pack_kv_string("tokenizer.ggml.pre", "deepseek-llm"),
+        _pack_kv_string("tokenizer.ggml.pre", "deepseek-v3"),
         _pack_kv_array_string("tokenizer.ggml.tokens", tokens),
         _pack_kv_array_int32("tokenizer.ggml.token_type", token_types),
         _pack_kv_uint32("tokenizer.ggml.bos_token_id", bos_id),
@@ -206,8 +206,17 @@ def build_shell_gguf(ckpt_dir: Path, out_path: Path, context_override: int | Non
     ]
     if merges:
         kvs.append(_pack_kv_array_string("tokenizer.ggml.merges", merges))
-    if chat_template:
-        kvs.append(_pack_kv_string("tokenizer.chat_template", chat_template))
+    if not chat_template:
+        chat_template = (
+            "{{- bos_token -}}"
+            "{%- for m in messages -%}"
+            "{%- if m['role'] == 'system' -%}{{ m['content'] }}"
+            "{%- elif m['role'] == 'user' -%}<｜User｜>{{ m['content'] }}<｜Assistant｜></think>"
+            "{%- elif m['role'] == 'assistant' -%}{{ m['content'] }}<｜end▁of▁sentence｜>"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+        )
+    kvs.append(_pack_kv_string("tokenizer.chat_template", chat_template))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     header = struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, 0, len(kvs))

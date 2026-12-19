@@ -39,6 +39,7 @@ ggml_add_backend_library(ggml-axera
                          models/minicpm5_moe/minicpm5_moe.cpp
                          models/deepseek_v4_1_flash/dsv41_plan.cpp
                          models/deepseek_v4_1_flash/dsv41_engine.cpp
+                         models/deepseek_v4_1_flash/dsv41_mp.cpp
                          models/deepseek_v4_1_flash/dsv41_flash.cpp
                          models/qwen35_fused/qwen35_fused.cpp
                          models/qwen35_whole/qwen35_whole.cpp

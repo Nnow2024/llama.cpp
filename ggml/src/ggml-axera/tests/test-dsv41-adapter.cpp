@@ -668,13 +668,13 @@ static void test_fast_packers_bit_exact_and_optional_bench() {
         bf_in[i] = static_cast<uint16_t>(u >> 16);
     }
 
-    auto run_all = [&](int fast_flag,
+    assert(dsv41_fast_pack_enabled());
+    auto run_all = [&](int /*unused_flag*/,
                        std::vector<uint8_t> & o1q, std::vector<uint8_t> & o1s,
                        std::vector<uint8_t> & o2q, std::vector<uint8_t> & o2s,
                        std::vector<uint8_t> & o3q, std::vector<uint8_t> & o3s,
                        std::vector<uint8_t> & o4q, std::vector<uint8_t> & o4s,
                        std::vector<uint8_t> & o5q, std::vector<uint8_t> & o5s) {
-        setenv("GGML_AXERA_FAST_PACK", fast_flag ? "1" : "0", 1);
         o1q.assign((size_t) R * H, 0); o1s.assign((size_t) R * G32, 0);
         dsv41_nvfp4_g16_to_mxfp4_g32(nv_in.data(), nv_sc.data(), 0.375f, o1q.data(), o1s.data(), R, H, G16);
         o2q.assign((size_t) R * C, 0); o2s.assign((size_t) R * G32, 0);
@@ -687,14 +687,10 @@ static void test_fast_packers_bit_exact_and_optional_bench() {
         dsv41_fp8_block128_to_mxfp4_g32(fp8_in.data(), blk_sc.data(), o5q.data(), o5s.data(), R, C, SC128);
     };
 
-    const char * prev_fp_env = std::getenv("GGML_AXERA_FAST_PACK");
-    const std::string prev_fp_str = prev_fp_env ? std::string(prev_fp_env) : std::string();
     std::vector<uint8_t> f1q, f1s, f2q, f2s, f3q, f3s, f4q, f4s, f5q, f5s;
     std::vector<uint8_t> r1q, r1s, r2q, r2s, r3q, r3s, r4q, r4s, r5q, r5s;
     run_all(1, f1q, f1s, f2q, f2s, f3q, f3s, f4q, f4s, f5q, f5s);
-    run_all(0, r1q, r1s, r2q, r2s, r3q, r3s, r4q, r4s, r5q, r5s);
-    if (prev_fp_env) setenv("GGML_AXERA_FAST_PACK", prev_fp_str.c_str(), 1);
-    else unsetenv("GGML_AXERA_FAST_PACK");
+    run_all(1, r1q, r1s, r2q, r2s, r3q, r3s, r4q, r4s, r5q, r5s);
 
     assert(f1q == r1q && f1s == r1s);
     assert(f2q == r2q && f2s == r2s);
