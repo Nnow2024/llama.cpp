@@ -347,14 +347,17 @@ std::vector<dsv41_topk_item> dsv41_fast_sparse_penalty_topk(const float * logits
 // Controlled by GGML_AXERA_DSV41_TRIBUCKET (default 1; 0 reverts to legacy role dispatch).
 // Buckets 0..2 (T=8/16/32) are core decode/prefill; 3..4 (T=64/128) are optional prefill buckets
 // activated automatically when present in manifest (0 extra weight CMM, safe fallback to T=32).
-constexpr int DSV41_NUM_BUCKETS = 6;
-constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128, 256 };
+constexpr int DSV41_NUM_BUCKETS = 8;
+constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128, 256, 1, 6 };
+constexpr int DSV41_BUCKET_IDX_T1 = 6;
+constexpr int DSV41_BUCKET_IDX_T6 = 7;
 
 bool dsv41_tribucket_enabled();
 bool dsv41_prefill_skip_tail_enabled();  // GGML_AXERA_PREFILL_SKIP_TAIL=1|0 (default 1)
 bool dsv41_fast_pack_enabled();          // GGML_AXERA_FAST_PACK=1|0 (default 1)
 int  dsv41_load_threads();               // GGML_AXERA_LOAD_THREADS (default clamp(nproc, 1, 12))
 int  dsv41_bucket_index(int rows);
+int  dsv41_exact_bucket_index(int rows);
 int  dsv41_bucket_rows(int rows);
 
 struct dsv41_tribucket_step {

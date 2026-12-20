@@ -143,7 +143,8 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
                                 const std::string &         patch_table_text,
                                 int                         rank,
                                 const neulink_patch_addrs & addrs,
-                                int                         expected_sites) {
+                                int                         expected_sites,
+                                const neulink_patch_addrs * addrs_moe) {
     if (rank < 0 || rank >= 4 || blob.empty()) {
         return false;
     }
@@ -182,8 +183,15 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
         }
 
         uint64_t val64 = 0;
-        if (res_name == "partial" || res_name == "buffer") {
+        if (res_name == "partial" || res_name == "buffer" || res_name == "partial_attn") {
             val64 = addrs.buf_pa_div32[peer];
+            if (val64 == 0) {
+                std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero PA for %s peer=%d\n", rank, res_name.c_str(), peer);
+                return false;
+            }
+        } else if (res_name == "partial_moe") {
+            const neulink_patch_addrs & m_addrs = addrs_moe ? *addrs_moe : addrs;
+            val64 = m_addrs.buf_pa_div32[peer];
             if (val64 == 0) {
                 std::fprintf(stderr, "[axcl-neulink] ERROR: rank=%d zero PA for %s peer=%d\n", rank, res_name.c_str(), peer);
                 return false;

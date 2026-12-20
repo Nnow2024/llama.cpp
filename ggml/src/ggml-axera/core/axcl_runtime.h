@@ -60,7 +60,8 @@ bool patch_neulink_axmodel_blob(std::vector<uint8_t> &      blob,
                                 const std::string &         patch_table_text,
                                 int                         rank,
                                 const neulink_patch_addrs & addrs,
-                                int                         expected_sites = 36);
+                                int                         expected_sites = 36,
+                                const neulink_patch_addrs * addrs_moe      = nullptr);
 
 // Pure-C++ 1-hop C2C ring discovery from a symmetric world x world 1-hop adjacency matrix.
 // Finds a Hamiltonian cycle `out_ring` starting at device 0 (prefers identity {0..world-1} if valid).

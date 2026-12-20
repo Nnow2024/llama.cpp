@@ -489,7 +489,8 @@ struct dsv41_flash_model final : model {
             }
             if (dsv41_batched_attn_enabled()) {
                 const bool want_carry = dsv41_zero_replay_carry_enabled();
-                for (int bi = 0; bi <= 3; ++bi) {
+                const int  bat_bis[]  = { 0, 1, 2, 3, DSV41_BUCKET_IDX_T1, DSV41_BUCKET_IDX_T6 };
+                for (int bi : bat_bis) {
                     if (want_carry && engine.batched_attn_carry_ready(bi)) {
                         engine.build_batched_exec_plan(bi, enable_dspark, /*use_carry_pool=*/true);
                     } else if (engine.batched_attn_ready(bi)) {
@@ -932,6 +933,10 @@ struct dsv41_flash_model final : model {
                     auto bat_ok  = [&](int bi) {
                         return use_zero_replay ? engine.batched_attn_carry_ready(bi) : engine.batched_attn_ready(bi);
                     };
+                    if (use_bat_attn && total_span <= 6 && bat_ok(DSV41_BUCKET_IDX_T6)) {
+                        moe_bi   = DSV41_BUCKET_IDX_T6;
+                        moe_rows = 6;
+                    }
                     if (use_bat_attn && !bat_ok(moe_bi)) {
                         for (int cbi = moe_bi + 1; cbi <= 3; ++cbi) {
                             if (bat_ok(cbi)) {
@@ -1158,7 +1163,16 @@ struct dsv41_flash_model final : model {
                     return GGML_STATUS_FAILED;
                 }
                 int consumed = macro_consumed;
-                for (const auto & st : tb_plan.steps) {
+                for (auto st : tb_plan.steps) {
+                    if (use_c1_carry && st.bucket_rows == 8 && st.replay_tokens == 0) {
+                        if (st.valid_tokens == 1 && engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T1)) {
+                            st.bucket_rows = 1;
+                            st.bucket_idx  = DSV41_BUCKET_IDX_T1;
+                        } else if (st.valid_tokens <= 6 && engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T6)) {
+                            st.bucket_rows = 6;
+                            st.bucket_idx  = DSV41_BUCKET_IDX_T6;
+                        }
+                    }
                     const bool step_use_carry = use_c1_carry && engine.batched_attn_carry_ready(st.bucket_idx);
                     const int  exec_bank      = step_use_carry ? DSV41_SHARED_BANK : primary_slot;
                     if (staged_emb) {
