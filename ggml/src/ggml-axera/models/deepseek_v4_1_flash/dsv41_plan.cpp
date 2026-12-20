@@ -991,6 +991,13 @@ int dsv41_bucket_index(int rows) {
     return 5;
 }
 
+int dsv41_exact_bucket_index(int rows) {
+    for (int bi = 0; bi < DSV41_NUM_BUCKETS; ++bi) {
+        if (DSV41_BUCKET_ROWS[bi] == rows) return bi;
+    }
+    return dsv41_bucket_index(rows);
+}
+
 int dsv41_bucket_rows(int rows) {
     return DSV41_BUCKET_ROWS[dsv41_bucket_index(rows)];
 }
@@ -1203,7 +1210,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                 if (!nl_meta.neulink_fused) return;
                 dsv41_neulink_patch_meta m = nl_meta;
                 if (m.parity.empty()) m.parity = fallback_parity;
-                if (m.sym_slot.empty()) m.sym_slot = (m.parity == "odd") ? "moe" : "attn";
+                if (m.sym_slot.empty()) m.sym_slot = (m.parity == "both") ? "both" : ((m.parity == "odd") ? "moe" : "attn");
                 if (rank_idx >= 0 && rank_idx < world) {
                     out.rank_neulink_meta[(size_t) rank_idx][role_name] = std::move(m);
                 } else {
@@ -1230,7 +1237,41 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         record_nl_meta(rank, role, parity_val);
                         ++out.mapped_entries;
                     }
-                } else if (rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256) {
+                } else if (rows == 5 || rows == 20 || rows == 40) {
+                    const std::string tsfx = "_t" + std::to_string(rows);
+                    int rank = -1;
+                    if (parse_rank_suffix(k_val, "mtp_layer_fused_r", rank) && rank >= 0 && rank < world) {
+                        const std::string role = "mtp_layer_fused" + tsfx;
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, "both");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "mtp_batched_layer_fused_r", rank) && rank >= 0 && rank < world) {
+                        const std::string role = "mtp_batched_layer_fused" + tsfx;
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, "both");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "mtp_batched8_layer_fused_r", rank) && rank >= 0 && rank < world) {
+                        const std::string role = "mtp_batched8_layer_fused" + tsfx;
+                        out.rank_roles[(size_t) rank][role] = filename;
+                        record_nl_meta(rank, role, "both");
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "mtp_head_mxfp8_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["mtp_head_mxfp8" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "mtp_head_fused_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["mtp_head_fused" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else if (k_val == "mtp_head_mxfp8") {
+                        out.shared_roles["mtp_head_mxfp8" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else if (k_val == "mtp_head_fused") {
+                        out.shared_roles["mtp_head_fused" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else {
+                        out.optional_roles[entry_key] = filename;
+                        ++out.optional_entries;
+                    }
+                } else if (rows == 1 || rows == 6 || rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int               rank = -1;
                     std::string       parity_val;
@@ -1270,6 +1311,40 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                                 record_nl_meta(rank, role, "odd");
                             }
                             if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "layer_fused_r", rank) &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (rank >= 0 && rank < world && !ms.empty()) {
+                            const std::string role = "layer_fused_" + ms + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "both");
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "layer_fused_carry_r", rank) &&
+                               parse_kv_token(entry_key, "mode", mode_val)) {
+                        if (rank >= 0 && rank < world && mode_val.rfind("full_", 0) == 0) {
+                            const std::string role = "layer_fused_carry_full" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "both");
+                            out.has_batched_attn_carry = true;
+                            if (rows > out.max_bucket_rows) out.max_bucket_rows = rows;
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "neulink_add_even_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "neulink_add_even" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "even");
+                            ++out.mapped_entries;
+                        }
+                    } else if (parse_rank_suffix(k_val, "neulink_add_odd_r", rank)) {
+                        if (rank >= 0 && rank < world) {
+                            const std::string role = "neulink_add_odd" + tsfx;
+                            out.rank_roles[(size_t) rank][role] = filename;
+                            record_nl_meta(rank, role, "odd");
                             ++out.mapped_entries;
                         }
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) &&

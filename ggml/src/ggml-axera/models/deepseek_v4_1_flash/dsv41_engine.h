@@ -88,8 +88,17 @@ struct dsv41_rank_buffers {
     mc_buffer lm_max_val;    // [rows, 4] fp32 (on-chip per-core top-1 value: local_max_val)
     mc_buffer lm_argmax;     // [rows, 4] i32  (on-chip per-core top-1 global token id: local_argmax)
     std::array<mc_buffer, 3> verify_carry{};  // [rows, 2, 512] fp32 on shared bank for FULL layers {2,8,14}
-    void *    pinned_engram = nullptr;  // pinned host staging for true async DMA H2D
-    size_t    pinned_bytes  = 0;
+    mc_buffer meta_slab;                // packed 256B-aligned per-step metadata slab (shared bank, 1 H2D/step)
+    mc_buffer init_branch;              // constant L00 zero branch [rows, hidden] bf16 (uploaded once)
+    mc_buffer init_pre;                 // constant L00 identity pre [rows, 4] fp32 (uploaded once)
+    mc_buffer init_post;                // constant L00 zero post [rows, 4] fp32 (uploaded once)
+    mc_buffer init_comb;                // constant L00 identity comb [rows, 4, 4] fp32 (uploaded once)
+    void *    pinned_engram     = nullptr;  // pinned host staging for true async DMA H2D
+    size_t    pinned_bytes      = 0;
+    void *    pinned_meta       = nullptr;  // pinned host staging for meta_slab H2D
+    size_t    pinned_meta_bytes = 0;
+    void *    pinned_res4       = nullptr;  // pinned host staging for residual 4-stream H2D
+    size_t    pinned_res4_bytes = 0;
 };
 
 // Direct-mapped Host RAM hot cache for pre-dequantized BF16 Engram rows (256 BF16 = 512 B/entry).
@@ -138,6 +147,7 @@ bool dsv41_bind_named_io(const mc_kernel_handle &                   k,
 struct dsv41_layer_slot {
     bool              has_pre    = false;
     dsv41_kernel_call pre;
+    dsv41_kernel_call fused_layer;
     dsv41_kernel_call attn;
     dsv41_kernel_call neulink_attn_ar;
     void *            attn_ar_send  = nullptr;
@@ -364,6 +374,8 @@ class dsv41_rank_engine {
     const mc_kernel_handle * resolve_bucket_attn(int rank, int rows, int layer) const;
     const mc_kernel_handle * resolve_bucket_attn_batched(int rank, int rows, int layer) const;
     const mc_kernel_handle * resolve_bucket_attn_batched_carry(int rank, int rows) const;
+    const mc_kernel_handle * resolve_bucket_layer_fused(int rank, int rows, int layer) const;
+    const mc_kernel_handle * resolve_bucket_layer_fused_carry(int rank, int rows) const;
     const mc_kernel_handle * resolve_bucket_moe(int rank, int rows) const;
     const mc_kernel_handle * resolve_bucket_lm_head(int rank, int rows) const;
     const mc_kernel_handle * resolve_bucket_dspark_main_proj(int rank, int rows) const;
@@ -371,6 +383,12 @@ class dsv41_rank_engine {
     const mc_kernel_handle * resolve_dspark_mtp_attn(int rank) const;
     const mc_kernel_handle * resolve_dspark_mtp_moe(int rank) const;
     const mc_kernel_handle * resolve_dspark_mtp_head(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_layer_fused_t5(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_head_t5(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_batched_layer_fused_t20(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_head_t20(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_batched8_layer_fused_t40(int rank) const;
+    const mc_kernel_handle * resolve_dspark_mtp_head_t40(int rank) const;
     const mc_kernel_handle * resolve_dspark_mtp_attn_batched(int rank) const;
     const mc_kernel_handle * resolve_dspark_mtp_moe_t32(int rank) const;
     const mc_kernel_handle * resolve_dspark_mtp_head_t32(int rank) const;
@@ -590,6 +608,8 @@ class dsv41_rank_engine {
         std::array<std::array<const mc_kernel_handle *, DSV41_LAYERS>, DSV41_NUM_BUCKETS> attn_bucket{};
         std::array<std::array<const mc_kernel_handle *, DSV41_LAYERS>, DSV41_NUM_BUCKETS> attn_batched_bucket{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           attn_batched_carry_full{};
+        std::array<std::array<const mc_kernel_handle *, DSV41_LAYERS>, DSV41_NUM_BUCKETS> layer_fused_bucket{};
+        std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           layer_fused_carry_full{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           moe_bucket{};
         const mc_kernel_handle *                                                          moe_macro_2048 = nullptr;
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           lm_head_bucket{};
@@ -604,6 +624,15 @@ class dsv41_rank_engine {
         const mc_kernel_handle * dspark_mtp_moe             = nullptr;
         const mc_kernel_handle * dspark_mtp_head_fused      = nullptr;
         const mc_kernel_handle * dspark_mtp_head_mxfp8      = nullptr;
+        const mc_kernel_handle * dspark_mtp_layer_fused_t5  = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_fused_t5   = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_mxfp8_t5   = nullptr;
+        const mc_kernel_handle * dspark_mtp_batched_fused_t20  = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_fused_t20     = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_mxfp8_t20     = nullptr;
+        const mc_kernel_handle * dspark_mtp_batched8_fused_t40 = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_fused_t40     = nullptr;
+        const mc_kernel_handle * dspark_mtp_head_mxfp8_t40     = nullptr;
         const mc_kernel_handle * dspark_mtp_attn_batched    = nullptr;
         const mc_kernel_handle * dspark_mtp_moe_t32         = nullptr;
         const mc_kernel_handle * dspark_mtp_head_fused_t32  = nullptr;
@@ -652,14 +681,23 @@ class dsv41_rank_engine {
         mc_buffer mhc_comb_a;
         mc_buffer mhc_comb_b;
         mc_buffer valid_mask;
+        mc_buffer init_branch;
+        mc_buffer init_pre;
+        mc_buffer init_post;
+        mc_buffer init_comb;
         mc_buffer cos;
         mc_buffer sin;
         std::array<mc_buffer, DSV41_DSPARK_MTP_STAGES> window_kv;
         std::array<mc_buffer, DSV41_DSPARK_MTP_STAGES> window_valid;
+        mc_buffer input_slab;            // packed 256B-aligned dynamic MTP inputs (1 H2D/step)
+        void *    pinned_input       = nullptr;
+        size_t    pinned_input_bytes = 0;
         mc_buffer logits_out;
     };
     struct dsv41_mtp_exec_plan {
-        bool                          ready = false;
+        bool                          ready            = false;
+        int                           mtp_rows         = DSV41_DSPARK_MTP_ROWS;
+        bool                          uses_fused_layer = false;
         std::vector<dsv41_layer_slot> stages;  // 3 MTP stages
         dsv41_kernel_call             head;
     };

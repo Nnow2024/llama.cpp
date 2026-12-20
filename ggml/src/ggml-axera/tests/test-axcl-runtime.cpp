@@ -333,10 +333,63 @@ void test_shmem_mutual_exclusion_and_host_sim_lifecycle() {
 
 }  // namespace
 
+void test_neulink_set_imm_patching_56_sites_dual_buffer() {
+    // 56 sites: 12 partial_attn (3 peers x 2 words x 2 subch) + 12 partial_moe + 32 signal sites.
+    std::vector<uint8_t> blob(56u * 8u, 0xCC);
+    neulink_patch_addrs addrs_attn{};
+    neulink_patch_addrs addrs_moe{};
+    const char * sigs[8] = {
+        "even_s1_b", "even_s1_a", "even_s2_b", "even_s2_a",
+        "odd_s1_b", "odd_s1_a", "odd_s2_b", "odd_s2_a",
+    };
+    for (int p = 0; p < 4; ++p) {
+        addrs_attn.buf_pa_div32[p] = 0x100000000ULL + (uint64_t) (p + 1) * 0x100000ULL;
+        addrs_moe.buf_pa_div32[p]  = 0x200000000ULL + (uint64_t) (p + 1) * 0x100000ULL;
+        for (int s = 0; s < 8; ++s) {
+            const uint64_t sv = (p == 0) ? (uint64_t) s : (0x300000000ULL + (uint64_t) p * 0x1000ULL + (uint64_t) s * 4ULL);
+            addrs_attn.sig_val[s][p] = sv;
+            addrs_moe.sig_val[s][p]  = sv;
+        }
+    }
+    std::string table;
+    size_t off = 0;
+    const int peers[3] = { 0, 1, 3 };
+    for (int rep = 0; rep < 2; ++rep) {
+        for (int p : peers) {
+            for (int hi = 0; hi <= 1; ++hi) {
+                table += std::to_string(off) + " 0x0 # partial_attn peer=" + std::to_string(p) + " gpr=0 hi=" + std::to_string(hi) + "\n";
+                off += 8;
+            }
+            for (int hi = 0; hi <= 1; ++hi) {
+                table += std::to_string(off) + " 0x0 # partial_moe peer=" + std::to_string(p) + " gpr=0 hi=" + std::to_string(hi) + "\n";
+                off += 8;
+            }
+        }
+    }
+    for (int s = 0; s < 8; ++s) {
+        for (int p : { 0, 1 }) {
+            for (int hi = 0; hi <= 1; ++hi) {
+                table += std::to_string(off) + " 0x0 # " + sigs[s] + " peer=" + std::to_string(p) + " gpr=0 hi=" + std::to_string(hi) + "\n";
+                off += 8;
+            }
+        }
+    }
+    assert(patch_neulink_axmodel_blob(blob, table, /*rank=*/0, addrs_attn, 56, &addrs_moe));
+    uint32_t attn_lo = 0, attn_hi = 0, moe_lo = 0, moe_hi = 0;
+    std::memcpy(&attn_lo, blob.data() + 0,  4);
+    std::memcpy(&attn_hi, blob.data() + 8,  4);
+    std::memcpy(&moe_lo,  blob.data() + 16, 4);
+    std::memcpy(&moe_hi,  blob.data() + 24, 4);
+    assert((((uint64_t) attn_hi << 32) | attn_lo) == addrs_attn.buf_pa_div32[0]);
+    assert((((uint64_t) moe_hi  << 32) | moe_lo)  == addrs_moe.buf_pa_div32[0]);
+    std::printf("[PASS] test_neulink_set_imm_patching_56_sites_dual_buffer\n");
+}
+
 int main() {
     test_ccl_inplace_d2d_staging_call_order();
     test_ccl_inplace_auto_fallback_to_shm_on_0x80305b04();
     test_neulink_set_imm_patching_36_sites();
+    test_neulink_set_imm_patching_56_sites_dual_buffer();
     test_1hop_c2c_ring_discovery();
     test_shmem_mutual_exclusion_and_host_sim_lifecycle();
     std::printf("test-axcl-runtime: ALL PASS\n");
