@@ -2216,6 +2216,149 @@ struct dflash_model final : model {
         return GGML_STATUS_FAILED;
     }
 
+    struct df_state_header {
+        char     magic[8];
+        uint32_t version;
+        int32_t  L;
+        int32_t  H;
+        int32_t  B;
+        int32_t  PAGES;
+        int32_t  n_pages;
+        int32_t  pending_n;
+        int64_t  kv_valid_len;
+        uint64_t page_b;
+        uint64_t kv_bytes;
+    };
+
+    size_t state_size(uint32_t flags) const override {
+        if ((flags & state_flags_partial_only) || axera_n_seq_max() > 1 || !KV_POOL || L <= 0 || H <= 0 || B <= 0 ||
+            PAGES <= 0) {
+            return 0;
+        }
+        const int64_t pps          = slot_pages();
+        const int64_t n_pages      = kv_valid_len > 0 ? std::min<int64_t>(pps, (kv_valid_len + DF_PG - 1) / DF_PG) : 0;
+        const size_t  layer_stride = KV_POOL->size / (size_t) L;
+        const size_t  page_b       = layer_stride / (size_t) PAGES;
+        const size_t  kv_bytes     = (size_t) L * (size_t) n_pages * page_b;
+        const int     pn           = std::max(0, std::min(pending_n, B));
+        const size_t  pend_bytes   = (size_t) pn * ((size_t) H * sizeof(ggml_bf16_t) + 3 * sizeof(int32_t));
+        return sizeof(df_state_header) + pend_bytes + kv_bytes;
+    }
+
+    size_t state_write(void * dst, size_t size, uint32_t flags) override {
+        const size_t need = state_size(flags);
+        if (!need || size < need) {
+            return 0;
+        }
+        const int64_t pps          = slot_pages();
+        const int64_t n_pages      = kv_valid_len > 0 ? std::min<int64_t>(pps, (kv_valid_len + DF_PG - 1) / DF_PG) : 0;
+        const size_t  layer_stride = KV_POOL->size / (size_t) L;
+        const size_t  page_b       = layer_stride / (size_t) PAGES;
+        const size_t  kv_bytes     = (size_t) L * (size_t) n_pages * page_b;
+        const int     pn           = std::max(0, std::min(pending_n, B));
+
+        df_state_header h{};
+        memcpy(h.magic, "AXDF01", 6);
+        h.version      = 1;
+        h.L            = L;
+        h.H            = H;
+        h.B            = B;
+        h.PAGES        = PAGES;
+        h.n_pages      = (int32_t) n_pages;
+        h.pending_n    = pn;
+        h.kv_valid_len = kv_valid_len;
+        h.page_b       = (uint64_t) page_b;
+        h.kv_bytes     = (uint64_t) kv_bytes;
+
+        char * p = (char *) dst;
+        memcpy(p, &h, sizeof(h));
+        p += sizeof(h);
+        if (pn > 0) {
+            const size_t raw_b = (size_t) pn * (size_t) H * sizeof(ggml_bf16_t);
+            if (pending_in_cmm && CTX_RAW) {
+                CTX_RAW->invalidate(CTX_RAW->vir, raw_b);
+                memcpy(p, CTX_RAW->vir, raw_b);
+            } else {
+                memcpy(p, pending_raw.data(), raw_b);
+            }
+            p += raw_b;
+            memcpy(p, pending_pos.data(), (size_t) pn * sizeof(int32_t));
+            p += (size_t) pn * sizeof(int32_t);
+            memcpy(p, pending_loc.data(), (size_t) pn * 2 * sizeof(int32_t));
+            p += (size_t) pn * 2 * sizeof(int32_t);
+        }
+        if (n_pages > 0) {
+            const size_t copy_b = (size_t) n_pages * page_b;
+            for (int li = 0; li < L; ++li) {
+                char * src = (char *) KV_POOL->vir + (size_t) li * layer_stride;
+                KV_POOL->invalidate(src, copy_b);
+                memcpy(p, src, copy_b);
+                p += copy_b;
+            }
+        }
+        return (size_t) (p - (char *) dst);
+    }
+
+    size_t state_read(const void * src, size_t size, uint32_t flags) override {
+        if ((flags & state_flags_partial_only) || axera_n_seq_max() > 1 || !KV_POOL || L <= 0 || H <= 0 || B <= 0 ||
+            PAGES <= 0) {
+            return 0;
+        }
+        if (size < sizeof(df_state_header)) {
+            return 0;
+        }
+        df_state_header h{};
+        memcpy(&h, src, sizeof(h));
+        const size_t layer_stride = KV_POOL->size / (size_t) L;
+        const size_t page_b       = layer_stride / (size_t) PAGES;
+        const int64_t pps         = slot_pages();
+        if (memcmp(h.magic, "AXDF01", 6) != 0 || h.version != 1 || h.L != L || h.H != H || h.B != B ||
+            h.PAGES != PAGES || h.page_b != (uint64_t) page_b || h.n_pages < 0 || (int64_t) h.n_pages > pps ||
+            h.pending_n < 0 || h.pending_n > B || h.kv_valid_len < 0 ||
+            h.kv_bytes != (uint64_t) L * (uint64_t) h.n_pages * h.page_b) {
+            return 0;
+        }
+        const size_t raw_b = (size_t) h.pending_n * (size_t) H * sizeof(ggml_bf16_t);
+        const size_t pos_b = (size_t) h.pending_n * sizeof(int32_t);
+        const size_t loc_b = (size_t) h.pending_n * 2 * sizeof(int32_t);
+        const size_t need  = sizeof(h) + raw_b + pos_b + loc_b + (size_t) h.kv_bytes;
+        if (size < need) {
+            return 0;
+        }
+        const char * p = (const char *) src + sizeof(h);
+        if ((int) pending_raw.size() < B * H) {
+            pending_raw.resize((size_t) B * H);
+        }
+        if ((int) pending_pos.size() < B) {
+            pending_pos.resize((size_t) B, 0);
+        }
+        if ((int) pending_loc.size() < B * 2) {
+            pending_loc.resize((size_t) B * 2, 0);
+        }
+        if (h.pending_n > 0) {
+            memcpy(pending_raw.data(), p, raw_b);
+            p += raw_b;
+            memcpy(pending_pos.data(), p, pos_b);
+            p += pos_b;
+            memcpy(pending_loc.data(), p, loc_b);
+            p += loc_b;
+        }
+        if (h.n_pages > 0) {
+            const size_t copy_b = (size_t) h.n_pages * page_b;
+            for (int li = 0; li < L; ++li) {
+                char * dst = (char *) KV_POOL->vir + (size_t) li * layer_stride;
+                memcpy(dst, p, copy_b);
+                KV_POOL->flush(dst, copy_b);
+                p += copy_b;
+            }
+        }
+        kv_valid_len     = h.kv_valid_len;
+        pending_n        = h.pending_n;
+        pending_in_cmm   = false;
+        cached_noise_cnt = -1;
+        return need;
+    }
+
     void prewarm(ggml_cgraph * g) override {
         names.of(g);
     }

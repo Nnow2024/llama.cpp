@@ -14,4 +14,6 @@ ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra "$d/../core/affinity.cpp" "$d/test-affi
 "$o/test-affinity"
 ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/dflash_bridge.cpp" "$d/test-dflash-bridge.cpp" -o "$o/test-dflash-bridge"
 "$o/test-dflash-bridge"
+${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Werror "$d/test-unified-runs.cpp" -o "$o/test-unified-runs"
+"$o/test-unified-runs"
 rm -rf "$o"

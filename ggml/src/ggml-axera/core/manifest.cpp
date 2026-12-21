@@ -659,6 +659,14 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
 static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel_desc & d);
 
 static bool is_lazy_role(const std::string & model_name, const std::string & role) {
+    if (model_name == "qwen35_moe_sgl") {
+        return role == "decode.verify.mtp" || role == "gdn.apply.mtp" ||
+               role == "decode.verify.batch" || role == "decode.verify.batch4" ||
+               role == "decode.verify.t16" || role == "gdn.apply.t16" ||
+               role == "lm_head.verify16" || role == "lm_head.draft" || role == "lm_head.gemm" ||
+               role == "mixed.step.t128" || role == "vit" ||
+               role.rfind("mtp.", 0) == 0 || role.rfind("dflash.", 0) == 0;
+    }
     if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
         model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
         return false;
