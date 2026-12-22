@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <cinttypes>
 #include <vector>
 
@@ -35,6 +36,7 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
+#include "mtmd-omni-jpeg.h"
 
 #ifdef MTMD_INTERNAL_HEADER
 #error "mtmd-helper is a public library outside of mtmd. it must not include internal headers"
@@ -406,6 +408,9 @@ static mtmd_bitmap * decode_webp_with_ffmpeg(const mtmd_context * mctx, const un
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
 #endif
 
+// Internal query, independent of later changes to the environment.
+bool mtmd_bitmap_cache_enabled(const mtmd_context * ctx);
+
 mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder,
                                                             mtmd_helper_init_opt opt) {
     const bool prof = getenv("GGML_AXERA_PROF") != nullptr;
@@ -420,9 +425,19 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
 
     GGML_UNUSED(opt); // only used by video code paths
 
+    std::future<std::string> digest;
     if (!placeholder && (!raw_rgb || id.empty())) {
-        // use sha256 to prevent cache poisoning
-        id = hash_sha256_hex(buf, len);
+        // When a bitmap hit is impossible, overlap the unchanged content digest
+        // with JPEG decoding. Join before publishing the bitmap or its ID.
+        if (!raw_rgb && len >= 131072 && buf[0] == 0xff && buf[1] == 0xd8 &&
+            omni_image_setting() == omni_image_mode::exact && !mtmd_bitmap_cache_enabled(ctx)) {
+            try {
+                digest = std::async(std::launch::async, [buf, len] { return hash_sha256_hex(buf, len); });
+            } catch (const std::system_error &) {
+                // The synchronous path below also handles thread exhaustion.
+            }
+        }
+        if (!digest.valid()) id = hash_sha256_hex(buf, len);
     }
 
     if (!placeholder && !id.empty()) {
@@ -469,8 +484,9 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(const mtmd_context *
 
     // otherwise, we assume it's an image
     if (!result) {
-        int nx, ny, nc;
-        auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);
+        int nx, ny;
+        auto * data = omni_decode_rgb(buf, len, nx, ny);
+        if (digest.valid()) id = digest.get();
         if (data) {
             result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : data);
             mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());

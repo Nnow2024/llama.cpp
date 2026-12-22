@@ -272,18 +272,39 @@ void q3vl30_vit_full::tables(sized & v, int gh, int gw, int n, const ggml_tensor
     const float * tab  = (const float *) pe->data;
     auto *        pos  = (ggml_bf16_t *) io(v, "pos")->vir;
     GGML_ASSERT(pe->type == GGML_TYPE_F32 && side * side == pe->ne[1]);
+    const bool omni = man.model == "qwen3_omni_moe";
+    auto coord = [side, omni](int index, int count) {
+        if (count <= 1) {
+            return 0.0f;
+        }
+        if (!omni) {
+            return (float) index * (side - 1) / (count - 1);
+        }
+        // Match torch.linspace on CPU, stepping inward from the closer endpoint.
+        const float step = float(side - 1) / (count - 1);
+        return index < count / 2 ? step * index : std::fma(-step, float(count - 1 - index), float(side - 1));
+    };
     axera_host_pool().run(N, [&](int64_t i) {
         ggml_bf16_t * d = pos + i * H;
         if (i >= n) {
             std::fill(d, d + H, ggml_fp32_to_bf16(0.0f));
             return;
         }
-        const float   sy = gh > 1 ? (float) py[i] * (side - 1) / (gh - 1) : 0.0f;
-        const float   sx = gw > 1 ? (float) px[i] * (side - 1) / (gw - 1) : 0.0f;
+        const float   sy = coord(py[i], gh);
+        const float   sx = coord(px[i], gw);
         const int     y0 = (int) sy, x0 = (int) sx, y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1);
         const float   fy = sy - y0, fx = sx - x0;
         const float * a = tab + ((int64_t) y0 * side + x0) * H, *b = tab + ((int64_t) y0 * side + x1) * H;
         const float * c = tab + ((int64_t) y1 * side + x0) * H, *e = tab + ((int64_t) y1 * side + x1) * H;
+        if (omni) {
+            // HF rounds the four products before reduction. Prevent FMA contraction on ARM.
+            const float wa = (1 - fy) * (1 - fx), wb = (1 - fy) * fx, wc = fy * (1 - fx), we = fy * fx;
+            for (int j = 0; j < H; ++j) {
+                const volatile float va = wa * a[j], vb = wb * b[j], vc = wc * c[j], ve = we * e[j];
+                d[j] = ggml_fp32_to_bf16(va + vb + vc + ve);
+            }
+            return;
+        }
         for (int j = 0; j < H; ++j) {
             d[j] = ggml_fp32_to_bf16((1 - fy) * ((1 - fx) * a[j] + fx * b[j]) + fy * ((1 - fx) * c[j] + fx * e[j]));
         }

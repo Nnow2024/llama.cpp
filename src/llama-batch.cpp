@@ -121,16 +121,21 @@ bool llama_batch_allocr::init(
         }
     }
 
+    // A graph or memory context can retain the previous ubatch across init().
+    // Never overwrite a backing array still owned by a live slice.
+    if (has_embd && (!embd_vec || embd_vec.use_count() != 1)) {
+        embd_vec = std::make_shared<std::vector<float>>();
+    }
     if (mixed) {
-        embd_vec.assign((size_t) n_tok*n_embd, 0.0f);
+        embd_vec->assign((size_t) n_tok*n_embd, 0.0f);
         for (int32_t i = 0; i < n_tok; ++i) {
             if (is_embd_vec[i]) {
                 const float * src = batch_inp.embd.data() + batch_inp.tokens[i].embd_off;
-                std::copy(src, src + n_embd, embd_vec.data() + (size_t) i*n_embd);
+                std::copy(src, src + n_embd, embd_vec->data() + (size_t) i*n_embd);
             }
         }
     } else if (has_embd) {
-        embd_vec = batch_inp.embd;
+        *embd_vec = batch_inp.embd;
     }
 
     if (has_state) {
@@ -229,7 +234,7 @@ bool llama_batch_allocr::init(
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    batch.embd     = has_embd  ? embd_vec->data()  : nullptr;
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -835,7 +840,6 @@ void llama_batch_allocr::clear() {
     batch = {};
 
     token_vec   .clear();
-    embd_vec    .clear();
     is_embd_vec .clear();
     state_vec   .clear();
     seq_id_data .clear();
@@ -887,7 +891,15 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
     udata->token     .resize(n_tokens);
-    udata->embd      .resize(n_embd_all);
+    // A full prompt in input order needs no second dense embedding array.
+    // Reordered or split batches retain their independent gather buffers.
+    const bool share = mixed && n_tokens == (uint32_t) batch.n_tokens &&
+            std::adjacent_find(idxs.begin(), idxs.end(), [](int32_t a, int32_t b) { return b != a + 1; }) == idxs.end();
+    if (share) {
+        udata->mixed_owner = embd_vec;
+    } else {
+        udata->embd.resize(n_embd_all);
+    }
     udata->embd_state.resize(n_state_all);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
@@ -908,7 +920,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (use_embd && !share) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -965,7 +977,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
-        /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
+        /*.embd         =*/ share ? batch.embd : use_embd ? udata->embd.data() : nullptr,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),

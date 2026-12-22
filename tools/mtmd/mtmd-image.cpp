@@ -1,4 +1,6 @@
 #include "mtmd-image.h"
+#include "mtmd-omni-image.h"
+#include "mtmd-omni-resize.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -15,19 +17,23 @@ static bool mtmd_image_prof_on() {
 void mtmd_image_preproc_out::append(const clip_hparams & hparams, const clip_image_u8 & img, bool normalized, bool raw_u8) {
     const int64_t t0 = ggml_time_us();
     clip_image_f32 dst;
-    if (raw_u8) {
+    const bool fused = normalized && !raw_u8 && !img.is_placeholder() && img.n_elements() >= 65536 &&
+                       omni_image_setting() != omni_image_mode::off;
+    if (fused) {
+        dst.from_u8_normalized(img, hparams.image_mean, hparams.image_std);
+    } else if (raw_u8) {
         dst.from_u8_raw(img);
     } else {
         dst.from_u8(img);
     }
     const int64_t t1 = ggml_time_us();
-    if (normalized && !raw_u8) {
+    if (normalized && !raw_u8 && !fused) {
         dst.normalize(hparams.image_mean, hparams.image_std);
     }
     if (mtmd_image_prof_on()) {
         fprintf(stderr, "mtmd image prof: append %dx%d %s %.3f ms normalize %.3f ms\n",
-                img.get_size().width, img.get_size().height, raw_u8 ? "raw_u8" : "from_u8",
-                (t1 - t0) / 1e3, raw_u8 ? 0.0 : (ggml_time_us() - t1) / 1e3);
+                img.get_size().width, img.get_size().height, raw_u8 ? "raw_u8" : fused ? "normalized_lut" : "from_u8",
+                (t1 - t0) / 1e3, raw_u8 || fused ? 0.0 : (ggml_time_us() - t1) / 1e3);
     }
     entries.push_back(std::move(dst));
 }
@@ -383,17 +389,18 @@ private:
             return ksize;
         };
 
+        const bool fast = algo == RESIZE_ALGO_BICUBIC && omni_image_setting() != omni_image_mode::off;
+        const bool simd = fast && omni_resize_simd();
+
         // Horizontal resampling pass
         // Resizes width from src to out_nx, preserving height
-        auto resample_horizontal = [&](const uint8_t * src, int in_nx, int in_ny,
+        auto resample_horizontal = [&](const uint8_t * src, uint8_t * out, int in_nx, int in_ny,
                                        int out_nx,
                                        int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
-            std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
-
             // Process each row independently
             for (int yy = 0; yy < in_ny; yy++) {
                 const uint8_t * src_row = src + (size_t) yy * in_nx * 3;
-                uint8_t * dst_row = out.data() + (size_t) yy * out_nx * 3;
+                uint8_t * dst_row = out + (size_t) yy * out_nx * 3;
 
                 // For each output pixel in this row
                 for (int xx = 0; xx < out_nx; xx++) {
@@ -408,7 +415,13 @@ private:
                     int32_t ss2 = 1 << (PRECISION_BITS - 1);
 
                     // Convolve: sum weighted input pixels
-                    for (int x = 0; x < xcnt; x++) {
+                    int x = 0;
+                    if (simd && xcnt >= 8) {
+                        omni_sum8(p, k, ss0, ss1, ss2);
+                        p += 24;
+                        x = 8;
+                    }
+                    for (; x < xcnt; x++) {
                         ss0 += p[0] * k[x];
                         ss1 += p[1] * k[x];
                         ss2 += p[2] * k[x];
@@ -421,23 +434,20 @@ private:
                     dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
                 }
             }
-
-            return out;
         };
 
         // Vertical resampling pass
-        // Resizes height from src to out_ny, preserving width
+        // Input row zero corresponds to absolute source row origin.
         // Accumulates whole rows at once (contiguous access, auto-vectorizes well)
-        auto resample_vertical = [&](const uint8_t * src, int in_nx,
-                                     int out_ny,
+        auto resample_vertical = [&](const uint8_t * src, uint8_t * out, int in_nx,
+                                     int first, int last, int origin,
                                      int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
             const size_t row_elems = (size_t) in_nx * 3;
-            std::vector<uint8_t> out(row_elems * out_ny);
             std::vector<int32_t> acc(row_elems);
 
             // For each output row
-            for (int yy = 0; yy < out_ny; yy++) {
-                const int ymin = bounds[yy * 2 + 0];  // First input row index
+            for (int yy = first; yy < last; yy++) {
+                const int ymin = bounds[yy * 2 + 0] - origin;  // First input row index
                 const int ycnt = bounds[yy * 2 + 1];  // Number of input rows
                 const int32_t * k = &weight[yy * ksize];
 
@@ -454,13 +464,11 @@ private:
                 }
 
                 // Convert back from fixed-point and clamp to [0,255]
-                uint8_t * dst_row = out.data() + (size_t) yy * row_elems;
+                uint8_t * dst_row = out + (size_t) yy * row_elems;
                 for (size_t i = 0; i < row_elems; i++) {
                     dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
                 }
             }
-
-            return out;
         };
 
         // Main resampling logic using separable two-pass approach
@@ -473,8 +481,13 @@ private:
                                      std::to_string(target_height) + " is out of range (max 65536)");
         }
 
-        bool need_horizontal = (target_width != src_width);
-        bool need_vertical = (target_height != src_height);
+        const bool need_horizontal = target_width != src_width;
+        const bool need_vertical = target_height != src_height;
+        if (!need_horizontal && !need_vertical) {
+            dst.set_size(img.get_size(), false);
+            dst.cpy_buf(img.get_ro_buf());
+            return true;
+        }
 
         // Precompute filter coefficients for both dimensions
         std::vector<int> bounds_horiz, bounds_vert;
@@ -489,23 +502,37 @@ private:
             ksize_vert = precompute_weights(src_height, target_height, bounds_vert, weights_vert);
         }
 
-        // Perform two-pass resampling
         const uint8_t * src = img.get_ro_buf().data();
-        if (need_horizontal && need_vertical) {
-            auto temp = resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz);
-            dst.set_size({target_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(temp.data(), target_width, target_height, ksize_vert, bounds_vert, weights_vert));
-        } else if (need_horizontal) {
-            dst.set_size({target_width, src_height}, false);
-            dst.cpy_buf(resample_horizontal(src, src_width, src_height, target_width, ksize_horiz, bounds_horiz, weights_horiz));
-        } else if (need_vertical) {
-            dst.set_size({src_width, target_height}, false);
-            dst.cpy_buf(resample_vertical(src, src_width, target_height, ksize_vert, bounds_vert, weights_vert));
-        } else {
-            // No resizing needed - direct copy
-            dst.set_size(img.get_size(), false);
-            dst.cpy_buf(img.get_ro_buf());
-        }
+        const size_t stride = size_t(target_width) * 3;
+        std::vector<uint8_t> out(stride * target_height);
+        const bool parallel = fast && size_t(target_width) * target_height >= 131072 && target_height >= 32;
+        omni_rows(target_height, parallel, [&](int first, int last) {
+            // Each stripe owns its intermediate RGB rows and vertical accumulator.
+            // Adjacent stripes recompute just the overlapping filter support so the
+            // two passes need neither a barrier nor a second set of threads.
+            int origin = 0;
+            std::vector<uint8_t> temp;
+            const uint8_t * vertical_src = src;
+            if (need_horizontal) {
+                origin = need_vertical ? bounds_vert[first * 2] : first;
+                const int end_idx = (last - 1) * 2;
+                const int limit = need_vertical ? bounds_vert[end_idx] + bounds_vert[end_idx + 1] : last;
+                uint8_t * rows = out.data() + size_t(first) * stride;
+                if (need_vertical) {
+                    temp.resize(size_t(limit - origin) * stride);
+                    rows = temp.data();
+                    vertical_src = rows;
+                }
+                resample_horizontal(src + size_t(origin) * src_width * 3, rows, src_width, limit - origin,
+                                    target_width, ksize_horiz, bounds_horiz, weights_horiz);
+            }
+            if (need_vertical) {
+                resample_vertical(vertical_src, out.data(), target_width, first, last, origin,
+                                  ksize_vert, bounds_vert, weights_vert);
+            }
+        });
+        dst.set_size({target_width, target_height}, false);
+        dst.cpy_buf(out);
 
         return true;
     }

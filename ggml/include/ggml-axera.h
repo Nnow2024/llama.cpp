@@ -9,6 +9,11 @@ extern "C" {
 
 #define GGML_AXERA_NAME "AXERA"
 
+// Optional synchronous Omni callback. BF16 rows are valid only during the call.
+// Register on the calling thread and clear after the packed prefill completes.
+typedef void (*ggml_axera_omni_cb)(void * user, int64_t first, int rows, const uint16_t * data);
+GGML_BACKEND_API void ggml_backend_axera_set_omni_cb(ggml_axera_omni_cb callback, void * user);
+
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_axera_init(void);
 

@@ -92,6 +92,17 @@ target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::mi
 target_include_directories(mtmd PUBLIC  .)
 target_compile_features   (mtmd PRIVATE cxx_std_17)
 
+# Optional static, PIC libjpeg-turbo 3.x prefix. Input selection stays opt-in at runtime.
+set(MTMD_OMNI_JPEG_ROOT "" CACHE PATH "Static TurboJPEG prefix for the Omni image decoder")
+if (MTMD_OMNI_JPEG_ROOT)
+    target_compile_definitions(mtmd PRIVATE MTMD_OMNI_JPEG)
+    target_include_directories(mtmd PRIVATE "${MTMD_OMNI_JPEG_ROOT}/include")
+    target_link_libraries(mtmd PRIVATE "${MTMD_OMNI_JPEG_ROOT}/lib/libturbojpeg.a")
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(mtmd PRIVATE -Wl,--exclude-libs,libturbojpeg.a)
+    endif()
+endif()
+
 if (MTMD_VIDEO)
     target_compile_definitions(mtmd PRIVATE MTMD_VIDEO)
 endif()
