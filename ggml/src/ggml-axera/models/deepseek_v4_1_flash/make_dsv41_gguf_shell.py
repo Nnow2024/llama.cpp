@@ -113,6 +113,12 @@ def load_tokenizer_data(ckpt_dir: Path, vocab_size: int) -> tuple[list[str], lis
         if isinstance(ct, str):
             chat_template = ct
 
+    if not chat_template:
+        compat_jinja = Path(__file__).resolve().parents[4] / "models" / "templates" / "deepseek-ai-DeepSeek-V4.1-Flash.jinja"
+        jinja_path = compat_jinja if compat_jinja.is_file() else (ckpt_dir / "chat_template.jinja")
+        if jinja_path.is_file():
+            chat_template = jinja_path.read_text(encoding="utf-8")
+
     return tokens, token_types, merges, chat_template
 
 

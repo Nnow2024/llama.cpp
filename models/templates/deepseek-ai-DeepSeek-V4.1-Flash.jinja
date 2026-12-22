@@ -1,0 +1,123 @@
+{#- DeepSeek-V4.1-Flash chat template (llama.cpp Jinja compatible, byte-equivalent to official chat_template.jinja). -#}
+{%- set IMG = "<｜deepseek_image｜>" -%}
+{%- set DSML = "｜DSML｜" -%}
+{%- if not add_generation_prompt is defined -%}{%- set add_generation_prompt = false -%}{%- endif -%}
+{%- if not drop_thinking is defined -%}{%- set drop_thinking = true -%}{%- endif -%}
+{%- if not thinking_mode is defined -%}
+    {%- if enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- elif reasoning_effort is defined and reasoning_effort is not none -%}
+        {%- set thinking_mode = "thinking" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- set thinking = (thinking_mode == "thinking") -%}
+{%- if not reasoning_effort is defined or reasoning_effort is none -%}{%- set reasoning_effort = "high" -%}{%- endif -%}
+{%- set effort_map = {"low": 50, "medium": 62, "high": 75, "max": 100} -%}
+{%- if reasoning_effort is string and reasoning_effort in effort_map -%}
+    {%- set budget = effort_map[reasoning_effort] -%}
+{%- elif reasoning_effort is integer and reasoning_effort >= 1 and reasoning_effort <= 100 -%}
+    {%- set budget = reasoning_effort -%}
+{%- else -%}
+    {{- raise_exception("Invalid reasoning effort: " ~ reasoning_effort ~ ", should be int within [1,100] or one of \"low\", \"medium\", \"high\", \"max\"") -}}
+{%- endif -%}
+{%- set has_tools = (tools is defined and tools is not none and (tools | length) > 0) -%}
+{%- set tools_header = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<" ~ DSML ~ " calls>\" block like the following:\n\n<" ~ DSML ~ " calls>\n<" ~ DSML ~ " invoke name=\"$TOOL_NAME\">\n<" ~ DSML ~ " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" ~ DSML ~ " parameter>\n...\n</" ~ DSML ~ " invoke>\n<" ~ DSML ~ " invoke name=\"$TOOL_NAME2\">\n...\n</" ~ DSML ~ " invoke>\n</" ~ DSML ~ " calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n" -%}
+{%- set tools_footer = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n" -%}
+{%- set ts = namespace(schemas=[]) -%}
+{%- if has_tools -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set ts.schemas = ts.schemas + [fn | tojson] -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- set state = namespace(last_user=-1, has_leading_sys=false) -%}
+{%- for m in messages -%}
+    {%- if loop.first and m.role == "system" -%}{%- set state.has_leading_sys = true -%}{%- endif -%}
+    {%- if m.role == "user" or (m.role == "system" and loop.index0 > 0) -%}{%- set state.last_user = loop.index0 -%}{%- endif -%}
+{%- endfor -%}
+{%- set effective_drop = drop_thinking and not has_tools -%}
+{{- "<｜begin▁of▁sentence｜>" -}}
+{%- if thinking or state.has_leading_sys or has_tools -%}
+    {{- "<｜System｜>" -}}
+    {%- if thinking -%}
+        {{- "Reasoning Effort: " ~ budget ~ " (range 1-100, the higher the value, the more thorough the reasoning)\n\n" -}}
+    {%- endif -%}
+    {%- if state.has_leading_sys -%}
+        {%- set sc = messages[0].content -%}
+        {%- if sc is string -%}{{- sc -}}{%- endif -%}
+    {%- endif -%}
+    {%- if has_tools -%}
+        {{- "\n\n" ~ tools_header ~ (ts.schemas | join("\n")) ~ tools_footer -}}
+    {%- endif -%}
+    {%- if response_format is defined and response_format -%}
+        {{- "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n" ~ (response_format | tojson) -}}
+    {%- endif -%}
+{%- endif -%}
+{%- set ustate = namespace(in_user=false) -%}
+{%- for m in messages -%}
+    {%- set idx = loop.index0 -%}
+    {%- if idx == 0 and m.role == "system" -%}
+    {%- elif m.role == "system" -%}
+        {%- set ustate.in_user = false -%}
+        {{- "<｜System｜>" ~ (m.content or "") -}}
+        {%- if loop.last and add_generation_prompt -%}
+            {{- "<｜Assistant｜>" ~ ("<think>" if thinking else "</think>") -}}
+        {%- elif not loop.last and messages[idx + 1].role == "assistant" -%}
+            {{- "<｜Assistant｜>" ~ ("<think>" if thinking and (not effective_drop or idx >= state.last_user) else "</think>") -}}
+        {%- endif -%}
+    {%- elif m.role == "user" or m.role == "tool" -%}
+        {%- if not ustate.in_user -%}
+            {{- "<｜User｜>" -}}
+            {%- set ustate.in_user = true -%}
+        {%- else -%}
+            {{- "\n\n" -}}
+        {%- endif -%}
+        {%- if m.role == "tool" -%}
+            {{- "<tool_result>" ~ (m.content or "") ~ "</tool_result>" -}}
+        {%- elif m.content is string -%}
+            {{- m.content -}}
+        {%- elif m.content is iterable -%}
+            {%- set up = namespace(parts=[]) -%}
+            {%- for b in m.content -%}
+                {%- if b.type == "text" -%}{%- set up.parts = up.parts + [b.text or ""] -%}
+                {%- elif b.type in ["image", "image_url"] -%}{%- set up.parts = up.parts + [IMG] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- up.parts | join("\n\n") -}}
+        {%- endif -%}
+        {%- set next_is_ut = (not loop.last) and (messages[idx + 1].role in ["user", "tool"]) -%}
+        {%- if not next_is_ut -%}
+            {%- set ustate.in_user = false -%}
+            {%- if (loop.last and add_generation_prompt) or (not loop.last and messages[idx + 1].role == "assistant") -%}
+                {{- "<｜Assistant｜>" ~ ("<think>" if thinking and (not effective_drop or idx >= state.last_user) else "</think>") -}}
+            {%- endif -%}
+        {%- endif -%}
+    {%- elif m.role == "assistant" -%}
+        {%- set ustate.in_user = false -%}
+        {%- if thinking and (not effective_drop or idx > state.last_user) -%}
+            {%- set rc = m.reasoning_content if m.reasoning_content is defined and m.reasoning_content is not none else "" -%}
+            {{- rc ~ "</think>" -}}
+        {%- endif -%}
+        {{- m.content or "" -}}
+        {%- if m.tool_calls is defined and m.tool_calls -%}
+            {%- set tcs = namespace(lines=[]) -%}
+            {%- for tc in m.tool_calls -%}
+                {%- set fn = tc.function -%}
+                {%- set params = namespace(lines=[]) -%}
+                {%- set args = fn.arguments -%}
+                {%- if args is mapping -%}
+                    {%- for k, v in args.items() -%}
+                        {%- set params.lines = params.lines + ["<" ~ DSML ~ " parameter name=\"" ~ k ~ "\" string=\"" ~ ("true" if v is string else "false") ~ "\">" ~ (v if v is string else v | tojson) ~ "</" ~ DSML ~ " parameter>"] -%}
+                    {%- endfor -%}
+                {%- else -%}
+                    {%- set params.lines = params.lines + ["<" ~ DSML ~ " parameter name=\"arguments\" string=\"true\">" ~ (args or "") ~ "</" ~ DSML ~ " parameter>"] -%}
+                {%- endif -%}
+                {%- set tcs.lines = tcs.lines + ["<" ~ DSML ~ " invoke name=\"" ~ fn.name ~ "\">\n" ~ (params.lines | join("\n")) ~ "\n</" ~ DSML ~ " invoke>"] -%}
+            {%- endfor -%}
+            {{- "\n\n<" ~ DSML ~ " calls>\n" ~ (tcs.lines | join("\n")) ~ "\n</" ~ DSML ~ " calls>" -}}
+        {%- endif -%}
+        {{- "<｜end▁of▁sentence｜>" -}}
+    {%- endif -%}
+{%- endfor -%}
