@@ -94,10 +94,25 @@ struct sgl_state_header {
     uint64_t seq_n;
 };
 
+static constexpr char     SGL_SLOT0_MAGIC[]         = "AXSGLS0";
+static constexpr size_t   SGL_SLOT0_MAGIC_LEN       = 7;
+static constexpr uint32_t SGL_SLOT0_VERSION         = 1;
+static constexpr uint32_t SGL_SLOT0_FLAG_PARTIAL    = 1u << 0;
+static constexpr uint32_t SGL_SLOT0_FLAG_HAS_VER    = 1u << 1;
+static constexpr uint32_t SGL_SLOT0_FLAG_VER_IS_MTP = 1u << 2;
+static constexpr uint32_t SGL_SLOT0_FLAG_SNAP_CONTIG = 1u << 3;
+
+static void zero_cmm_buf(axera_cmm & c) {
+    if (c) {
+        memset(c->vir, 0, c->size);
+        c->flush();
+    }
+}
+
 struct sgl_slot0_state_header {
-    char     magic[8];        // "AXSGLS0"
-    uint32_t version;         // 1
-    uint32_t flags;           // bit0: partial, bit1: has_ver, bit2: ver_is_mtp, bit3: snap_contig
+    char     magic[8];        // SGL_SLOT0_MAGIC ("AXSGLS0")
+    uint32_t version;         // SGL_SLOT0_VERSION (1)
+    uint32_t flags;           // bitmask of SGL_SLOT0_FLAG_*
     uint32_t n_attn;
     uint32_t kv_split;
     uint32_t kv_page_b;
@@ -440,6 +455,13 @@ class qwen35_moe_sgl final : public model, public seq_model {
         int                 len;
     };
     std::vector<mstep_req>           unaligned_chunk_buf;
+    static void  clear_slot_ver(slot_ver_t & sv);
+    void         slot0_active_ver_buffers(const slot_ver_t & sv, const axera_cmm *& delta_out,
+                                          const axera_cmm *& snap_out) const;
+    bool         slot0_state_validate_header(const sgl_slot0_state_header & h, bool partial, size_t size_bytes,
+                                             size_t & need_bytes) const;
+    bool         slot0_state_prepare_ver(const sgl_slot0_state_header & h, axera_cmm *& delta_out,
+                                         axera_cmm *& snap_out);
     size_t       slot0_state_size(uint32_t flags) const;
     size_t       slot0_state_write(void * dst, size_t size, uint32_t flags);
     size_t       slot0_state_read(const void * src, size_t size, uint32_t flags);
@@ -460,11 +482,18 @@ class qwen35_moe_sgl final : public model, public seq_model {
                                  const int32_t * toks, const int32_t * p4, float * h_out);
     void         ensure_slot_ver(int slot);
     void         ensure_slot_ver16(int slot);
+    bool         bind_mtp_verify_io(const kernel & vk, const kernel & ak);
     bool         ensure_mtp_verify();
     void         ensure_slot_ver_mtp(int slot);
+    void         prepare_mtp_verify_inputs(int slot, int64_t c0, int n, int nprev, const ggml_bf16_t * xb,
+                                           const float * xf, size_t xf_nb1, const int32_t * toks,
+                                           const int32_t * p4);
     void         slot_run_mtp_verify(int slot, int64_t c0, int n,
                                      const ggml_bf16_t * xb, const float * xf, size_t xf_nb1, const int32_t * toks,
                                      const int32_t * p4, float * h_out);
+    void         slot_run_unaligned_prefix(int slot, int64_t & c, int r0, int step, const ggml_bf16_t * batch_rows,
+                                           const float * batch_f32, size_t batch_f32_nb1, const int32_t * batch_tokens,
+                                           const int32_t * pb, const std::vector<int> & hfrow, float * hf);
     void         prepare_ver_tap_slots(int & tap_slots_total, int & embed_slot);
     void         slot_restore_conv(int slot, int acc);
     void         slot_commit_verify(int slot, int64_t target_cell);
@@ -2311,60 +2340,127 @@ qwen35_moe_sgl::~qwen35_moe_sgl() {
     }
 }
 
+void qwen35_moe_sgl::clear_slot_ver(slot_ver_t & sv) {
+    sv.ver_c0      = -1;
+    sv.ver_n       = 0;
+    sv.ver_stride  = 0;
+    sv.ver_pos0    = -1;
+    sv.ver_is_mtp  = false;
+    sv.snap_contig = false;
+}
+
+void qwen35_moe_sgl::slot0_active_ver_buffers(const slot_ver_t & sv, const axera_cmm *& delta_out,
+                                              const axera_cmm *& snap_out) const {
+    if (sv.ver_c0 < 0 || sv.ver_n <= 0) {
+        delta_out = nullptr;
+        snap_out  = nullptr;
+        return;
+    }
+    if (sv.ver_is_mtp) {
+        delta_out = sv.delta_mtp[sv.dset];
+        snap_out  = sv.snap_mtp;
+        return;
+    }
+    const bool use16 = sv.ver_stride == 16 && (bool) sv.delta16[0][0];
+    delta_out        = use16 ? sv.delta16[sv.dset] : sv.delta[sv.dset];
+    snap_out         = use16 ? sv.snap16 : sv.snap;
+}
+
+bool qwen35_moe_sgl::slot0_state_prepare_ver(const sgl_slot0_state_header & h, axera_cmm *& delta_out,
+                                             axera_cmm *& snap_out) {
+    auto &     sv         = slot_ver[0];
+    const bool ver_is_mtp = (h.flags & SGL_SLOT0_FLAG_VER_IS_MTP) != 0;
+    if (ver_is_mtp) {
+        if (!ensure_mtp_verify()) {
+            return false;
+        }
+        ensure_slot_ver_mtp(0);
+        delta_out = sv.delta_mtp[0];
+        snap_out  = sv.snap_mtp;
+    } else if (h.ver_stride == 16) {
+        if (!ver1_16.c.k) {
+            return false;
+        }
+        ensure_slot_ver16(0);
+        delta_out = sv.delta16[0];
+        snap_out  = sv.snap16;
+    } else {
+        if (!ver.k) {
+            return false;
+        }
+        ensure_slot_ver(0);
+        delta_out = sv.delta[0];
+        snap_out  = sv.snap;
+    }
+    for (int k = 0; k < 3; ++k) {
+        const bool ok_delta = delta_out[k] && delta_out[k]->size == (size_t) h.delta_bytes[k];
+        const bool ok_snap  = snap_out[k] && snap_out[k]->size == (size_t) h.snap_bytes[k];
+        if (!ok_delta || !ok_snap) {
+            return false;
+        }
+    }
+    return true;
+}
+
 size_t qwen35_moe_sgl::slot0_state_size(uint32_t flags) const {
     if (slot_cell.empty() || slot_cell[0] < 0 || !SLOT_ST[0]) {
         return 0;
     }
-    const bool   partial = (flags & state_flags_partial_only) != 0;
-    const auto & sv      = slot_ver[0];
-    const bool   has_ver = sv.ver_c0 >= 0 && sv.ver_n > 0;
-    const bool   use16   = has_ver && !sv.ver_is_mtp && sv.ver_stride == 16 && (bool) sv.delta16[0][0];
-    const auto * dl      = has_ver ? (sv.ver_is_mtp ? sv.delta_mtp[sv.dset] : (use16 ? sv.delta16[sv.dset] : sv.delta[sv.dset])) : nullptr;
-    const auto * sn      = has_ver ? (sv.ver_is_mtp ? sv.snap_mtp : (use16 ? sv.snap16 : sv.snap)) : nullptr;
-    size_t       total   = sizeof(sgl_slot0_state_header);
+    const bool        partial = (flags & state_flags_partial_only) != 0;
+    const auto &      sv      = slot_ver[0];
+    const axera_cmm * dl      = nullptr;
+    const axera_cmm * sn      = nullptr;
+    slot0_active_ver_buffers(sv, dl, sn);
+
+    size_t total_bytes = sizeof(sgl_slot0_state_header);
     for (int k = 0; k < 4; ++k) {
-        total += logical(STATE_BANK[k]);
+        total_bytes += logical(STATE_BANK[k]);
     }
-    if (has_ver) {
+    if (dl) {
         for (int k = 0; k < 3; ++k) {
             if (!dl[k] || !sn[k]) {
                 return 0;
             }
-            total += dl[k]->size + sn[k]->size;
+            total_bytes += dl[k]->size + sn[k]->size;
         }
     }
-    const int64_t end_cell = has_ver ? std::max<int64_t>(slot_cell[0], sv.ver_c0 + sv.ver_n) : slot_cell[0];
     if (!partial) {
-        const size_t nkv = std::min<size_t>(slot_pages[0].size(), (size_t) ((end_cell + PG - 1) / PG));
-        total += (size_t) NB * nkv * kv_page_b;
+        const int64_t end_cell = dl ? std::max<int64_t>(slot_cell[0], sv.ver_c0 + sv.ver_n) : slot_cell[0];
+        const size_t  nkv      = std::min<size_t>(slot_pages[0].size(), (size_t) ((end_cell + PG - 1) / PG));
+        total_bytes += (size_t) NB * nkv * kv_page_b;
         if (mtp_bound && MKV && mtp_kv_pages > 0) {
-            const size_t mp_b = mtp_kv_bytes / (size_t) mtp_kv_pages;
-            const size_t mnp  = std::min<size_t>((size_t) mtp_kv_pages, (size_t) ((end_cell + PG - 1) / PG));
-            total += mnp * mp_b;
+            const size_t mp_bytes = mtp_kv_bytes / (size_t) mtp_kv_pages;
+            const size_t mp_pages = std::min<size_t>((size_t) mtp_kv_pages, (size_t) ((end_cell + PG - 1) / PG));
+            total_bytes += mp_pages * mp_bytes;
         }
     }
-    return total;
+    return total_bytes;
 }
 
 size_t qwen35_moe_sgl::slot0_state_write(void * dst, size_t /*size*/, uint32_t flags) {
-    const bool    partial  = (flags & state_flags_partial_only) != 0;
-    const auto &  sv       = slot_ver[0];
-    const bool    has_ver  = sv.ver_c0 >= 0 && sv.ver_n > 0;
-    const bool    use16    = has_ver && !sv.ver_is_mtp && sv.ver_stride == 16 && (bool) sv.delta16[0][0];
-    const auto *  dl       = has_ver ? (sv.ver_is_mtp ? sv.delta_mtp[sv.dset] : (use16 ? sv.delta16[sv.dset] : sv.delta[sv.dset])) : nullptr;
-    const auto *  sn       = has_ver ? (sv.ver_is_mtp ? sv.snap_mtp : (use16 ? sv.snap16 : sv.snap)) : nullptr;
-    const int64_t end_cell = has_ver ? std::max<int64_t>(slot_cell[0], sv.ver_c0 + sv.ver_n) : slot_cell[0];
-    const uint32_t nkv     = partial ? 0u : (uint32_t) std::min<size_t>(slot_pages[0].size(), (size_t) ((end_cell + PG - 1) / PG));
-    uint64_t mtp_kv_n      = 0;
+    const bool        partial = (flags & state_flags_partial_only) != 0;
+    const auto &      sv      = slot_ver[0];
+    const axera_cmm * dl      = nullptr;
+    const axera_cmm * sn      = nullptr;
+    slot0_active_ver_buffers(sv, dl, sn);
+    const bool     has_ver  = dl != nullptr;
+    const int64_t  end_cell = has_ver ? std::max<int64_t>(slot_cell[0], sv.ver_c0 + sv.ver_n) : slot_cell[0];
+    const size_t   used_pg  = (size_t) ((end_cell + PG - 1) / PG);
+    const uint32_t nkv      = partial ? 0u : (uint32_t) std::min<size_t>(slot_pages[0].size(), used_pg);
+
+    uint64_t mtp_kv_n = 0;
     if (!partial && mtp_bound && MKV && mtp_kv_pages > 0) {
-        const size_t mp_b = mtp_kv_bytes / (size_t) mtp_kv_pages;
-        const size_t mnp  = std::min<size_t>((size_t) mtp_kv_pages, (size_t) ((end_cell + PG - 1) / PG));
-        mtp_kv_n          = (uint64_t) mnp * mp_b;
+        const size_t mp_bytes = mtp_kv_bytes / (size_t) mtp_kv_pages;
+        const size_t mp_pages = std::min<size_t>((size_t) mtp_kv_pages, used_pg);
+        mtp_kv_n              = (uint64_t) mp_pages * mp_bytes;
     }
+
     sgl_slot0_state_header h{};
-    memcpy(h.magic, "AXSGLS0", 7);
-    h.version     = 1;
-    h.flags       = (partial ? 1u : 0u) | (has_ver ? 2u : 0u) | (sv.ver_is_mtp ? 4u : 0u) | (sv.snap_contig ? 8u : 0u);
+    memcpy(h.magic, SGL_SLOT0_MAGIC, SGL_SLOT0_MAGIC_LEN);
+    h.version     = SGL_SLOT0_VERSION;
+    h.flags       = (partial ? SGL_SLOT0_FLAG_PARTIAL : 0u) | (has_ver ? SGL_SLOT0_FLAG_HAS_VER : 0u) |
+                    (sv.ver_is_mtp ? SGL_SLOT0_FLAG_VER_IS_MTP : 0u) |
+                    (sv.snap_contig ? SGL_SLOT0_FLAG_SNAP_CONTIG : 0u);
     h.n_attn      = (uint32_t) NB;
     h.kv_split    = kv_split ? 1u : 0u;
     h.kv_page_b   = (uint32_t) kv_page_b;
@@ -2388,114 +2484,86 @@ size_t qwen35_moe_sgl::slot0_state_write(void * dst, size_t /*size*/, uint32_t f
     h.kv_n     = (uint64_t) NB * (uint64_t) nkv * (uint64_t) kv_page_b;
 
     char * p = (char *) dst;
+    auto write_cmm = [&](const axera_cmm & c, size_t n_bytes) {
+        c->invalidate(c->vir, n_bytes);
+        memcpy(p, c->vir, n_bytes);
+        p += n_bytes;
+    };
     memcpy(p, &h, sizeof(h));
     p += sizeof(h);
     for (int k = 0; k < 4; ++k) {
-        SLOT_ST[k]->invalidate(SLOT_ST[k]->vir, (size_t) h.st_bytes[k]);
-        memcpy(p, SLOT_ST[k]->vir, (size_t) h.st_bytes[k]);
-        p += (size_t) h.st_bytes[k];
+        write_cmm(SLOT_ST[k], (size_t) h.st_bytes[k]);
     }
     if (has_ver) {
         for (int k = 0; k < 3; ++k) {
-            dl[k]->invalidate(dl[k]->vir, (size_t) h.delta_bytes[k]);
-            memcpy(p, dl[k]->vir, (size_t) h.delta_bytes[k]);
-            p += (size_t) h.delta_bytes[k];
+            write_cmm(dl[k], (size_t) h.delta_bytes[k]);
         }
         for (int k = 0; k < 3; ++k) {
-            sn[k]->invalidate(sn[k]->vir, (size_t) h.snap_bytes[k]);
-            memcpy(p, sn[k]->vir, (size_t) h.snap_bytes[k]);
-            p += (size_t) h.snap_bytes[k];
+            write_cmm(sn[k], (size_t) h.snap_bytes[k]);
         }
     }
     if (mtp_kv_n > 0) {
-        MKV->invalidate(MKV->vir, (size_t) mtp_kv_n);
-        memcpy(p, MKV->vir, (size_t) mtp_kv_n);
-        p += (size_t) mtp_kv_n;
+        write_cmm(MKV, (size_t) mtp_kv_n);
     }
-    if (nkv > 0) {
-        const auto & sp = slot_pages[0];
-        for (int j = 0; j < NB; ++j) {
-            const axera_cmm & c = kv_split ? KVL[(size_t) j] : B("b3_kv");
-            for (uint32_t pg = 0; pg < nkv; ++pg) {
-                const size_t phys = (size_t) sp[pg];
-                char *       src  = (char *) c->vir + ((kv_split ? 0 : (size_t) j * kv_total_pages) + phys) * kv_page_b;
-                c->invalidate(src, kv_page_b);
-                memcpy(p, src, kv_page_b);
-                p += kv_page_b;
-            }
+    for (int j = 0; j < NB && nkv > 0; ++j) {
+        const axera_cmm & c = kv_split ? KVL[(size_t) j] : B("b3_kv");
+        for (uint32_t pg = 0; pg < nkv; ++pg) {
+            const size_t phys = (size_t) slot_pages[0][pg];
+            char *       src  = (char *) c->vir + ((kv_split ? 0 : (size_t) j * kv_total_pages) + phys) * kv_page_b;
+            c->invalidate(src, kv_page_b);
+            memcpy(p, src, kv_page_b);
+            p += kv_page_b;
         }
     }
     return (size_t) (p - (char *) dst);
 }
 
-size_t qwen35_moe_sgl::slot0_state_read(const void * src, size_t size, uint32_t flags) {
+bool qwen35_moe_sgl::slot0_state_validate_header(const sgl_slot0_state_header & h, bool partial, size_t size_bytes,
+                                                 size_t & need_bytes) const {
+    const bool h_partial = (h.flags & SGL_SLOT0_FLAG_PARTIAL) != 0;
+    const bool h_has_ver = (h.flags & SGL_SLOT0_FLAG_HAS_VER) != 0;
+    const bool kv_ok     = partial ? (h.nkv_pages == 0 && h.kv_n == 0 && h.mtp_kv_n == 0)
+                                   : (h.nkv_pages <= (uint32_t) kv_pool_pages &&
+                                      h.kv_n == (uint64_t) NB * h.nkv_pages * h.kv_page_b);
+    if (h.version != SGL_SLOT0_VERSION || h_partial != partial || h.n_attn != (uint32_t) NB ||
+        h.kv_split != (kv_split ? 1u : 0u) || h.kv_page_b != (uint32_t) kv_page_b ||
+        h.slot_cell < 0 || h.slot_cell > kv_cells || !kv_ok) {
+        return false;
+    }
+    need_bytes = sizeof(h) + (size_t) h.mtp_kv_n + (size_t) h.kv_n;
+    for (int k = 0; k < 4; ++k) {
+        if (h.st_bytes[k] != logical(STATE_BANK[k])) {
+            return false;
+        }
+        need_bytes += (size_t) h.st_bytes[k];
+    }
+    if (h_has_ver) {
+        if (h.ver_c0 < 0 || h.ver_n <= 0 || h.ver_c0 + h.ver_n > kv_cells) {
+            return false;
+        }
+        for (int k = 0; k < 3; ++k) {
+            need_bytes += (size_t) h.delta_bytes[k] + (size_t) h.snap_bytes[k];
+        }
+    }
+    return size_bytes >= need_bytes && (h.mtp_kv_n == 0 || (MKV && h.mtp_kv_n <= MKV->size));
+}
+
+size_t qwen35_moe_sgl::slot0_state_read(const void * src, size_t size_bytes, uint32_t flags) {
     if (axera_n_seq_max() > 1 || slot_cell.empty() || !SLOT_ST[0]) {
         return 0;
     }
     const bool partial = (flags & state_flags_partial_only) != 0;
     sgl_slot0_state_header h{};
     memcpy(&h, src, sizeof(h));
-    const bool h_partial     = (h.flags & 1u) != 0;
-    const bool h_has_ver     = (h.flags & 2u) != 0;
-    const bool h_ver_is_mtp  = (h.flags & 4u) != 0;
-    const bool h_snap_contig = (h.flags & 8u) != 0;
-    if (h.version != 1 || h_partial != partial || h.n_attn != (uint32_t) NB ||
-        h.kv_split != (kv_split ? 1u : 0u) || h.kv_page_b != (uint32_t) kv_page_b ||
-        h.slot_cell < 0 || h.slot_cell > kv_cells ||
-        (partial ? (h.nkv_pages != 0 || h.kv_n != 0 || h.mtp_kv_n != 0) :
-         (h.nkv_pages > (uint32_t) kv_pool_pages || h.kv_n != (uint64_t) NB * h.nkv_pages * h.kv_page_b))) {
+    size_t need_bytes = 0;
+    if (!slot0_state_validate_header(h, partial, size_bytes, need_bytes)) {
         return 0;
     }
-    size_t need = sizeof(h);
-    for (int k = 0; k < 4; ++k) {
-        if (h.st_bytes[k] != logical(STATE_BANK[k])) {
-            return 0;
-        }
-        need += (size_t) h.st_bytes[k];
-    }
-    if (h_has_ver) {
-        if (h.ver_c0 < 0 || h.ver_n <= 0 || h.ver_c0 + h.ver_n > kv_cells) {
-            return 0;
-        }
-        for (int k = 0; k < 3; ++k) {
-            need += (size_t) h.delta_bytes[k] + (size_t) h.snap_bytes[k];
-        }
-    }
-    need += (size_t) h.mtp_kv_n + (size_t) h.kv_n;
-    if (size < need || (h.mtp_kv_n > 0 && (!MKV || h.mtp_kv_n > MKV->size))) {
-        return 0;
-    }
+    const bool h_has_ver = (h.flags & SGL_SLOT0_FLAG_HAS_VER) != 0;
     axera_cmm * dl = nullptr;
     axera_cmm * sn = nullptr;
-    if (h_has_ver) {
-        auto & sv = slot_ver[0];
-        if (h_ver_is_mtp) {
-            if (!ensure_mtp_verify()) {
-                return 0;
-            }
-            ensure_slot_ver_mtp(0);
-            dl = sv.delta_mtp[0];
-            sn = sv.snap_mtp;
-        } else if (h.ver_stride == 16) {
-            if (!ver1_16.c.k) {
-                return 0;
-            }
-            ensure_slot_ver16(0);
-            dl = sv.delta16[0];
-            sn = sv.snap16;
-        } else {
-            if (!ver.k) {
-                return 0;
-            }
-            ensure_slot_ver(0);
-            dl = sv.delta[0];
-            sn = sv.snap;
-        }
-        for (int k = 0; k < 3; ++k) {
-            if (!dl[k] || !sn[k] || dl[k]->size != (size_t) h.delta_bytes[k] || sn[k]->size != (size_t) h.snap_bytes[k]) {
-                return 0;
-            }
-        }
+    if (h_has_ver && !slot0_state_prepare_ver(h, dl, sn)) {
+        return 0;
     }
     const int64_t end_cell   = h_has_ver ? std::max<int64_t>(h.slot_cell, h.ver_c0 + h.ver_n) : h.slot_cell;
     const int     need_pages = std::max<int>((int) h.nkv_pages, (int) ((end_cell + PG - 1) / PG));
@@ -2509,63 +2577,53 @@ size_t qwen35_moe_sgl::slot0_state_read(const void * src, size_t size, uint32_t 
             return 0;
         }
     }
+
     const char * p = (const char *) src + sizeof(h);
+    auto read_cmm = [&](axera_cmm & c, size_t n_bytes) {
+        memcpy(c->vir, p, n_bytes);
+        c->flush(c->vir, n_bytes);
+        p += n_bytes;
+    };
     for (int k = 0; k < 4; ++k) {
-        memcpy(SLOT_ST[k]->vir, p, (size_t) h.st_bytes[k]);
-        SLOT_ST[k]->flush(SLOT_ST[k]->vir, (size_t) h.st_bytes[k]);
-        p += (size_t) h.st_bytes[k];
+        read_cmm(SLOT_ST[k], (size_t) h.st_bytes[k]);
     }
     auto & sv = slot_ver[0];
     if (h_has_ver) {
         for (int k = 0; k < 3; ++k) {
-            memcpy(dl[k]->vir, p, (size_t) h.delta_bytes[k]);
-            dl[k]->flush(dl[k]->vir, (size_t) h.delta_bytes[k]);
-            p += (size_t) h.delta_bytes[k];
+            read_cmm(dl[k], (size_t) h.delta_bytes[k]);
         }
         for (int k = 0; k < 3; ++k) {
-            memcpy(sn[k]->vir, p, (size_t) h.snap_bytes[k]);
-            sn[k]->flush(sn[k]->vir, (size_t) h.snap_bytes[k]);
-            p += (size_t) h.snap_bytes[k];
+            read_cmm(sn[k], (size_t) h.snap_bytes[k]);
         }
         sv.dset        = 0;
         sv.ver_c0      = h.ver_c0;
         sv.ver_n       = h.ver_n;
         sv.ver_stride  = h.ver_stride;
         sv.ver_pos0    = h.ver_pos0;
-        sv.ver_is_mtp  = h_ver_is_mtp;
-        sv.snap_contig = h_snap_contig;
+        sv.ver_is_mtp  = (h.flags & SGL_SLOT0_FLAG_VER_IS_MTP) != 0;
+        sv.snap_contig = (h.flags & SGL_SLOT0_FLAG_SNAP_CONTIG) != 0;
     } else {
-        sv.ver_c0      = -1;
-        sv.ver_n       = 0;
-        sv.ver_stride  = 0;
-        sv.ver_pos0    = -1;
-        sv.ver_is_mtp  = false;
-        sv.snap_contig = false;
+        clear_slot_ver(sv);
     }
     if (h.mtp_kv_n > 0) {
-        memcpy(MKV->vir, p, (size_t) h.mtp_kv_n);
-        MKV->flush(MKV->vir, (size_t) h.mtp_kv_n);
-        p += (size_t) h.mtp_kv_n;
+        read_cmm(MKV, (size_t) h.mtp_kv_n);
     }
-    if (!partial && h.nkv_pages > 0) {
-        const auto & sp = slot_pages[0];
-        for (int j = 0; j < NB; ++j) {
-            const axera_cmm & c = kv_split ? KVL[(size_t) j] : B("b3_kv");
-            for (uint32_t pg = 0; pg < h.nkv_pages; ++pg) {
-                const size_t phys = (size_t) sp[pg];
-                kv_touch(phys, phys + 1);
-                char * d = (char *) c->vir + ((kv_split ? 0 : (size_t) j * kv_total_pages) + phys) * kv_page_b;
-                memcpy(d, p, kv_page_b);
-                c->flush(d, kv_page_b);
-                p += kv_page_b;
-            }
+    for (int j = 0; j < NB && !partial && h.nkv_pages > 0; ++j) {
+        const axera_cmm & c = kv_split ? KVL[(size_t) j] : B("b3_kv");
+        for (uint32_t pg = 0; pg < h.nkv_pages; ++pg) {
+            const size_t phys = (size_t) slot_pages[0][pg];
+            kv_touch(phys, phys + 1);
+            char * d = (char *) c->vir + ((kv_split ? 0 : (size_t) j * kv_total_pages) + phys) * kv_page_b;
+            memcpy(d, p, kv_page_b);
+            c->flush(d, kv_page_b);
+            p += kv_page_b;
         }
     }
     slot_cell[0]        = h.slot_cell;
     slot_last_t[0]      = h.slot_last_t;
     indices_loaded_slot = -1;
     dflash_bridge_seq_rm(partial ? (int32_t) h.slot_cell : 0, 0);
-    return need;
+    return need_bytes;
 }
 
 size_t qwen35_moe_sgl::state_size(uint32_t flags) const {
@@ -2692,7 +2750,8 @@ size_t qwen35_moe_sgl::state_read(const void * src, size_t size, uint32_t flags)
         slot_reset_all_pages();
         return 0;
     }
-    if (bdec.k != nullptr && size >= sizeof(sgl_slot0_state_header) && memcmp(src, "AXSGLS0", 7) == 0) {
+    if (bdec.k != nullptr && size >= sizeof(sgl_slot0_state_header) &&
+        memcmp(src, SGL_SLOT0_MAGIC, SGL_SLOT0_MAGIC_LEN) == 0) {
         return slot0_state_read(src, size, flags);
     }
     if (size < sizeof(sgl_state_header)) {
@@ -3456,13 +3515,9 @@ void qwen35_moe_sgl::slot_free_pages(int slot) {
         }
     }
     slot_pages[(size_t) slot].clear();
-    slot_cell[(size_t) slot]           = -1;
-    slot_last_t[(size_t) slot]         = -1;
-    slot_ver[(size_t) slot].ver_c0     = -1;
-    slot_ver[(size_t) slot].ver_n      = 0;
-    slot_ver[(size_t) slot].ver_stride = 0;
-    slot_ver[(size_t) slot].ver_pos0   = -1;
-    slot_ver[(size_t) slot].ver_is_mtp = false;
+    slot_cell[(size_t) slot]   = -1;
+    slot_last_t[(size_t) slot] = -1;
+    clear_slot_ver(slot_ver[(size_t) slot]);
     if (indices_loaded_slot == slot) {
         indices_loaded_slot  = -1;
         indices_loaded_pages = 0;
@@ -3472,13 +3527,9 @@ void qwen35_moe_sgl::slot_free_pages(int slot) {
 void qwen35_moe_sgl::slot_reset_all_pages() {
     for (int s = 0; s < bdec_max_slots; ++s) {
         slot_pages[(size_t) s].clear();
-        slot_cell[(size_t) s]           = -1;
-        slot_last_t[(size_t) s]         = -1;
-        slot_ver[(size_t) s].ver_c0     = -1;
-        slot_ver[(size_t) s].ver_n      = 0;
-        slot_ver[(size_t) s].ver_stride = 0;
-        slot_ver[(size_t) s].ver_pos0   = -1;
-        slot_ver[(size_t) s].ver_is_mtp = false;
+        slot_cell[(size_t) s]   = -1;
+        slot_last_t[(size_t) s] = -1;
+        clear_slot_ver(slot_ver[(size_t) s]);
     }
     page_owner.assign((size_t) kv_pool_pages, -1);
     indices_loaded_slot  = -1;
@@ -4039,45 +4090,7 @@ void qwen35_moe_sgl::prepare_ver_tap_slots(int & tap_slots_total, int & embed_sl
     VTAP_SLOT->flush();
 }
 
-bool qwen35_moe_sgl::ensure_mtp_verify() {
-    if (ver_mtp.tried) {
-        return ver_mtp.ver.k != nullptr && ver_mtp.app.k != nullptr;
-    }
-    ver_mtp.tried = true;
-    if (!man.has("decode.verify.mtp") || !man.has("gdn.apply.mtp") || !SLOT_ST[0] || !VNPREV || !INDICES) {
-        return false;
-    }
-    const kernel & vk = man.get("decode.verify.mtp");
-    const kernel & ak = man.get("gdn.apply.mtp");
-    const int rows = (int) (vk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
-    if (rows < 2 || rows > 4 ||
-        vk.in_bytes(STATE_BANK[0]) != logical(STATE_BANK[0]) ||
-        ak.in_bytes("state_in") != logical(STATE_BANK[0]) ||
-        ak.out_bytes("state_out") != logical(STATE_BANK[0]) ||
-        ak.in_bytes("pu") != vk.in_bytes("pu") ||
-        ak.in_bytes("pk") != vk.in_bytes("pk") ||
-        ak.in_bytes("pg") != vk.in_bytes("pg") ||
-        ak.in_bytes("nprev") != sizeof(int32_t)) {
-        GGML_LOG_WARN("axera qwen35_moe_sgl: decode.verify.mtp / gdn.apply.mtp IO mismatch, falling back\n");
-        return false;
-    }
-    auto zero_buf = [](axera_cmm & c) {
-        if (c) {
-            memset(c->vir, 0, c->size);
-            c->flush();
-        }
-    };
-    ver_mtp.rows   = rows;
-    ver_mtp.X      = axera_cmm_alloc(vk.in_bytes("x"));
-    ver_mtp.OUT    = axera_cmm_alloc(vk.out_bytes("output"));
-    ver_mtp.POSN   = axera_cmm_alloc(vk.in_bytes("positions"));
-    ver_mtp.PIDS   = axera_cmm_alloc(vk.in_bytes("position_ids"));
-    ver_mtp.INDPTR = axera_cmm_alloc(vk.in_bytes("indptr"));
-    ver_mtp.LOC    = axera_cmm_alloc(vk.in_bytes("cache_location"));
-    ver_mtp.NT     = axera_cmm_alloc(vk.in_bytes("ntok"));
-    for (axera_cmm * c : { &ver_mtp.X, &ver_mtp.OUT, &ver_mtp.POSN, &ver_mtp.PIDS, &ver_mtp.INDPTR, &ver_mtp.LOC, &ver_mtp.NT }) {
-        zero_buf(*c);
-    }
+bool qwen35_moe_sgl::bind_mtp_verify_io(const kernel & vk, const kernel & ak) {
     ver_mtp.ver   = {};
     ver_mtp.ver.k = &vk;
     for (const auto & d : vk.desc->in) {
@@ -4085,25 +4098,29 @@ bool qwen35_moe_sgl::ensure_mtp_verify() {
         const int           st = state_kind(n);
         if (st >= 0) {
             ver_mtp.ver.in.push_back(axera_io(SLOT_ST[st].get(), SLOT_ST[st]->vir, d.bytes));
-        } else if (kv_split && n.rfind("b3_kv", 0) == 0) {
+            continue;
+        }
+        if (kv_split && n.rfind("b3_kv", 0) == 0) {
             ver_mtp.ver.in.push_back(kv_io(std::stoi(n.substr(5)), d.bytes));
-        } else if (n == "du" || n == "dk" || n == "dg" || n == "pu" || n == "pk" || n == "pg" ||
-                   n == "cqsnap" || n == "cksnap" || n == "cvsnap") {
+            continue;
+        }
+        if (n == "du" || n == "dk" || n == "dg" || n == "pu" || n == "pk" || n == "pg" ||
+            n == "cqsnap" || n == "cksnap" || n == "cvsnap") {
             ver_mtp.ver.in.push_back(axera_io(SLOT_ST[0].get(), SLOT_ST[0]->vir, d.bytes));
+            continue;
+        }
+        const axera_cmm * b = n == "x" ? &ver_mtp.X : n == "positions" ? &ver_mtp.POSN :
+                              n == "position_ids" ? &ver_mtp.PIDS : n == "indptr" ? &ver_mtp.INDPTR :
+                              n == "indices" ? &INDICES : n == "cache_location" ? &ver_mtp.LOC :
+                              n == "ntok" ? &ver_mtp.NT : n == "nprev" ? &VNPREV : nullptr;
+        if (b) {
+            ver_mtp.ver.in.push_back(axera_io(*b, d.bytes));
+        } else if (banks.count(n) && bank_n.at(n) == d.bytes) {
+            ver_mtp.ver.in.push_back(axera_io(B(n), d.bytes));
         } else {
-            const axera_cmm * b = n == "x" ? &ver_mtp.X : n == "positions" ? &ver_mtp.POSN :
-                                  n == "position_ids" ? &ver_mtp.PIDS : n == "indptr" ? &ver_mtp.INDPTR :
-                                  n == "indices" ? &INDICES : n == "cache_location" ? &ver_mtp.LOC :
-                                  n == "ntok" ? &ver_mtp.NT : n == "nprev" ? &VNPREV : nullptr;
-            if (b) {
-                ver_mtp.ver.in.push_back(axera_io(*b, d.bytes));
-            } else if (banks.count(n) && bank_n.at(n) == d.bytes) {
-                ver_mtp.ver.in.push_back(axera_io(B(n), d.bytes));
-            } else {
-                GGML_LOG_WARN("axera qwen35_moe_sgl: decode.verify.mtp unexpected input %s, falling back\n", n.c_str());
-                ver_mtp.ver = {};
-                return false;
-            }
+            GGML_LOG_WARN("axera qwen35_moe_sgl: decode.verify.mtp unexpected input %s, falling back\n", n.c_str());
+            ver_mtp.ver = {};
+            return false;
         }
     }
     for (const auto & d : vk.desc->out) {
@@ -4126,6 +4143,48 @@ bool qwen35_moe_sgl::ensure_mtp_verify() {
         GGML_ASSERT(d.name == "state_out");
         ver_mtp.app.out.push_back(axera_io(SLOT_ST[0].get(), SLOT_ST[0]->vir, d.bytes));
     }
+    return true;
+}
+
+bool qwen35_moe_sgl::ensure_mtp_verify() {
+    if (ver_mtp.tried) {
+        return ver_mtp.ver.k != nullptr && ver_mtp.app.k != nullptr;
+    }
+    ver_mtp.tried = true;
+    if (!man.has("decode.verify.mtp") || !man.has("gdn.apply.mtp") || !SLOT_ST[0] || !VNPREV || !INDICES) {
+        return false;
+    }
+    const kernel & vk   = man.get("decode.verify.mtp");
+    const kernel & ak   = man.get("gdn.apply.mtp");
+    const int      rows = (int) (vk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
+    if (rows < 2 || rows > 4 ||
+        vk.in_bytes(STATE_BANK[0]) != logical(STATE_BANK[0]) ||
+        ak.in_bytes("state_in") != logical(STATE_BANK[0]) ||
+        ak.out_bytes("state_out") != logical(STATE_BANK[0]) ||
+        ak.in_bytes("pu") != vk.in_bytes("pu") ||
+        ak.in_bytes("pk") != vk.in_bytes("pk") ||
+        ak.in_bytes("pg") != vk.in_bytes("pg") ||
+        ak.in_bytes("nprev") != sizeof(int32_t)) {
+        GGML_LOG_WARN("axera qwen35_moe_sgl: decode.verify.mtp / gdn.apply.mtp IO mismatch, falling back\n");
+        return false;
+    }
+    ver_mtp.rows   = rows;
+    ver_mtp.X      = axera_cmm_alloc(vk.in_bytes("x"));
+    ver_mtp.OUT    = axera_cmm_alloc(vk.out_bytes("output"));
+    ver_mtp.POSN   = axera_cmm_alloc(vk.in_bytes("positions"));
+    ver_mtp.PIDS   = axera_cmm_alloc(vk.in_bytes("position_ids"));
+    ver_mtp.INDPTR = axera_cmm_alloc(vk.in_bytes("indptr"));
+    ver_mtp.LOC    = axera_cmm_alloc(vk.in_bytes("cache_location"));
+    ver_mtp.NT     = axera_cmm_alloc(vk.in_bytes("ntok"));
+    axera_cmm * mtp_bufs[] = {
+        &ver_mtp.X, &ver_mtp.OUT, &ver_mtp.POSN, &ver_mtp.PIDS, &ver_mtp.INDPTR, &ver_mtp.LOC, &ver_mtp.NT
+    };
+    for (axera_cmm * c : mtp_bufs) {
+        zero_cmm_buf(*c);
+    }
+    if (!bind_mtp_verify_io(vk, ak)) {
+        return false;
+    }
     GGML_LOG_INFO("axera qwen35_moe_sgl: native T=%d MTP verify enabled (%s + %s)\n",
                   ver_mtp.rows, vk.desc->file.c_str(), ak.desc->file.c_str());
     return true;
@@ -4136,24 +4195,69 @@ void qwen35_moe_sgl::ensure_slot_ver_mtp(int slot) {
     if (sv.delta_mtp[0][0] || !ver_mtp.ver.k) {
         return;
     }
-    const kernel & vk = *ver_mtp.ver.k;
+    const kernel &            vk    = *ver_mtp.ver.k;
     static const char * const DN[3] = { "du", "dk", "dg" };
     static const char * const SN[3] = { "cqsnap", "cksnap", "cvsnap" };
-    auto zero_sv = [](axera_cmm & c) {
-        if (c) {
-            memset(c->vir, 0, c->size);
-            c->flush();
-        }
-    };
     for (int s = 0; s < 2; ++s) {
         for (int k = 0; k < 3; ++k) {
             sv.delta_mtp[s][k] = axera_cmm_alloc(vk.in_bytes(DN[k]));
-            zero_sv(sv.delta_mtp[s][k]);
+            zero_cmm_buf(sv.delta_mtp[s][k]);
         }
     }
     for (int k = 0; k < 3; ++k) {
         sv.snap_mtp[k] = axera_cmm_alloc(vk.in_bytes(SN[k]));
-        zero_sv(sv.snap_mtp[k]);
+        zero_cmm_buf(sv.snap_mtp[k]);
+    }
+}
+
+void qwen35_moe_sgl::prepare_mtp_verify_inputs(int slot, int64_t c0, int n, int nprev, const ggml_bf16_t * xb,
+                                               const float * xf, size_t xf_nb1, const int32_t * toks,
+                                               const int32_t * p4) {
+    const auto & sp   = slot_pages[(size_t) slot];
+    const int    rows = ver_mtp.rows;
+    const int    axes = (int) (ver_mtp.ver.k->in_bytes("position_ids") / ((size_t) rows * sizeof(int32_t)));
+    kv_touch_slot_pages(slot, c0, n);
+
+    auto * vx = (ggml_bf16_t *) ver_mtp.X->vir;
+    for (int r = 0; r < n; ++r) {
+        if (toks) {
+            embed_row(toks[r], vx + (size_t) r * H);
+        } else if (xb) {
+            memcpy(vx + (size_t) r * H, xb + (size_t) r * H, (size_t) H * sizeof(ggml_bf16_t));
+        } else {
+            const float * src_f32 = (const float *) ((const char *) xf + (size_t) r * xf_nb1);
+            ggml_fp32_to_bf16_row(src_f32, vx + (size_t) r * H, H);
+        }
+    }
+    for (int r = n; r < rows; ++r) {
+        memcpy(vx + (size_t) r * H, vx + (size_t) (n - 1) * H, (size_t) H * sizeof(ggml_bf16_t));
+    }
+    ver_mtp.X->flush();
+
+    auto * pos = (int32_t *) ver_mtp.POSN->vir;
+    auto * pid = (int32_t *) ver_mtp.PIDS->vir;
+    auto * loc = (int32_t *) ver_mtp.LOC->vir;
+    for (int r = 0; r < rows; ++r) {
+        const int     rr = std::min(r, n - 1);
+        const int64_t c  = c0 + rr;
+        pos[r]           = (int32_t) c;
+        for (int a = 0; a < axes; ++a) {
+            pid[a * rows + r] = p4[(size_t) rr * 4 + std::min(a, 3)];
+        }
+        loc[2 * r]     = r < n ? sp[(size_t) (c / PG)] : kv_scratch_page;
+        loc[2 * r + 1] = r < n ? (int32_t) (c % PG) : (r % PG);
+    }
+    const int64_t np = (c0 + n + PG - 1) / PG;
+    sync_indices_for_slot(slot, (int) np);
+    ((int32_t *) ver_mtp.INDPTR->vir)[0] = 0;
+    ((int32_t *) ver_mtp.INDPTR->vir)[1] = (int32_t) np;
+    *(int32_t *) ver_mtp.NT->vir         = n;
+    *(int32_t *) VNPREV->vir             = nprev;
+    const axera_cmm * meta_bufs[] = {
+        &ver_mtp.POSN, &ver_mtp.PIDS, &ver_mtp.LOC, &ver_mtp.INDPTR, &ver_mtp.NT, &VNPREV
+    };
+    for (const axera_cmm * b : meta_bufs) {
+        (*b)->flush();
     }
 }
 
@@ -4177,61 +4281,17 @@ void qwen35_moe_sgl::slot_run_mtp_verify(int slot, int64_t c0, int n,
         slot_restore_conv(slot, nprev);
         sv.dset ^= 1;
     }
-    const auto & sp   = slot_pages[(size_t) slot];
-    const int    rows = ver_mtp.rows;
-    const int    axes = (int) (ver_mtp.ver.k->in_bytes("position_ids") / ((size_t) rows * sizeof(int32_t)));
-    kv_touch_slot_pages(slot, c0, n);
+    prepare_mtp_verify_inputs(slot, c0, n, nprev, xb, xf, xf_nb1, toks, p4);
 
-    auto * vx = (ggml_bf16_t *) ver_mtp.X->vir;
-    for (int r = 0; r < n; ++r) {
-        if (toks) {
-            embed_row(toks[r], vx + (size_t) r * H);
-        } else if (xb) {
-            memcpy(vx + (size_t) r * H, xb + (size_t) r * H, (size_t) H * sizeof(ggml_bf16_t));
-        } else {
-            ggml_fp32_to_bf16_row((const float *) ((const char *) xf + (size_t) r * xf_nb1), vx + (size_t) r * H, H);
-        }
-    }
-    for (int r = n; r < rows; ++r) {
-        memcpy(vx + (size_t) r * H, vx + (size_t) (n - 1) * H, (size_t) H * sizeof(ggml_bf16_t));
-    }
-    ver_mtp.X->flush();
-
-    auto * pos = (int32_t *) ver_mtp.POSN->vir;
-    auto * pid = (int32_t *) ver_mtp.PIDS->vir;
-    auto * loc = (int32_t *) ver_mtp.LOC->vir;
-    for (int r = 0; r < rows; ++r) {
-        const int     rr = std::min(r, n - 1);
-        const int64_t c  = c0 + rr;
-        pos[r]           = (int32_t) c;
-        for (int a = 0; a < axes; ++a) {
-            pid[a * rows + r] = p4[(size_t) rr * 4 + std::min(a, 3)];
-        }
-        if (r < n) {
-            loc[2 * r]     = sp[(size_t) (c / PG)];
-            loc[2 * r + 1] = (int32_t) (c % PG);
-        } else {
-            loc[2 * r]     = kv_scratch_page;
-            loc[2 * r + 1] = r % PG;
-        }
-    }
-    const int64_t np = (c0 + n + PG - 1) / PG;
-    sync_indices_for_slot(slot, (int) np);
-    ((int32_t *) ver_mtp.INDPTR->vir)[0] = 0;
-    ((int32_t *) ver_mtp.INDPTR->vir)[1] = (int32_t) np;
-    *(int32_t *) ver_mtp.NT->vir         = n;
-    *(int32_t *) VNPREV->vir             = nprev;
-    for (const axera_cmm * b : { &ver_mtp.POSN, &ver_mtp.PIDS, &ver_mtp.LOC, &ver_mtp.INDPTR, &ver_mtp.NT, &VNPREV }) {
-        (*b)->flush();
-    }
+    const kernel & vk = *ver_mtp.ver.k;
     for (int k = 0; k < 3; ++k) {
-        ver_mtp.ver.in[ver_mtp.ver.k->input(DN[k])] = axera_io(sv.delta_mtp[sv.dset][k], ver_mtp.ver.k->in_bytes(DN[k]));
-        ver_mtp.ver.in[ver_mtp.ver.k->input(PN[k])] = axera_io(sv.delta_mtp[pset][k], ver_mtp.ver.k->in_bytes(PN[k]));
-        ver_mtp.ver.in[ver_mtp.ver.k->input(SN[k])] = axera_io(sv.snap_mtp[k], ver_mtp.ver.k->in_bytes(SN[k]));
+        ver_mtp.ver.in[vk.input(DN[k])] = axera_io(sv.delta_mtp[sv.dset][k], vk.in_bytes(DN[k]));
+        ver_mtp.ver.in[vk.input(PN[k])] = axera_io(sv.delta_mtp[pset][k], vk.in_bytes(PN[k]));
+        ver_mtp.ver.in[vk.input(SN[k])] = axera_io(sv.snap_mtp[k], vk.in_bytes(SN[k]));
     }
     {
         axera_timer tv("layers (slot mtp verify)");
-        ver_mtp.ver.k->run(ver_mtp.ver.in, ver_mtp.ver.out, "slot mtp verify");
+        vk.run(ver_mtp.ver.in, ver_mtp.ver.out, "slot mtp verify");
     }
     if (h_out) {
         ver_mtp.OUT->invalidate(ver_mtp.OUT->vir, (size_t) n * H * sizeof(ggml_bf16_t));
@@ -4242,10 +4302,52 @@ void qwen35_moe_sgl::slot_run_mtp_verify(int slot, int64_t c0, int n,
     slot_cell[slot] = c0;
     sv.ver_c0       = c0;
     sv.ver_n        = n;
-    sv.ver_stride   = rows;
+    sv.ver_stride   = ver_mtp.rows;
     sv.ver_pos0     = p4[0];
     sv.snap_contig  = false;
     sv.ver_is_mtp   = true;
+}
+
+void qwen35_moe_sgl::slot_run_unaligned_prefix(int slot, int64_t & c, int r0, int step, const ggml_bf16_t * batch_rows,
+                                               const float * batch_f32, size_t batch_f32_nb1,
+                                               const int32_t * batch_tokens, const int32_t * pb,
+                                               const std::vector<int> & hfrow, float * hf) {
+    if (step > 1 && !msteps.empty()) {
+        int done = 0;
+        while (done < step) {
+            const int rem_s = step - done;
+            mstep_t * ms    = &msteps.back();
+            for (auto & cand : msteps) {
+                if (cand.rows >= rem_s) {
+                    ms = &cand;
+                    break;
+                }
+            }
+            const int take = std::min(rem_s, ms->rows);
+            unaligned_chunk_buf.assign(1, { slot, c, r0 + done, take });
+            mixed_step_chunk(*ms, unaligned_chunk_buf, batch_rows, batch_f32, batch_f32_nb1,
+                             batch_tokens, pb, hfrow, hf);
+            c    += take;
+            done += take;
+        }
+        return;
+    }
+    std::vector<float> tmp((size_t) H);
+    for (int k = 0; k < step; ++k) {
+        const int           gr = r0 + k;
+        const ggml_bf16_t * xb = batch_rows ? batch_rows + (size_t) gr * H : nullptr;
+        const float *       xf = batch_f32
+            ? (const float *) ((const char *) batch_f32 + (size_t) gr * batch_f32_nb1)
+            : nullptr;
+        const int32_t *     tk = batch_tokens ? batch_tokens + gr : nullptr;
+        batch_decode_chunk(1, &slot, &c, xb, xf, batch_f32_nb1, tk, pb + (size_t) gr * 4, tmp.data(), true);
+        for (size_t oi = 0; oi < hfrow.size(); ++oi) {
+            if (hfrow[oi] == gr) {
+                memcpy(hf + oi * H, tmp.data(), (size_t) H * sizeof(float));
+            }
+        }
+        ++c;
+    }
 }
 
 void qwen35_moe_sgl::slot_restore_conv(int slot, int acc) {
@@ -4298,11 +4400,7 @@ void qwen35_moe_sgl::slot_commit_verify(int slot, int64_t target_cell) {
     if (acc < 1 || acc > sv.ver_n || ac.k == nullptr) {
         GGML_LOG_ERROR("axera qwen35_moe_sgl: invalid verify commit slot=%d target=%lld ver_c0=%lld ver_n=%d stride=%d\n",
                        slot, (long long) target_cell, (long long) sv.ver_c0, sv.ver_n, sv.ver_stride);
-        sv.ver_c0     = -1;
-        sv.ver_n      = 0;
-        sv.ver_stride = 0;
-        sv.ver_pos0   = -1;
-        sv.ver_is_mtp = false;
+        clear_slot_ver(sv);
         return;
     }
     const size_t st0_b = logical(STATE_BANK[0]);
@@ -4323,11 +4421,7 @@ void qwen35_moe_sgl::slot_commit_verify(int slot, int64_t target_cell) {
     if (sv.ver_pos0 >= 0) {
         slot_last_t[slot] = sv.ver_pos0 + acc - 1;
     }
-    sv.ver_c0       = -1;
-    sv.ver_n        = 0;
-    sv.ver_stride   = 0;
-    sv.ver_pos0     = -1;
-    sv.ver_is_mtp   = false;
+    clear_slot_ver(sv);
     slot_cell[slot] = target_cell;
 }
 
@@ -5204,14 +5298,13 @@ ggml_status qwen35_moe_sgl::compute(ggml_cgraph * g) {
             for (; ri < runs.size(); ++ri) {
                 const auto & run = runs[ri];
                 if (need_hn && run.slot == 0 && run.len >= 2 && run.len <= 4 && ensure_mtp_verify()) {
-                    slot_run_mtp_verify(
-                        run.slot, run.c0, run.len,
-                        batch_rows ? batch_rows + (size_t) run.r0 * H : nullptr,
-                        batch_f32 ? (const float *) ((const char *) batch_f32 + (size_t) run.r0 * batch_f32_nb1) : nullptr,
-                        batch_f32_nb1,
-                        batch_tokens ? batch_tokens + run.r0 : nullptr,
-                        pb.data() + (size_t) run.r0 * 4,
-                        h_all.data() + (size_t) run.r0 * H);
+                    const ggml_bf16_t * xb = batch_rows ? batch_rows + (size_t) run.r0 * H : nullptr;
+                    const float *       xf = batch_f32
+                        ? (const float *) ((const char *) batch_f32 + (size_t) run.r0 * batch_f32_nb1)
+                        : nullptr;
+                    const int32_t *     tk = batch_tokens ? batch_tokens + run.r0 : nullptr;
+                    slot_run_mtp_verify(run.slot, run.c0, run.len, xb, xf, batch_f32_nb1, tk,
+                                        pb.data() + (size_t) run.r0 * 4, h_all.data() + (size_t) run.r0 * H);
                 } else if (run.len > ver_rows && ver1_16.c.k != nullptr) {
                     dispatch_group(ver1_16, ri, 1);
                 } else if (ver1.c.k != nullptr) {
@@ -5371,44 +5464,8 @@ ggml_status qwen35_moe_sgl::compute(ggml_cgraph * g) {
                 int64_t c   = run.c0;
                 if (c % PG != 0) {
                     const int step = std::min(run.len, PG - (int) (c % PG));
-                    if (step > 1 && !msteps.empty()) {
-                        int done = 0;
-                        while (done < step) {
-                            const int rem_s = step - done;
-                            mstep_t * ms    = &msteps.back();
-                            for (auto & cand : msteps) {
-                                if (cand.rows >= rem_s) {
-                                    ms = &cand;
-                                    break;
-                                }
-                            }
-                            const int take = std::min(rem_s, ms->rows);
-                            unaligned_chunk_buf.assign(1, { run.slot, c, run.r0 + done, take });
-                            mixed_step_chunk(*ms, unaligned_chunk_buf, batch_rows, batch_f32, batch_f32_nb1,
-                                             batch_tokens, pb.data(), hfrow, hf.data());
-                            c    += take;
-                            done += take;
-                        }
-                    } else {
-                        std::vector<float> tmp((size_t) H);
-                        for (int k = 0; k < step; ++k) {
-                            const int gr = run.r0 + k;
-                            batch_decode_chunk(
-                                1, &run.slot, &c,
-                                batch_rows ? batch_rows + (size_t) gr * H : nullptr,
-                                batch_f32 ? (const float *) ((const char *) batch_f32 + (size_t) gr * batch_f32_nb1) : nullptr,
-                                batch_f32_nb1,
-                                batch_tokens ? batch_tokens + gr : nullptr,
-                                pb.data() + (size_t) gr * 4,
-                                tmp.data(), true);
-                            for (size_t oi = 0; oi < hfrow.size(); ++oi) {
-                                if (hfrow[oi] == gr) {
-                                    memcpy(hf.data() + oi * H, tmp.data(), (size_t) H * sizeof(float));
-                                }
-                            }
-                            ++c;
-                        }
-                    }
+                    slot_run_unaligned_prefix(run.slot, c, run.r0, step, batch_rows, batch_f32, batch_f32_nb1,
+                                              batch_tokens, pb.data(), hfrow, hf.data());
                     off += step;
                 }
                 if (off < run.len) {

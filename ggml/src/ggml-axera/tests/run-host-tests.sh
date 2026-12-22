@@ -1,6 +1,6 @@
 #!/bin/sh
 # the ggml-axera tests that need no board and no SDK (x86 or the board alike)
-set -e
+set -eu
 d=$(cd "$(dirname "$0")" && pwd)
 o=${TMPDIR:-/tmp}/ggml-axera-host-tests.$$
 mkdir -p "$o"
@@ -16,4 +16,6 @@ ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -pthread "$d/../core/dflash_bridge.cpp"
 "$o/test-dflash-bridge"
 ${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Werror "$d/test-unified-runs.cpp" -o "$o/test-unified-runs"
 "$o/test-unified-runs"
+${CXX:-g++} -std=c++17 -O2 -Wall -Wextra -Werror -pthread "$d/../core/argmax_state.cpp" "$d/test-argmax-state.cpp" -o "$o/test-argmax-state"
+"$o/test-argmax-state"
 rm -rf "$o"

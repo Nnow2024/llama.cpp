@@ -35,5 +35,6 @@ ggml_backend_buffer_t axera_mapped_buffer(void * ptr, size_t size);
 
 struct ggml_backend_axera_context {
     std::shared_ptr<axera::model> model;  // the kernel directory's model adapter (its manifest), made by the first graph
-    axera::model *                state_model = nullptr;  // leaf sub-model (e.g. llm vs dflash) that owns this context's state
+    // Leaf sub-model (e.g. target LLM vs DFlash draft) that owns sequence state for this context.
+    axera::model *                state_model = nullptr;
 };

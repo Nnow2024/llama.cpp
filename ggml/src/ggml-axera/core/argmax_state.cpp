@@ -1,5 +1,4 @@
 #include "argmax_state.h"
-#include "../core/runtime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,8 +7,15 @@
 #include <mutex>
 #include <vector>
 
+// Provided by core/runtime.cpp (declared directly to keep argmax_state free of private SDK headers).
+uint32_t axera_n_seq_max();
+extern std::atomic<uint64_t> axera_graph_epoch;
+
 namespace axera {
 namespace {
+
+// Maximum published output rows per batch (supports multi-slot verify batches up to 8 x 16 rows).
+constexpr int ARGMAX_MAX_ROWS = 128;
 
 struct state {
     struct publication {
@@ -140,7 +146,7 @@ int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 128;  // supports multi-slot verify batches up to 8x16 rows
+    v.R = ARGMAX_MAX_ROWS;
     const bool multi_slot = axera_n_seq_max() > 1;
     if (!enabled) {
         if (!multi_slot) {
@@ -172,7 +178,7 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 128;  // supports multi-slot verify batches up to 8x16 rows
+    v.R = ARGMAX_MAX_ROWS;
     v.pubs.clear();
     v.suppress.clear();
 }

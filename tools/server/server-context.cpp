@@ -5841,7 +5841,11 @@ private:
 
         static const ggml_axera_argmax * ax_am = []() -> const ggml_axera_argmax * {
             ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
-            return reg ? (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_argmax") : nullptr;
+            if (!reg) {
+                return nullptr;
+            }
+            return (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(
+                reg, "ggml_backend_axera_argmax");
         }();
         const bool set_argmax_hint = has_output && ax_am && ax_am->set_batch_all_greedy;
         if (set_argmax_hint) {

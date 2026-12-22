@@ -149,7 +149,10 @@ struct composite final : model {
     }
 
     model * state_adapter_for_blob(const void * src, size_t size) override {
-        if (dflash && src && size >= 6 && memcmp(src, "AXDF01", 6) == 0) {
+        // Matches DF_STATE_MAGIC in models/dflash/dflash.cpp.
+        static constexpr char   DFLASH_STATE_MAGIC[] = "AXDF01";
+        static constexpr size_t DFLASH_MAGIC_LEN     = 6;
+        if (dflash && src && size >= DFLASH_MAGIC_LEN && memcmp(src, DFLASH_STATE_MAGIC, DFLASH_MAGIC_LEN) == 0) {
             return dflash.get();
         }
         return llm ? llm.get() : this;
