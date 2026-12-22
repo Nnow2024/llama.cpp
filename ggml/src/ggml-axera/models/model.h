@@ -42,6 +42,10 @@ struct model {
     virtual void prewarm(ggml_cgraph * g) { GGML_UNUSED(g); }
     virtual void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) { (void) seq_id; (void) p0; (void) p1; }
     virtual void on_seq_keep(int32_t seq_id) { (void) seq_id; }
+    // For composite adapters that bundle independent sub-models (e.g. target LLM + DFlash draft),
+    // identify which sub-model owns sequence state for a graph or a serialized state blob.
+    virtual model * state_adapter(const ggml_cgraph * g) { (void) g; return this; }
+    virtual model * state_adapter_for_blob(const void * src, size_t size) { (void) src; (void) size; return this; }
 };
 
 // the adapter of the manifest's model; aborts for a model this backend has no adapter for

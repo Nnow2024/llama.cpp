@@ -182,7 +182,7 @@ static bool ggml_backend_axera_state_owner(ggml_backend_t backend, const axera::
 
 static void ggml_backend_axera_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
+    if (ctx) {
         std::lock_guard<std::mutex> lock(axera_state_owner_mu);
         for (auto it = axera_state_owner.begin(); it != axera_state_owner.end();) {
             it = it->second == backend ? axera_state_owner.erase(it) : std::next(it);
@@ -201,6 +201,9 @@ static enum ggml_status ggml_backend_axera_graph_compute(ggml_backend_t backend,
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
         axera_register_model(ctx->model);
+    }
+    if (!ctx->state_model) {
+        ctx->state_model = ctx->model->state_adapter(cgraph);
     }
     enum ggml_status st;
     {
@@ -494,56 +497,85 @@ static bool ggml_backend_axera_pin_host_weights(void) {
     return axera_keep_pages();
 }
 
+// Resolve which leaf sub-model (e.g. target LLM vs DFlash draft) owns state for this backend context.
+static axera::model * ggml_backend_axera_resolve_state_model(const ggml_backend_axera_context * ctx) {
+    if (!ctx || !ctx->model) {
+        return nullptr;
+    }
+    return ctx->state_model ? ctx->state_model : ctx->model.get();
+}
+
 // llama.cpp's state API: an adapter with private CMM caches appends this opaque blob to a sequence state, so a
 // checkpoint / prompt-cache restore restores what the kernels read (KV pages, recurrent state, page restart point).
+// Each leaf sub-model is owned by at most one backend so shared target/MTP contexts never duplicate a blob while
+// independent target + DFlash contexts each save and restore their own state cleanly.
 static size_t ggml_backend_axera_state_size(ggml_backend_t backend, int32_t seq_id, uint32_t flags) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
-                                !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
         return 0;
     }
-    return ctx->model->state_seq_size(seq_id, flags);
+    return sm->state_seq_size(seq_id, flags);
 }
 
-static size_t ggml_backend_axera_state_write(ggml_backend_t backend, int32_t seq_id, void * dst, size_t size, uint32_t flags) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
-                                !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+static size_t ggml_backend_axera_state_write(ggml_backend_t backend, int32_t seq_id, void * dst, size_t size,
+                                             uint32_t flags) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
         return 0;
     }
-    return ctx->model->state_seq_write(seq_id, dst, size, flags);
+    return sm->state_seq_write(seq_id, dst, size, flags);
 }
 
-static size_t ggml_backend_axera_state_read(ggml_backend_t backend, int32_t seq_id, const void * src, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_read(ggml_backend_t backend, int32_t seq_id, const void * src, size_t size,
+                                            uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    return ctx && ctx->model ? ctx->model->state_seq_read(seq_id, src, size, flags) : 0;
+    if (!ctx) {
+        return 0;
+    }
+    if (!ctx->model && axera::kernels()) {
+        ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
+    }
+    if (!ctx->model) {
+        return 0;
+    }
+    axera::model * sm = ctx->model->state_adapter_for_blob(src, size);
+    ctx->state_model  = sm;
+    return sm ? sm->state_seq_read(seq_id, src, size, flags) : 0;
 }
 
 static void ggml_backend_axera_memory_seq_rm(ggml_backend_t backend, int32_t seq_id, int32_t p0, int32_t p1) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
-        ctx->model->memory_seq_rm(seq_id, p0, p1);
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_rm(seq_id, p0, p1);
     }
 }
 
-static void ggml_backend_axera_memory_seq_cp(ggml_backend_t backend, int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
-        ctx->model->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+static void ggml_backend_axera_memory_seq_cp(ggml_backend_t backend, int32_t seq_id_src, int32_t seq_id_dst,
+                                             int32_t p0, int32_t p1) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
     }
 }
 
 static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
-        ctx->model->state_flush();
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm && ggml_backend_axera_state_owner(backend, sm)) {
+        sm->state_flush();
     }
 }
 
 static void ggml_backend_axera_state_commit(ggml_backend_t backend, int64_t n_cells) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
-        ctx->model->state_commit(n_cells);
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm && ggml_backend_axera_state_owner(backend, sm)) {
+        sm->state_commit(n_cells);
     }
 }
 
@@ -660,6 +692,10 @@ static int argmax_chain_max_n_c(void) {
     return axera::argmax_chain_max();
 }
 
+static void argmax_set_batch_all_greedy_c(int all_greedy) {
+    axera::argmax_set_batch_all_greedy(all_greedy != 0);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -671,6 +707,7 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_direct_available = */ argmax_chain_direct_available_c,
     /* .chain_run_direct = */ argmax_chain_run_direct_c,
     /* .chain_max_n = */ argmax_chain_max_n_c,
+    /* .set_batch_all_greedy = */ argmax_set_batch_all_greedy_c,
 };
 
 static int dflash_active_c() {
@@ -833,6 +870,9 @@ static void ggml_backend_axera_prewarm_graph(ggml_backend_t backend, struct ggml
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
         axera_register_model(ctx->model);
+    }
+    if (!ctx->state_model) {
+        ctx->state_model = ctx->model->state_adapter(g);
     }
     ctx->model->prewarm(g);
 }

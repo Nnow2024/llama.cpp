@@ -83,17 +83,21 @@ struct composite final : model {
         return llm.get();
     }
 
-    ggml_status compute(ggml_cgraph * g) override {
+    model * select_cached(const ggml_cgraph * g) {
         const ggml_tensor * first = g->n_nodes > 0 ? g->nodes[0] : nullptr;
         const ggml_tensor * last  = g->n_nodes > 0 ? g->nodes[g->n_nodes - 1] : nullptr;
         for (const seen & e : recent) {
             if (e.g == g && e.n == g->n_nodes && e.first == first && e.last == last && e.m) {
-                return e.m->compute(g);
+                return e.m;
             }
         }
         seen & e = recent[next++ % (sizeof(recent) / sizeof(recent[0]))];
         e        = {g, g->n_nodes, first, last, select(g)};
-        return e.m->compute(g);
+        return e.m;
+    }
+
+    ggml_status compute(ggml_cgraph * g) override {
+        return select_cached(g)->compute(g);
     }
 
     void prewarm(ggml_cgraph * g) override {
@@ -144,6 +148,38 @@ struct composite final : model {
         if (llm) {
             llm->state_flush();
         }
+    }
+
+    void state_commit(int64_t n_cells) override {
+        if (llm) {
+            llm->state_commit(n_cells);
+        }
+    }
+
+    void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->on_seq_rm(seq_id, p0, p1);
+        }
+    }
+
+    void on_seq_keep(int32_t seq_id) override {
+        if (llm) {
+            llm->on_seq_keep(seq_id);
+        }
+    }
+
+    model * state_adapter(const ggml_cgraph * g) override {
+        return select_cached(g);
+    }
+
+    model * state_adapter_for_blob(const void * src, size_t size) override {
+        // Matches DF_STATE_MAGIC in models/dflash/dflash.cpp.
+        static constexpr char   DFLASH_STATE_MAGIC[] = "AXDF01";
+        static constexpr size_t DFLASH_MAGIC_LEN     = 6;
+        if (dflash && src && size >= DFLASH_MAGIC_LEN && memcmp(src, DFLASH_STATE_MAGIC, DFLASH_MAGIC_LEN) == 0) {
+            return dflash.get();
+        }
+        return llm ? llm.get() : this;
     }
 };
 

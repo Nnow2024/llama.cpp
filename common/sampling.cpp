@@ -1067,6 +1067,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_is_npu_argmax_pure(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->npu_argmax && gsmpl->fast_bias.empty();
+}
+
 // the largest value of x[0 .. n) (NaN ignored)
 static float max_of(const float * x, int n) {
     float m = -INFINITY;
