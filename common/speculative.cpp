@@ -85,6 +85,19 @@ static const ggml_axera_dflash * spec_axera_dflash_api() {
     return api;
 }
 
+static const ggml_axera_dspark_draft * spec_axera_dspark_api() {
+    static const ggml_axera_dspark_draft * api = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        return reg ? (const ggml_axera_dspark_draft *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dspark_draft") : nullptr;
+    }();
+    return api;
+}
+
+static bool spec_axera_dspark_native_available() {
+    const ggml_axera_dspark_draft * api = spec_axera_dspark_api();
+    return api && api->available && api->available() != 0;
+}
+
 // the fused draft head publishes its (id, logit) row for a sampler that cannot identify it by the host logits row
 static void spec_draft_scope(bool on) {
     const ggml_axera_argmax * api = spec_axera_api();
@@ -2482,6 +2495,109 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
+struct common_speculative_impl_dspark_native : public common_speculative_impl {
+    const ggml_axera_dspark_draft * api = nullptr;
+
+    common_speculative_impl_dspark_native(
+            const common_params_speculative & params, uint32_t n_seq,
+            const ggml_axera_dspark_draft * api_in)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, n_seq,
+                                  params.draft.n_max > 0 ? std::min<int32_t>(params.draft.n_max, 5) : 5)
+        , api(api_in)
+    {
+        SPC_TRC("%s", "adding native in-process speculative implementation 'draft-dspark' (3L MTP + Markov + N-gram)\n");
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (api && api->on_reset) {
+            api->on_reset((int32_t) seq_id, 0);
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+        if (!api || (!api->draft && !api->draft_batch)) return;
+
+        if (api->draft_batch) {
+            std::vector<int32_t>         seq_ids;
+            std::vector<const int32_t *> prompt_ptrs;
+            std::vector<int32_t>         prompt_lens;
+            std::vector<int32_t>         anchors;
+            std::vector<int32_t>         anchor_pos;
+            std::vector<int32_t>         req_maxs;
+            std::vector<int32_t>         flat_buf;
+            std::vector<int32_t *>       out_ptrs;
+            std::vector<int32_t>         out_counts;
+
+            const int32_t stride = std::max<int32_t>(1, n_max);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting || !dp.result) {
+                    continue;
+                }
+                const int32_t req_max = std::min<int32_t>(dp.n_max > 0 ? dp.n_max : n_max, n_max);
+                seq_ids.push_back((int32_t) seq_id);
+                prompt_ptrs.push_back((dp.prompt && !dp.prompt->empty()) ? dp.prompt->data() : nullptr);
+                prompt_lens.push_back(dp.prompt ? (int32_t) dp.prompt->size() : 0);
+                anchors.push_back((int32_t) dp.id_last);
+                anchor_pos.push_back((int32_t) dp.pos0);
+                req_maxs.push_back(req_max);
+            }
+            if (seq_ids.empty()) {
+                return;
+            }
+            const int32_t n_act = (int32_t) seq_ids.size();
+            flat_buf.assign((size_t) n_act * (size_t) stride, 0);
+            out_ptrs.resize((size_t) n_act);
+            out_counts.assign((size_t) n_act, 0);
+            for (int32_t i = 0; i < n_act; ++i) {
+                out_ptrs[(size_t) i] = flat_buf.data() + (size_t) i * (size_t) stride;
+            }
+            api->draft_batch(n_act, seq_ids.data(), prompt_ptrs.data(), prompt_lens.data(),
+                             anchors.data(), anchor_pos.data(), req_maxs.data(),
+                             out_ptrs.data(), out_counts.data());
+            for (int32_t i = 0; i < n_act; ++i) {
+                auto & dp = dparams[(size_t) seq_ids[(size_t) i]];
+                dp.result->clear();
+                const int32_t n_got = std::min<int32_t>(out_counts[(size_t) i], req_maxs[(size_t) i]);
+                for (int32_t k = 0; k < n_got; ++k) {
+                    dp.result->push_back((llama_token) out_ptrs[(size_t) i][k]);
+                }
+            }
+            return;
+        }
+
+        std::vector<int32_t> buf((size_t) std::max<int32_t>(1, n_max));
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.result) {
+                continue;
+            }
+            const int32_t req_max = std::min<int32_t>(dp.n_max > 0 ? dp.n_max : n_max, n_max);
+            if ((int32_t) buf.size() < req_max) buf.resize((size_t) req_max);
+            const int32_t * p_ptr = (dp.prompt && !dp.prompt->empty()) ? dp.prompt->data() : nullptr;
+            const int32_t   p_len = dp.prompt ? (int32_t) dp.prompt->size() : 0;
+            const int n_got = api->draft((int32_t) seq_id, p_ptr, p_len,
+                                         (int32_t) dp.id_last, (int32_t) dp.pos0,
+                                         req_max, buf.data());
+            dp.result->clear();
+            for (int i = 0; i < n_got && i < req_max; ++i) {
+                dp.result->push_back((llama_token) buf[(size_t) i]);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (api && api->on_accept) {
+            api->on_accept((int32_t) seq_id, (int32_t) n_accepted);
+        }
+    }
+};
+
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
@@ -3365,7 +3481,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,    params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr || spec_axera_dspark_native_available());
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3391,8 +3507,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
-                        config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                if (config.params.draft.ctx_dft == nullptr && spec_axera_dspark_native_available()) {
+                    impls.push_back(std::make_unique<common_speculative_impl_dspark_native>(
+                            config.params, n_seq, spec_axera_dspark_api()));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
+                            config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

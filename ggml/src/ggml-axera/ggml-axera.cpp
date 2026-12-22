@@ -6,6 +6,8 @@
 #include "models/model.h"
 #include "core/argmax_state.h"
 #include "core/dflash_bridge.h"
+#include "models/deepseek_v4_1_flash/dsv41_plan.h"
+#include "models/deepseek_v4_1_flash/dsv41_mp.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -259,7 +261,7 @@ static ggml_guid_t ggml_backend_axera_guid(void) {
     return &guid;
 }
 ggml_backend_t ggml_backend_axera_init(void) {
-    if (!axera_runtime_init()) {
+    if (!axera::axcl_multichip_env_active() && !axera_runtime_init()) {
         return nullptr;
     }
     return new ggml_backend{
@@ -288,6 +290,12 @@ static const char * ggml_backend_axera_device_get_description(ggml_backend_dev_t
 }
 
 static void ggml_backend_axera_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    if (axera::axcl_multichip_env_active()) {
+        // Multi-chip AXCL device memory is managed per-rank by mc_device_runtime (not single-chip CMM).
+        *free  = (size_t) 64ULL << 30;
+        *total = (size_t) 64ULL << 30;
+        return;
+    }
     axera_cmm_memory(free, total);
     GGML_UNUSED(dev);
 }
@@ -441,9 +449,18 @@ static const char * ggml_backend_axera_reg_get_name(ggml_backend_reg_t reg) {
 }
 
 static size_t ggml_backend_axera_reg_get_device_count(ggml_backend_reg_t reg) {
-    // This build exists to run models on the AX8860 NPU: a CPU run is never what was meant, so a missing or unusable
-    // kernel directory, or an NPU runtime that fails to start, is an error, never a silent CPU fallback. (A kernel file
-    // the manifest names but the directory lacks already aborts in the loader.)
+    // Multi-chip AXCL mode (GGML_AXERA_AOT_MANIFEST or GGML_AXERA_MC_WORLD > 1): bypass single-chip AX_SYS/AX_ENGINE.
+    if (axera::axcl_multichip_env_active()) {
+        if (!axera::kernels()) {
+            const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+            const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
+            axera_config_error("axera: multi-chip AXCL manifest load failed (GGML_AXERA_AOT_MANIFEST=%s, "
+                               "GGML_AXERA_KERNEL_DIR=%s)\n",
+                               aot ? aot : "", dir ? dir : "");
+        }
+        return 1;
+    }
+    // Single-chip AX8860 path: unchanged.
     const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
     if (!dir || !dir[0]) {
         axera_config_error("axera: GGML_AXERA_KERNEL_DIR is not set; set it to the package's kernels directory "
@@ -492,25 +509,27 @@ static axera::model * ggml_backend_axera_resolve_state_model(const ggml_backend_
 // checkpoint / prompt-cache restore restores what the kernels read (KV pages, recurrent state, page restart point).
 // Each leaf sub-model is owned by at most one backend so shared target/MTP contexts never duplicate a blob while
 // independent target + DFlash contexts each save and restore their own state cleanly.
-static size_t ggml_backend_axera_state_size(ggml_backend_t backend, uint32_t flags) {
+static size_t ggml_backend_axera_state_size(ggml_backend_t backend, int32_t seq_id, uint32_t flags) {
     auto *         ctx = (ggml_backend_axera_context *) backend->context;
     axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
     if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
         return 0;
     }
-    return sm->state_size(flags);
+    return sm->state_seq_size(seq_id, flags);
 }
 
-static size_t ggml_backend_axera_state_write(ggml_backend_t backend, void * dst, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_write(ggml_backend_t backend, int32_t seq_id, void * dst, size_t size,
+                                             uint32_t flags) {
     auto *         ctx = (ggml_backend_axera_context *) backend->context;
     axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
     if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
         return 0;
     }
-    return sm->state_write(dst, size, flags);
+    return sm->state_seq_write(seq_id, dst, size, flags);
 }
 
-static size_t ggml_backend_axera_state_read(ggml_backend_t backend, const void * src, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_read(ggml_backend_t backend, int32_t seq_id, const void * src, size_t size,
+                                            uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     if (!ctx) {
         return 0;
@@ -524,7 +543,24 @@ static size_t ggml_backend_axera_state_read(ggml_backend_t backend, const void *
     }
     axera::model * sm = ctx->model->state_adapter_for_blob(src, size);
     ctx->state_model  = sm;
-    return sm ? sm->state_read(src, size, flags) : 0;
+    return sm ? sm->state_seq_read(seq_id, src, size, flags) : 0;
+}
+
+static void ggml_backend_axera_memory_seq_rm(ggml_backend_t backend, int32_t seq_id, int32_t p0, int32_t p1) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_rm(seq_id, p0, p1);
+    }
+}
+
+static void ggml_backend_axera_memory_seq_cp(ggml_backend_t backend, int32_t seq_id_src, int32_t seq_id_dst,
+                                             int32_t p0, int32_t p1) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
@@ -570,12 +606,32 @@ static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t 
 }
 
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
+    if (axera::axcl_multichip_env_active()) {
+        if (const char * e = std::getenv("GGML_AXERA_MAX_SLOTS")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 8) {
+                return (uint32_t) v;
+            }
+        }
+        return 8u;
+    }
     const axera::manifest * m = axera::kernels();
     if (m && m->has("decode.batch")) {
         const auto & ins = m->kernels.at("decode.batch").in;
+        // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
+        // model's own GDN layer count from its prefill kernel
+        uint32_t gdn_layers = 30;
+        if (m->model == "qwen38_27b" && m->has("prefill")) {
+            for (const auto & d : m->kernels.at("prefill").in) {
+                if (d.name == "b0_attn_state_in" && !d.shape.empty() && d.shape[0] > 0) {
+                    gdn_layers = (uint32_t) d.shape[0];
+                    break;
+                }
+            }
+        }
         for (const auto & d : ins) {
             if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
-                return (uint32_t) (d.shape[0] / 30);
+                return (uint32_t) (d.shape[0] / gdn_layers);
             }
         }
         for (const auto & d : ins) {
@@ -899,6 +955,12 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_state_read") == 0) {
         return (void *) ggml_backend_axera_state_read;
     }
+    if (strcmp(name, "ggml_backend_memory_seq_rm") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_rm;
+    }
+    if (strcmp(name, "ggml_backend_memory_seq_cp") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_cp;
+    }
     if (strcmp(name, "ggml_backend_state_flush") == 0) {
         return (void *) ggml_backend_axera_state_flush;
     }
@@ -949,6 +1011,12 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_axera_dflash") == 0) {
         return (void *) &g_axera_dflash;
+    }
+    if (strcmp(name, "ggml_backend_axera_dspark_draft") == 0) {
+        return const_cast<void *>(axera::dsv41_dspark_draft_c_api());
+    }
+    if (strcmp(name, "ggml_backend_axera_mp_worker_main") == 0) {
+        return (void *) axera::dsv41_mp_worker_main;
     }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;

@@ -116,6 +116,30 @@ struct composite final : model {
         return llm ? llm->state_read(src, size, flags) : 0;
     }
 
+    size_t state_seq_size(int32_t seq_id, uint32_t flags) const override {
+        return llm ? llm->state_seq_size(seq_id, flags) : 0;
+    }
+
+    size_t state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) override {
+        return llm ? llm->state_seq_write(seq_id, dst, size, flags) : 0;
+    }
+
+    size_t state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) override {
+        return llm ? llm->state_seq_read(seq_id, src, size, flags) : 0;
+    }
+
+    void memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->memory_seq_rm(seq_id, p0, p1);
+        }
+    }
+
+    void memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        }
+    }
+
     int last_state_status() const override {
         return llm ? llm->last_state_status() : 0;
     }
@@ -208,6 +232,7 @@ constexpr adapter_row adapters[] = {
     // the base LM is on the NPU only with its prefill kernel (else llama.cpp runs it on the CPU): see model_caps_of
     { "voxcpm2_base",   make_phase_dense,    nullptr,                   false, false, false, false },
     { "hymt",           make_hymt,           nullptr,                   true,  false, false, false },
+    { "deepseek_v4_1_flash", make_deepseek_v4_1_flash, nullptr,     true,  true,  false, true  },
 };
 
 const adapter_row & adapter_of(const manifest & m) {

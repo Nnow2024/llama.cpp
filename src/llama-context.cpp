@@ -13,6 +13,7 @@
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -24,11 +25,37 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 
 static int llama_backend_state_status(ggml_backend_t backend);
+
+static std::mutex g_llama_mem_ctx_mu;
+static std::unordered_map<const llama_memory_i *, llama_context *> g_llama_mem_ctx;
+
+static void llama_mem_ctx_register(const llama_memory_i * mem, llama_context * ctx) {
+    if (!mem) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    g_llama_mem_ctx[mem] = ctx;
+}
+
+static void llama_mem_ctx_unregister(const llama_memory_i * mem) {
+    if (!mem) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    g_llama_mem_ctx.erase(mem);
+}
+
+static llama_context * llama_mem_ctx_find(const llama_memory_i * mem) {
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    auto it = g_llama_mem_ctx.find(mem);
+    return it != g_llama_mem_ctx.end() ? it->second : nullptr;
+}
 
 //
 // llama_context
@@ -197,6 +224,9 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    if (model.hparams.dsv4_external_weights && cparams.n_rs_seq == 0) {
+        cparams.n_rs_seq = 8;
+    }
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -662,9 +692,13 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    llama_mem_ctx_register(memory.get(), this);
 }
 
 llama_context::~llama_context() {
+    llama_mem_ctx_unregister(memory.get());
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -1865,6 +1899,12 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
     if (!enabled || (!prebuild_decode && n_tokens == 1) || !mctx || cparams.warmup || cparams.embeddings) {
         return no(!enabled ? "disabled" : (!prebuild_decode && n_tokens == 1) ? "disabled by caller" : !mctx ? "no memory context" :
                   cparams.warmup ? "warmup" : "embeddings");
+    }
+
+    // llama_kv_cache_dsv4 rejects bounded seq_rm(seq, p0, p1 >= 0) and partial rollback when n_rs_seq == 0;
+    // applying a dummy decode cell here would leave pos_max advanced by +1 and fail the next real batch.
+    if (dynamic_cast<const llama_kv_cache_dsv4 *>(memory.get()) != nullptr) {
+        return no("dsv4 memory");
     }
 
     llama_batch_ext nb(this);
@@ -4281,7 +4321,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
         memory->state_write(io, seq_id, flags);
     }
 
-    state_write_backends(io, flags);
+    state_write_backends(io, flags, seq_id);
 
     return io.n_bytes();
 }
@@ -4291,7 +4331,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         memory->state_read(io, seq_id, flags);
     }
 
-    state_read_backends(io, flags);
+    state_read_backends(io, flags, seq_id);
 
     return io.n_bytes();
 }
@@ -4302,22 +4342,22 @@ static int llama_backend_state_status(ggml_backend_t backend) {
     return status_fn ? status_fn(backend) : 0;
 }
 
-void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags) {
+void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags, llama_seq_id seq_id) {
     uint32_t count = 0;
     for (auto & backend : backends) {
-        auto * size_fn = (size_t (*)(ggml_backend_t, uint32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_size");
-        if (size_fn && size_fn(backend.get(), flags) > 0) {
+        auto * size_fn = (size_t (*)(ggml_backend_t, int32_t, uint32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_size");
+        if (size_fn && size_fn(backend.get(), (int32_t) seq_id, flags) > 0) {
             ++count;
         }
     }
     io.write(&count, sizeof(count));
     for (uint32_t i = 0; i < backends.size(); ++i) {
         ggml_backend_t backend = backends[i].get();
-        auto * size_fn = (size_t (*)(ggml_backend_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_size");
+        auto * size_fn = (size_t (*)(ggml_backend_t, int32_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_size");
         if (!size_fn) {
             continue;
         }
-        const size_t size = size_fn(backend, flags);
+        const size_t size = size_fn(backend, (int32_t) seq_id, flags);
         if (size == 0) {
             continue;
         }
@@ -4328,14 +4368,14 @@ void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_
             io.write(nullptr, size);  // (the dummy writer only counts)
             continue;
         }
-        auto * write_fn = (size_t (*)(ggml_backend_t, void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_write");
+        auto * write_fn = (size_t (*)(ggml_backend_t, int32_t, void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_write");
         std::vector<uint8_t> data;
         uint8_t * dst = io.reserve(size);
         if (!dst) {
             data.resize(size);
             dst = data.data();
         }
-        const size_t written = write_fn ? write_fn(backend, dst, size, flags) : 0;
+        const size_t written = write_fn ? write_fn(backend, (int32_t) seq_id, dst, size, flags) : 0;
         if (written != size) {
             throw std::runtime_error(format("backend %u wrote %zu of %zu state bytes", i, written, size));
         }
@@ -4354,7 +4394,7 @@ void llama_context::state_flush_backends() {
     }
 }
 
-void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_flags flags) {
+void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_flags flags, llama_seq_id seq_id) {
     uint32_t count = 0;
     io.read(&count, sizeof(count));
     for (uint32_t n = 0; n < count; ++n) {
@@ -4366,7 +4406,7 @@ void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_fl
             throw std::runtime_error(format("invalid backend state entry %u/%" PRIu64, i, size));
         }
         ggml_backend_t backend = backends[i].get();
-        auto * read_fn = (size_t (*)(ggml_backend_t, const void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_read");
+        auto * read_fn = (size_t (*)(ggml_backend_t, int32_t, const void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_read");
         if (!read_fn) {
             throw std::runtime_error(format("backend %u has state data but no state reader", i));
         }
@@ -4377,8 +4417,24 @@ void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_fl
             io.read(data.data(), data.size());
             src = data.data();
         }
-        if (read_fn(backend, src, (size_t) size, flags) != size) {
+        if (read_fn(backend, (int32_t) seq_id, src, (size_t) size, flags) != size) {
             throw std::runtime_error(format("backend %u failed to restore its state", i));
+        }
+    }
+}
+
+void llama_context::notify_backends_memory_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    for (auto & backend : backends) {
+        if (auto * fn = (void (*)(ggml_backend_t, int32_t, int32_t, int32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_memory_seq_rm")) {
+            fn(backend.get(), (int32_t) seq_id, (int32_t) p0, (int32_t) p1);
+        }
+    }
+}
+
+void llama_context::notify_backends_memory_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    for (auto & backend : backends) {
+        if (auto * fn = (void (*)(ggml_backend_t, int32_t, int32_t, int32_t, int32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_memory_seq_cp")) {
+            fn(backend.get(), (int32_t) seq_id_src, (int32_t) seq_id_dst, (int32_t) p0, (int32_t) p1);
         }
     }
 }
@@ -5130,6 +5186,9 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+    if (auto * ctx = llama_mem_ctx_find(mem)) {
+        ctx->notify_backends_memory_seq_rm(-1, 0, -1);
+    }
 }
 
 bool llama_memory_seq_rm(
@@ -5141,7 +5200,17 @@ bool llama_memory_seq_rm(
         return true;
     }
 
-    return mem->seq_rm(seq_id, p0, p1);
+    const bool ok = mem->seq_rm(seq_id, p0, p1);
+    if (ok) {
+        if (auto * ctx = llama_mem_ctx_find(mem)) {
+            if (seq_id >= 0 && mem->seq_pos_max(seq_id) < 0) {
+                ctx->notify_backends_memory_seq_rm(seq_id, 0, -1);
+            } else {
+                ctx->notify_backends_memory_seq_rm(seq_id, p0, p1);
+            }
+        }
+    }
+    return ok;
 }
 
 void llama_memory_seq_cp(
@@ -5155,6 +5224,9 @@ void llama_memory_seq_cp(
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (auto * ctx = llama_mem_ctx_find(mem)) {
+        ctx->notify_backends_memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_memory_seq_keep(
@@ -5178,6 +5250,11 @@ void llama_memory_seq_add(
     }
 
     mem->seq_add(seq_id, p0, p1, delta);
+    if (delta != 0) {
+        if (auto * ctx = llama_mem_ctx_find(mem)) {
+            ctx->notify_backends_memory_seq_rm(seq_id, p0 < 0 ? 0 : p0, -1);
+        }
+    }
 }
 
 void llama_memory_seq_div(
