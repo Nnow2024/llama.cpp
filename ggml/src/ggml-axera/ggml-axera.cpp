@@ -750,6 +750,14 @@ static void dflash_set_skip_prefill_taps_c(int skip) {
     axera::dflash_bridge_set_skip_prefill_taps(skip != 0);
 }
 
+static void dflash_set_slot_rem_after_c(int32_t seq_id, int32_t rem_after) {
+    axera::dflash_bridge_set_slot_rem_after(seq_id, rem_after);
+}
+
+static void dflash_clear_slot_rem_after_c(void) {
+    axera::dflash_bridge_clear_slot_rem_after();
+}
+
 static const ggml_axera_dflash g_axera_dflash = {
     /* .active                = */ dflash_active_c,
     /* .configure             = */ dflash_configure_c,
@@ -760,6 +768,8 @@ static const ggml_axera_dflash g_axera_dflash = {
     /* .take_draft_ids        = */ dflash_take_draft_ids_c,
     /* .max_ctx_rows          = */ dflash_max_ctx_rows_c,
     /* .set_skip_prefill_taps = */ dflash_set_skip_prefill_taps_c,
+    /* .set_slot_rem_after    = */ dflash_set_slot_rem_after_c,
+    /* .clear_slot_rem_after  = */ dflash_clear_slot_rem_after_c,
 };
 
 uint32_t axera_n_seq_max() {

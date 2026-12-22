@@ -1184,14 +1184,18 @@ output_head::combined_multi * output_head::pick_combined4(int T) {
             return &e;
         }
     }
-    // Prefer the smallest kernel with R >= T so single-call direct_xb works for all T in 2..16 (e.g. T=9..15 -> R=16).
-    for (auto & e : c4) {
-        if (e.R >= T && (!best || e.R < best->R)) {
-            best = &e;
+    // Prefer the smallest kernel with R >= T only for T <= 16 (e.g. T=9..15 -> R=16).
+    // For T > 16 (e.g. 3-slot verify T=24), prefer the largest kernel with R <= T (R=16 -> 16+8)
+    // to avoid padded R=32 verify32 degradation.
+    if (T <= 16) {
+        for (auto & e : c4) {
+            if (e.R >= T && (!best || e.R < best->R)) {
+                best = &e;
+            }
         }
-    }
-    if (best) {
-        return best;
+        if (best) {
+            return best;
+        }
     }
     // For T > max(R) (e.g. T=32 for 4x8), pick the largest kernel with R <= T.
     for (auto & e : c4) {

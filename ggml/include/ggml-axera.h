@@ -99,6 +99,9 @@ typedef struct ggml_axera_dflash {
     int32_t (*max_ctx_rows)(void);
     // Runtime flag (zero graph topology change) to skip non-tail prefill tap copies/projections.
     void (*set_skip_prefill_taps)(int skip);
+    // Per-slot remaining prompt tokens after the current sub-batch (for exact tail-only tap routing).
+    void (*set_slot_rem_after)(int32_t seq_id, int32_t rem_after);
+    void (*clear_slot_rem_after)(void);
 } ggml_axera_dflash;
 
 // Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),

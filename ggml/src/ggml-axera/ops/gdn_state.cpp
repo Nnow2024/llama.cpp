@@ -78,6 +78,9 @@ void gdn_state::state_save(uint8_t * dst) {
 }
 
 bool gdn_state::state_load(const uint8_t * src) {
+    if (!ST) {
+        return !src;
+    }
     axera_timer tl("state load");
     const bool  had_snapshot = cur_set >= 0;
     ver_set                  = -1;
@@ -578,13 +581,16 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
         if (o.page_end) {
             o.page_end();
         }
-        axera_timer       to("prefill out rows");
-        const axera_cmm & po = P->OUT[P->result];
-        po->invalidate(po->vir, (size_t) v * H * sizeof(ggml_bf16_t));
-        axera_host_pool().run(v - std::max(0, out0 - r0), [&](int64_t i) {
-            const int r = std::max(0, out0 - r0) + (int) i;
-            ggml_bf16_to_fp32_row((const ggml_bf16_t *) po->vir + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
-        });
+        const int r_beg = std::clamp(out0 - r0, 0, v);
+        if (r_beg < v) {
+            axera_timer       to("prefill out rows");
+            const axera_cmm & po = P->OUT[P->result];
+            po->invalidate(po->vir, (size_t) v * H * sizeof(ggml_bf16_t));
+            axera_host_pool().run(v - r_beg, [&](int64_t i) {
+                const int r = r_beg + (int) i;
+                ggml_bf16_to_fp32_row((const ggml_bf16_t *) po->vir + (size_t) r * H, h.data() + (size_t) (r0 + r - out0) * H, H);
+            });
+        }
     }
 }
 

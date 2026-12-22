@@ -15,6 +15,9 @@
 
 #include <cmath>
 #include <thread>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace axera {
 namespace {
@@ -329,6 +332,9 @@ ggml_status qwen35_vit_full::compute(ggml_cgraph * g) {
     if (ggml_backend_buffer_is_axera(out->buffer)) {
         ((ggml_backend_axera_buffer_context *) out->buffer->context)->flush(out->data, bytes);
     }
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
     return GGML_STATUS_SUCCESS;
 }
 

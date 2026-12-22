@@ -1278,6 +1278,62 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2 && !is_lilicorr);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        // Prewarm Draft (ctx_inject + draft) and Target (with DFlash taps active) once at startup so Request #1
+        // never pays ~3s NPU handle creation / NVFP4 fc quantization inside prompt eval time (even under --no-warmup).
+        if (!is_lilicorr) {
+            if (const ggml_axera_dflash * df = spec_axera_dflash_api(); df && df->active && df->active()) {
+                const char * pw_env = std::getenv("LLAMA_DFLASH_PREWARM");
+                if (!pw_env || std::atoi(pw_env) != 0) {
+                    const int64_t t_pw0 = ggml_time_us();
+                    std::vector<float> zero_feat((size_t) n_embd_enc, 0.0f);
+                    const llama_pos pos0[4] = { 0, 0, 0, 0 };
+
+                    llama_set_warmup(ctx_dft, true);
+                    llama_set_dummy_batch(ctx_dft, true);
+                    batch_inject.clear();
+                    batch_inject.add_embd({ zero_feat.data(), 1, (size_t) n_embd_enc }, pos0, 0, false);
+                    llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    llama_synchronize(ctx_dft);
+                    llama_memory_clear(llama_get_memory(ctx_dft), true);
+                    if (df->seq_rm) {
+                        df->seq_rm(0, 0);
+                    }
+
+                    batch.clear();
+                    const int32_t pw_n = std::max<int32_t>(1, block_size);
+                    for (int32_t i = 0; i < pw_n; ++i) {
+                        batch.add(mask_token_id >= 0 ? mask_token_id : 0, i, 0, !is_dflash2 && !is_lilicorr);
+                    }
+                    llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    llama_synchronize(ctx_dft);
+                    llama_set_dummy_batch(ctx_dft, false);
+                    llama_set_warmup(ctx_dft, false);
+                    batch.clear();
+                    batch_inject.clear();
+                    llama_memory_clear(llama_get_memory(ctx_dft), true);
+                    if (df->seq_rm) {
+                        df->seq_rm(0, 0);
+                    }
+
+                    common_batch bt_pw(ctx_tgt);
+                    bt_pw.add(0, 0, 0, true);
+                    llama_set_warmup(ctx_tgt, true);
+                    llama_set_dummy_batch(ctx_tgt, true);
+                    llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, bt_pw.get());
+                    llama_synchronize(ctx_tgt);
+                    llama_set_dummy_batch(ctx_tgt, false);
+                    llama_set_warmup(ctx_tgt, false);
+                    llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                    if (df->seq_rm) {
+                        df->seq_rm(0, 0);
+                    }
+                    LOG_INF("%s: prewarmed DFlash target + draft NPU handles in %.1f ms (zero_copy=%d)\n",
+                            __func__, (ggml_time_us() - t_pw0) / 1000.0,
+                            df->zero_copy_taps ? df->zero_copy_taps() : 0);
+                }
+            }
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
@@ -1379,21 +1435,41 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     }
                     if (df->commit_context(seq_id, i_batch_beg[seq_id], n_rows, pos_v.data())) {
                         // Advance ctx_dft's KV cache metadata cleanly without building/running batch_inject.
-                        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
-                            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
-                            batch_inject.clear();
-                            for (int32_t i = 0; i < n_chunk; ++i) {
-                                const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
-                                batch_inject.add(0, p, seq_id, false);
+                        // M-RoPE image spans pin hundreds of tokens to the same pos[0]; deduplicate strictly
+                        // non-increasing pos[0] so chunking by a small n_ubatch never splits an equal-pos run
+                        // across ubatch boundaries (which violates M-RoPE's X < Y check).
+                        llama_pos last_p = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                        batch_inject.clear();
+                        auto flush_meta = [&]() -> bool {
+                            if (batch_inject.size() == 0) {
+                                return true;
                             }
                             llama_set_process_meta_only(ctx_dft, true);
                             const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                             llama_set_process_meta_only(ctx_dft, false);
                             if (rc != 0) {
-                                LOG_ERR("%s: meta-only llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                        __func__, rc, (int) n_chunk, (int) offset);
+                                LOG_ERR("%s: meta-only llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n",
+                                        __func__, rc, (int) batch_inject.size());
                                 return false;
                             }
+                            batch_inject.clear();
+                            return true;
+                        };
+                        for (int32_t i = 0; i < n_rows; ++i) {
+                            const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + i].pos[0];
+                            if (p <= last_p) {
+                                continue;
+                            }
+                            last_p = p;
+                            batch_inject.add(0, p, seq_id, false);
+                            if ((int32_t) batch_inject.size() >= n_ubatch) {
+                                if (!flush_meta()) {
+                                    return false;
+                                }
+                            }
+                        }
+                        if (!flush_meta()) {
+                            return false;
                         }
                         continue;
                     }
@@ -3350,6 +3426,14 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
+        // Block-draft decoders only ever decode <= n_parallel * (n_max + 1) tokens per step (and context
+        // injection already chunks by llama_n_ubatch(ctx_dft)). Inheriting a 4096-token target n_ubatch
+        // causes sched_reserve() to allocate a ~3.8 GiB [n_vocab, 4096] FP32 logits buffer in backend memory.
+        if (params_spec.n_ubatch <= 0) {
+            const int32_t cap_ub = std::max<int32_t>(64, result.n_outputs_max);
+            result.n_ubatch = std::min<int32_t>(result.n_ubatch, cap_ub);
+            result.n_batch  = std::max<int32_t>(result.n_ubatch, std::min<int32_t>(result.n_batch, 256));
+        }
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
         }

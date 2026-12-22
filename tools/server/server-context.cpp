@@ -5802,35 +5802,48 @@ private:
             return reg ? (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash") : nullptr;
         }();
         bool skip_nontail_taps = false;
-        if (skip_nontail_en && spec && !has_output && !batch.has_embd() && ax_df && ax_df->max_ctx_rows && ax_df->set_skip_prefill_taps) {
+        bool has_slot_rem      = false;
+        if (skip_nontail_en && spec && !batch.has_embd() && ax_df && ax_df->max_ctx_rows && ax_df->set_skip_prefill_taps) {
             const int32_t max_ctx = ax_df->max_ctx_rows();
             if (max_ctx > 0 && batch.view.size() > 0) {
-                bool all_nontail = true;
+                bool all_nontail = !has_output;
                 std::map<int32_t, int32_t> slot_max_pos;
+                std::map<int32_t, bool>    slot_all_prompt;
                 for (int i = off; i < off + batch.view.size(); ++i) {
                     const auto & bt = batch.tokens[i];
-                    if (!bt.is_prompt || bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size()) {
+                    if (bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size()) {
                         all_nontail = false;
-                        break;
+                        continue;
+                    }
+                    if (!bt.is_prompt) {
+                        all_nontail = false;
+                        slot_all_prompt[bt.id_slot] = false;
+                        continue;
+                    }
+                    if (slot_all_prompt.find(bt.id_slot) == slot_all_prompt.end()) {
+                        slot_all_prompt[bt.id_slot] = true;
                     }
                     auto it = slot_max_pos.find(bt.id_slot);
                     if (it == slot_max_pos.end() || bt.pos[0] > it->second) {
                         slot_max_pos[bt.id_slot] = bt.pos[0];
                     }
                 }
-                if (all_nontail && !slot_max_pos.empty()) {
-                    for (const auto & kv : slot_max_pos) {
-                        const server_slot & sl = slots[kv.first];
-                        if (!sl.task || !sl.spec_dflash) {
-                            all_nontail = false;
-                            break;
-                        }
-                        const int32_t rem_after = (int32_t) sl.task->n_tokens() - (kv.second + 1);
-                        if (rem_after < max_ctx) {
-                            all_nontail = false;
-                            break;
-                        }
+                for (const auto & kv : slot_max_pos) {
+                    const server_slot & sl = slots[kv.first];
+                    if (!sl.task || !sl.spec_dflash || !slot_all_prompt[kv.first]) {
+                        all_nontail = false;
+                        continue;
                     }
+                    const int32_t rem_after = std::max<int32_t>(0, (int32_t) sl.task->n_tokens() - (kv.second + 1));
+                    if (ax_df->set_slot_rem_after) {
+                        ax_df->set_slot_rem_after(kv.first, rem_after);
+                        has_slot_rem = true;
+                    }
+                    if (rem_after < max_ctx) {
+                        all_nontail = false;
+                    }
+                }
+                if (!slot_max_pos.empty()) {
                     skip_nontail_taps = all_nontail;
                 }
             }
@@ -5878,6 +5891,9 @@ private:
         }
         if (skip_nontail_taps) {
             ax_df->set_skip_prefill_taps(0);
+        }
+        if (has_slot_rem && ax_df->clear_slot_rem_after) {
+            ax_df->clear_slot_rem_after();
         }
 
         if (ret != 0) {

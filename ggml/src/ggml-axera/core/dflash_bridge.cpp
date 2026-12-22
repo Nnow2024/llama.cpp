@@ -34,6 +34,7 @@ struct bridge_state {
     int32_t              block_size   = 0;
     int32_t              max_ctx_rows      = 0;
     bool                 skip_prefill_taps = false;
+    std::map<int32_t, int32_t> slot_rem_after;
 
     std::map<int32_t, slot_taps> slots;
 
@@ -156,6 +157,25 @@ bool dflash_bridge_skip_prefill_taps() {
     return s.skip_prefill_taps;
 }
 
+void dflash_bridge_set_slot_rem_after(int32_t seq_id, int32_t rem_after) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.slot_rem_after[seq_id] = std::max<int32_t>(0, rem_after);
+}
+
+void dflash_bridge_clear_slot_rem_after() {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.slot_rem_after.clear();
+}
+
+int32_t dflash_bridge_slot_rem_after(int32_t seq_id) {
+    auto & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.slot_rem_after.find(seq_id);
+    return it != s.slot_rem_after.end() ? it->second : 0;
+}
+
 bool dflash_bridge_zero_copy_taps() {
     if (env_zero_copy_disabled()) {
         return false;
@@ -218,6 +238,12 @@ bool dflash_bridge_stage_prefill_chunk(const dflash_tap_cmm & chunk_taps, int32_
     }
     sl.staged_ctx_raw.insert(sl.staged_ctx_raw.end(), chunk_ctx.begin(), chunk_ctx.end());
     sl.staged_rows    += live_rows;
+    if (s.max_ctx_rows > 0 && sl.staged_rows > s.max_ctx_rows) {
+        const int32_t drop = sl.staged_rows - s.max_ctx_rows;
+        sl.staged_ctx_raw.erase(sl.staged_ctx_raw.begin(),
+                                sl.staged_ctx_raw.begin() + (ptrdiff_t) drop * chunk_taps.hidden);
+        sl.staged_rows = s.max_ctx_rows;
+    }
     sl.has_staged_ctx  = true;
     sl.has_vtaps       = false;
     return true;
@@ -257,6 +283,12 @@ bool dflash_bridge_stage_prefill_mixed(const dflash_tap_cmm & chunk_taps, int32_
         const auto end = beg + (ptrdiff_t) row_lens[i] * H;
         sl.staged_ctx_raw.insert(sl.staged_ctx_raw.end(), beg, end);
         sl.staged_rows    += row_lens[i];
+        if (s.max_ctx_rows > 0 && sl.staged_rows > s.max_ctx_rows) {
+            const int32_t drop = sl.staged_rows - s.max_ctx_rows;
+            sl.staged_ctx_raw.erase(sl.staged_ctx_raw.begin(),
+                                    sl.staged_ctx_raw.begin() + (ptrdiff_t) drop * H);
+            sl.staged_rows = s.max_ctx_rows;
+        }
         sl.has_staged_ctx  = true;
         sl.has_vtaps       = false;
     }
@@ -289,7 +321,10 @@ bool dflash_bridge_commit_context(int32_t row_beg, int32_t n_rows, const int32_t
             use_staged  = true;
             s_rows      = it->second.staged_rows;
             s_hidden    = it->second.staged_hidden;
-            staged_copy = it->second.staged_ctx_raw;
+            staged_copy = std::move(it->second.staged_ctx_raw);
+            it->second.staged_ctx_raw.clear();
+            it->second.staged_rows    = 0;
+            it->second.has_staged_ctx = false;
         } else {
             return false;
         }
@@ -374,6 +409,7 @@ void dflash_bridge_reset_for_test() {
     s.block_size   = 0;
     s.max_ctx_rows = 0;
     s.slots.clear();
+    s.slot_rem_after.clear();
     s.skip_prefill_taps = false;
     s.greedy_draft = false;
     s.draft_ids.clear();

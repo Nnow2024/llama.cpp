@@ -30,6 +30,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <limits>
 #include <map>
 #include <memory>
@@ -764,9 +767,17 @@ struct dflash_model final : model {
             }
             GGML_LOG_INFO("axera dflash: bound multi-slot draft %s (S=%d, rows=%d)\n", role, S, S * B);
         };
-        bind_multi("dflash.draft4", 4, draft4);
-        bind_multi("dflash.draft8", 8, draft8);
+        const int max_s = std::max(1, (int) axera_n_seq_max());
+        if (max_s >= 2) {
+            bind_multi("dflash.draft4", 4, draft4);
+        }
+        if (max_s >= 5) {
+            bind_multi("dflash.draft8", 8, draft8);
+        }
         axera_bank_sum("dflash", banks);
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
     }
 
     // Quantize fc.weight [H, K_taps * H] once into per-tap NVFP4 CMM banks and bind optional dflash.fc / dflash.fc_prefill.
@@ -853,6 +864,8 @@ struct dflash_model final : model {
             const kernel & fpk = man.get("dflash.fc_prefill");
             FC_PRE_ROWS = (int) (fpk.out_bytes("ctx_raw") / ((size_t) H * sizeof(ggml_bf16_t)));
             FC_PRE_TAPS = axera_cmm_alloc(fpk.in_bytes("dflash_taps"));
+            memset(FC_PRE_TAPS->vir, 0, FC_PRE_TAPS->size);
+            FC_PRE_TAPS->flush();
             FC_OUT_T256 = axera_cmm_alloc(fpk.out_bytes("ctx_raw"));
             fc_pre_call   = {};
             fc_pre_call.k = &fpk;
