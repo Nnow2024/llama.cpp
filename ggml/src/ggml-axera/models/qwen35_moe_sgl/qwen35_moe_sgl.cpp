@@ -387,6 +387,15 @@ class qwen35_moe_sgl final : public model, public seq_model {
     void                    kvd_finish(size_t page0, size_t pages_end);  // the pages [page0, pages_end) are in the blob on return
     void                    kvd_loop();
     void                    state_flush() override { kvd_finish(0, SIZE_MAX); }
+    void                    state_commit(int64_t n_cells) override {
+        if (bdec.k && axera_n_seq_max() <= 1 && !slot_ver.empty()) {
+            auto & sv = slot_ver[0];
+            if (sv.ver_c0 >= 0 && n_cells > sv.ver_c0 && n_cells <= sv.ver_c0 + sv.ver_n) {
+                slot_commit_verify(0, n_cells);
+                slot_cell[0] = n_cells;
+            }
+        }
+    }
     // The full states written lately and, per page, whether the pools still hold that state's page. A restore of
     // one of them copies back only the pages written since: after a short side request that is a few pages of a
     // long conversation's hundreds.
@@ -2555,7 +2564,7 @@ size_t qwen35_moe_sgl::slot0_state_read(const void * src, size_t size, uint32_t 
     slot_cell[0]        = h.slot_cell;
     slot_last_t[0]      = h.slot_last_t;
     indices_loaded_slot = -1;
-    dflash_bridge_seq_rm(0, partial ? (int32_t) h.slot_cell : 0);
+    dflash_bridge_seq_rm(partial ? (int32_t) h.slot_cell : 0, 0);
     return need;
 }
 

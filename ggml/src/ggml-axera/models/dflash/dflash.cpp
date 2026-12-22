@@ -916,15 +916,28 @@ struct dflash_model final : model {
     }
 
     void bridge_seq_rm(int32_t seq_id, int32_t pos_from) {
-        auto & kvl = s_kv_len(seq_id);
+        auto & kvl  = s_kv_len(seq_id);
+        auto & pn   = s_pend_n(seq_id);
+        auto & pcmm = s_pend_cmm(seq_id);
         if (pos_from <= 0) {
-            kvl                = 0;
-            s_pend_n(seq_id)   = 0;
-            s_pend_cmm(seq_id) = false;
-        } else if ((int64_t) pos_from < kvl) {
-            kvl                = pos_from;
-            s_pend_n(seq_id)   = 0;
-            s_pend_cmm(seq_id) = false;
+            kvl  = 0;
+            pn   = 0;
+            pcmm = false;
+            return;
+        }
+        if ((int64_t) pos_from < kvl) {
+            kvl = pos_from;
+        }
+        if (pn > 0) {
+            const auto & ppos = s_pend_pos(seq_id);
+            int          keep = 0;
+            while (keep < pn && keep < (int) ppos.size() && ppos[(size_t) keep] < pos_from) {
+                ++keep;
+            }
+            pn = keep;
+            if (pn == 0) {
+                pcmm = false;
+            }
         }
     }
 
@@ -2229,6 +2242,12 @@ struct dflash_model final : model {
         uint64_t page_b;
         uint64_t kv_bytes;
     };
+
+    void state_commit(int64_t n_cells) override {
+        if (axera_n_seq_max() <= 1 && n_cells >= 0) {
+            bridge_seq_rm(0, (int32_t) n_cells);
+        }
+    }
 
     size_t state_size(uint32_t flags) const override {
         if ((flags & state_flags_partial_only) || axera_n_seq_max() > 1 || !KV_POOL || L <= 0 || H <= 0 || B <= 0 ||

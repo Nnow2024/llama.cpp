@@ -2,6 +2,7 @@
 #include "../core/runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iterator>
 #include <mutex>
@@ -41,6 +42,7 @@ static std::vector<float>     g_chain_logits;
 static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
 static void *                 g_chain_direct_user = nullptr;
 static int                    g_chain_max = 0;
+static std::atomic<bool>      g_batch_all_greedy{ false };
 
 }  // namespace
 
@@ -124,28 +126,42 @@ int argmax_chain_max() {
     return g_chain_max;
 }
 
+void argmax_set_batch_all_greedy(bool all_greedy) {
+    g_batch_all_greedy.store(all_greedy, std::memory_order_release);
+}
+
+bool argmax_batch_all_greedy() {
+    return g_batch_all_greedy.load(std::memory_order_acquire);
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
-    v.enabled = false;
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
     v.R = 128;  // supports multi-slot verify batches up to 8x16 rows
-    v.pubs.clear();
-    v.suppress.clear();
-    if (ids && n > 0) {
-        v.suppress.assign(ids, ids + n);
-        std::sort(v.suppress.begin(), v.suppress.end());
-        v.suppress.erase(std::unique(v.suppress.begin(), v.suppress.end()), v.suppress.end());
-    }
+    const bool multi_slot = axera_n_seq_max() > 1;
     if (!enabled) {
+        if (!multi_slot) {
+            v.enabled = false;
+            v.pubs.clear();
+            v.suppress.clear();
+        }
         return 0;
     }
-    // A sampler is configured before the adapter loads the manifest. Request the fast path now; the combined head
-    // publishes rows once it runs, and a manifest without one simply never publishes (the caller then falls back to
-    // the full logits). Four is the largest head the model code binds, including MTP verify.
-    v.enabled = true;
+    std::vector<int32_t> next_sup;
+    if (ids && n > 0) {
+        next_sup.assign(ids, ids + n);
+        std::sort(next_sup.begin(), next_sup.end());
+        next_sup.erase(std::unique(next_sup.begin(), next_sup.end()), next_sup.end());
+    }
+    if (v.enabled && v.suppress == next_sup) {
+        return v.R;
+    }
+    v.pubs.clear();
+    v.suppress = std::move(next_sup);
+    v.enabled  = true;
     return v.R;
 }
 

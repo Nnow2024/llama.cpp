@@ -1273,10 +1273,11 @@ void output_head::run_combined4(ggml_cgraph * g, const graph_names & names, cons
                                                                    (size_t) logits->nb[1]);
     const int full_rows = (T / R) * R;
     const int tail_rows = T - full_rows;
-    // Skipping full-row invalidate/copy is only safe at -np 1 after argmax_publish() succeeds:
-    // under -np > 1 another slot may be non-greedy or call argmax_configure() mid-flight, and
-    // any !published fallback (suppressed token or rows > R) requires the full tail copy from h4.pad.
-    const bool skip_full_logits = published && axera::argmax_wanted() && axera_n_seq_max() <= 1;
+    // Skipping full-row invalidate/copy is safe only after argmax_publish() succeeds AND every output row
+    // in this batch is consumed by a pure NPU-argmax greedy sampler (-np 1, or -np > 1 all-greedy batch).
+    // Mixed greedy+sampled batches or !published fallbacks always invalidate/copy the full logits rows.
+    const bool skip_full_logits = published && axera::argmax_wanted() &&
+                                  (axera_n_seq_max() <= 1 || axera::argmax_batch_all_greedy());
     if (skip_full_logits) {
         // Greedy sampler only reads row[pids[r]] in argmax_take() to confirm freshness;
         // invalidating just that 64-byte cache line per row avoids an 8 MB full-logits invalidate.

@@ -68,6 +68,8 @@ typedef struct ggml_axera_argmax {
     int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
     // qwen4exp: largest draft chain the target verify kernel can consume, i.e. ver4_rows - 1; 0 if unknown
     int  (*chain_max_n)(void);
+    // multi-slot server hint: 1 iff every output row in the upcoming target batch uses a pure NPU-argmax greedy sampler
+    void (*set_batch_all_greedy)(int all_greedy);
 } ggml_axera_argmax;
 
 // Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address

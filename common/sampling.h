@@ -55,6 +55,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// true when the sampler uses fused NPU argmax with no per-token logit bias suppressions
+bool common_sampler_is_npu_argmax_pure(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

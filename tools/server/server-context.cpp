@@ -5839,6 +5839,27 @@ private:
             ax_df->set_skip_prefill_taps(1);
         }
 
+        static const ggml_axera_argmax * ax_am = []() -> const ggml_axera_argmax * {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_argmax") : nullptr;
+        }();
+        const bool set_argmax_hint = has_output && ax_am && ax_am->set_batch_all_greedy;
+        if (set_argmax_hint) {
+            bool all_greedy = true;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                const auto & bt = batch.tokens[i];
+                if (!bt.output) {
+                    continue;
+                }
+                if (bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size() ||
+                    !common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get())) {
+                    all_greedy = false;
+                    break;
+                }
+            }
+            ax_am->set_batch_all_greedy(all_greedy ? 1 : 0);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5848,6 +5869,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (set_argmax_hint) {
+            ax_am->set_batch_all_greedy(0);
+        }
         if (skip_nontail_taps) {
             ax_df->set_skip_prefill_taps(0);
         }
