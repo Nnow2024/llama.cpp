@@ -144,6 +144,11 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
             (rows == 5) ? rk.dspark_mtp_3l_super_t5 : (rows == 20 ? rk.dspark_mtp_3l_super_t20 : rk.dspark_mtp_3l_super_t40);
         if (!ksuper || !rw.mtp_loaded || rw.mtp_super_banks.empty() || !using_mxfp8_lm_head(r)) return false;
 
+        bool has_top256 = false;
+        for (const auto & on : ksuper->output_names) {
+            if (on == "out_top256_val") { has_top256 = true; break; }
+        }
+
         auto &     mb = bufs_vec[(size_t) r];
         const auto il = dsv41_mtp_input_slab_layout::make(rows, max_seqs, cfg_.hidden);
         if (!mb.allocated) {
@@ -189,10 +194,17 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
             mb.input_slab         = rt_.alloc(r, il.total_bytes);
             mb.pinned_input       = rt_.alloc_pinned_host(il.total_bytes);
             mb.pinned_input_bytes = il.total_bytes;
-            mb.logits_out         = rt_.alloc(r, log_bytes);
-            mb.allocated          = (mb.input_slab.ptr != nullptr && mb.logits_out.ptr != nullptr);
+            mb.uses_top256        = has_top256;
+            if (has_top256) {
+                mb.top256_val = rt_.alloc(r, (size_t) rows * 256u * sizeof(uint16_t));
+                mb.top256_idx = rt_.alloc(r, (size_t) rows * 256u * sizeof(int32_t));
+                mb.allocated  = (mb.input_slab.ptr != nullptr && mb.top256_val.ptr != nullptr && mb.top256_idx.ptr != nullptr);
+            } else {
+                mb.logits_out = rt_.alloc(r, log_bytes);
+                mb.allocated  = (mb.input_slab.ptr != nullptr && mb.logits_out.ptr != nullptr);
+                logits_host_vec[(size_t) r].resize((size_t) rows * (size_t) mtp_aux_.vocab_shard, 0);
+            }
             if (!mb.allocated) return false;
-            logits_host_vec[(size_t) r].resize((size_t) rows * (size_t) mtp_aux_.vocab_shard, 0);
         }
 
         void * p_vm = (max_seqs == 1) ? mb.valid_mask.ptr : slab_ptr_off(mb.input_slab.ptr, il.valid_mask);
@@ -215,7 +227,7 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
             { "cos",            { slab_ptr_off(mb.input_slab.ptr, il.cos), rot_bytes } },
             { "sin",            { slab_ptr_off(mb.input_slab.ptr, il.sin), rot_bytes } },
             { "valid",          { p_vm, (size_t) rows } },
-            { "window_kv_b",    { slab_ptr_off(mb.input_slab.ptr, il.window_kv[0]),    3u * wkv_bytes } },
+            { "window_kv_b",    { slab_ptr_off(mb.input_slab.ptr, il.window_kv[0]), 3u * wkv_bytes } },
             { "window_valid_b", { slab_ptr_off(mb.input_slab.ptr, il.window_valid[0]), 3u * wval_bytes } },
             { "head_norm",      { rw.mtp_norm.ptr, rw.mtp_norm.bytes } },
         };
@@ -226,9 +238,13 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
             in_sg["head_weight"] = { it->second.ptr, it->second.bytes };
         if (auto it = rw.lm_head.find("head_scale"); it != rw.lm_head.end() && it->second.ptr)
             in_sg["head_scale"] = { it->second.ptr, it->second.bytes };
-        const std::map<std::string, mc_io_tensor> out_sg = {
-            { "out_logits", { mb.logits_out.ptr, log_bytes } },
-        };
+        std::map<std::string, mc_io_tensor> out_sg;
+        if (mb.uses_top256) {
+            out_sg["out_top256_val"] = { mb.top256_val.ptr, (size_t) rows * 256u * sizeof(uint16_t) };
+            out_sg["out_top256_idx"] = { mb.top256_idx.ptr, (size_t) rows * 256u * sizeof(int32_t) };
+        } else {
+            out_sg["out_logits"] = { mb.logits_out.ptr, log_bytes };
+        }
 
         auto & plan           = plans_vec[(size_t) r];
         plan                  = {};
@@ -242,7 +258,8 @@ bool dsv41_rank_engine::build_mtp_batched_plan_impl(int                         
         }
         plan.ready = true;
         if (r == 0) {
-            std::fprintf(stderr, "[dsv41] Super-Graph MTP ACTIVE (B=%d, T=%d: 4 -> 1 launch)\n", max_seqs, rows);
+            std::fprintf(stderr, "[dsv41] Super-Graph MTP ACTIVE (B=%d, T=%d, top256=%d)\n",
+                         max_seqs, rows, mb.uses_top256 ? 1 : 0);
             std::fflush(stderr);
         }
     }
@@ -358,6 +375,42 @@ bool dsv41_rank_engine::dspark_proj_outputs_kv(int rank) const {
     return false;
 }
 
+bool dsv41_rank_engine::dspark_proj_has_rope(int rank) const {
+    if (!dspark_proj_outputs_kv(rank)) return false;
+    for (const auto * k : resolved_[(size_t) rank].dspark_main_proj) {
+        if (!k) continue;
+        for (const auto & in_n : k->input_names) {
+            if (in_n == "cos0") return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static vocab_shard_top1 dsv41_markov_shard_argmax_from_top256(const uint16_t * vals_bf16,
+                                                              const int32_t *  gids_i32,
+                                                              const float *    head_f32,
+                                                              const float *    prev_emb_f32,
+                                                              int              n_cand,
+                                                              int              v_shard,
+                                                              int              mrank,
+                                                              int              vocab_offset) {
+    vocab_shard_top1 res;
+    if (!vals_bf16 || !gids_i32 || !head_f32 || !prev_emb_f32 || n_cand <= 0 || v_shard <= 0 || mrank <= 0) return res;
+    float   bv = -1e38f;
+    int32_t bi = vocab_offset;
+    for (int i = 0; i < n_cand; ++i) {
+        const int32_t gid = gids_i32[i];
+        const int     loc = std::clamp(gid - vocab_offset, 0, v_shard - 1);
+        const float   sc  = bf16_to_f32(vals_bf16[i]) +
+                            dsv41_dot_f32(head_f32 + (size_t) loc * (size_t) mrank, prev_emb_f32, mrank);
+        if (sc > bv) { bv = sc; bi = gid; }
+    }
+    res.val = bv;
+    res.id  = bi;
+    return res;
+}
+
 // Wave-7 #3: Direct BF16 scatter + 32-dim RoPE from NPU-normalized out_mtp_kv [3, stride_rows, 512]
 // (0 CPU GEMM, 0 RMSNorm, 0 SHM, 0 cross-rank barrier).
 static void scatter_mtp_window_kv_bf16(int                                          nr,
@@ -370,23 +423,28 @@ static void scatter_mtp_window_kv_bf16(int                                      
                                        int                                          rope_max_pos,
                                        std::array<std::vector<uint16_t>, 3> &       win_kv,
                                        std::array<std::vector<uint8_t>, 3> &        win_val,
-                                       std::array<int32_t, DSV41_DSPARK_WIN_SIZE> & win_pos) {
+                                       std::array<int32_t, DSV41_DSPARK_WIN_SIZE> & win_pos,
+                                       bool                                         skip_rope = false) {
     for (int st = 0; st < DSV41_DSPARK_MTP_STAGES; ++st) {
         auto & wk = win_kv[(size_t) st];
         auto & wv = win_val[(size_t) st];
         for (int i = 0; i < nr; ++i) {
             const uint16_t * src   = kv_bf16 + ((size_t) st * (size_t) stride_rows + (size_t) (r0 + i)) * 512u;
-            const int        pos_i = std::clamp(apos + i, 0, rope_max_pos - 1);
             const int        wslot = (apos + i) % DSV41_DSPARK_WIN_SIZE;
             uint16_t *       dst   = wk.data() + (size_t) wslot * 512u;
-            std::memcpy(dst, src, 448u * sizeof(uint16_t));
-            const float * cos_r = rope_cos0.data() + (size_t) pos_i * 32u;
-            const float * sin_r = rope_sin0.data() + (size_t) pos_i * 32u;
-            for (int d = 0; d < 32; ++d) {
-                const float x0       = bf16_to_f32(src[448 + 2 * d]);
-                const float x1       = bf16_to_f32(src[448 + 2 * d + 1]);
-                dst[448 + 2 * d]     = f32_to_bf16(x0 * cos_r[d] - x1 * sin_r[d]);
-                dst[448 + 2 * d + 1] = f32_to_bf16(x0 * sin_r[d] + x1 * cos_r[d]);
+            if (skip_rope) {
+                std::memcpy(dst, src, 512u * sizeof(uint16_t));
+            } else {
+                const int     pos_i = std::clamp(apos + i, 0, rope_max_pos - 1);
+                std::memcpy(dst, src, 448u * sizeof(uint16_t));
+                const float * cos_r = rope_cos0.data() + (size_t) pos_i * 32u;
+                const float * sin_r = rope_sin0.data() + (size_t) pos_i * 32u;
+                for (int d = 0; d < 32; ++d) {
+                    const float x0       = bf16_to_f32(src[448 + 2 * d]);
+                    const float x1       = bf16_to_f32(src[448 + 2 * d + 1]);
+                    dst[448 + 2 * d]     = f32_to_bf16(x0 * cos_r[d] - x1 * sin_r[d]);
+                    dst[448 + 2 * d + 1] = f32_to_bf16(x0 * sin_r[d] + x1 * cos_r[d]);
+                }
             }
             wv[(size_t) wslot] = 1u;
             if (st == 0) win_pos[(size_t) wslot] = apos + i;
@@ -401,6 +459,7 @@ bool dsv41_rank_engine::stage_dspark_mtp_kv_local(int bank, int rows, int n_stag
     if (bufs_[(size_t) bk].empty()) return false;
     auto & b0 = bufs_[(size_t) bk][0];
     if (!b0.dspark_mtp_kv.ptr || rows > b0.cap_rows) return false;
+
     const size_t elems  = (size_t) DSV41_DSPARK_MTP_STAGES * (size_t) rows * 512u;
     const size_t nbytes = elems * sizeof(uint16_t);
     mtp_commit_bf16_.resize(elems);
@@ -425,13 +484,14 @@ bool dsv41_rank_engine::stage_dspark_mtp_kv_local(int bank, int rows, int n_stag
 
 bool dsv41_rank_engine::commit_dspark_mtp_kv_batch_local(int n_commits, const dsv41_mp_commit_desc * commits) {
     if (!ready_ || !mtp_aux_.loaded || !commits || n_commits <= 0) return false;
-    int max_pos = 4096;
-    const int nc = std::min<int>(n_commits, DSV41_MAX_SLOTS);
+    const int  nc        = std::min<int>(n_commits, DSV41_MAX_SLOTS);
+    const bool skip_rope = dspark_proj_has_rope(0);
+    int        max_pos   = 4096;
     for (int ci = 0; ci < nc; ++ci) {
         const int nr = std::clamp(commits[ci].n_acc, 0, DSV41_DSPARK_MTP_ROWS);
         max_pos = std::max(max_pos, commits[ci].accept_start_pos + nr + 64);
     }
-    ensure_rope_tables(max_pos);
+    if (!skip_rope) ensure_rope_tables(max_pos);
     for (int ci = 0; ci < nc; ++ci) {
         const int sl = std::clamp(commits[ci].slot_id, 0, DSV41_MAX_SLOTS - 1);
         const int nr = std::clamp(commits[ci].n_acc, 0, DSV41_DSPARK_MTP_ROWS);
@@ -440,7 +500,7 @@ bool dsv41_rank_engine::commit_dspark_mtp_kv_batch_local(int n_commits, const ds
                                    staged_mtp_kv_[(size_t) sl][0][0].data(),
                                    rope_cos_tbl_[0], rope_sin_tbl_[0], rope_max_pos_,
                                    mtp_win_kv_host_[(size_t) sl], mtp_win_val_host_[(size_t) sl],
-                                   mtp_win_pos_host_[(size_t) sl]);
+                                   mtp_win_pos_host_[(size_t) sl], skip_rope);
     }
     return true;
 }
@@ -452,6 +512,9 @@ bool dsv41_rank_engine::commit_dspark_mtp_kv_dev_local(int slot_id, int src_bank
     auto &    b0   = bufs_[(size_t) bank][0];
     const int stride_rows = (b0.last_dspark_rows > 0) ? b0.last_dspark_rows : b0.cap_rows;
     if (!b0.dspark_mtp_kv.ptr || row_start < 0 || row_start + n_acc > stride_rows) return false;
+    const int  sl        = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
+    const bool skip_rope = dspark_proj_has_rope(0);
+
     const size_t elems  = (size_t) DSV41_DSPARK_MTP_STAGES * (size_t) stride_rows * 512u;
     const size_t nbytes = elems * sizeof(uint16_t);
     mtp_commit_bf16_.resize(elems);
@@ -460,12 +523,11 @@ bool dsv41_rank_engine::commit_dspark_mtp_kv_dev_local(int slot_id, int src_bank
     } else if (!rt_.memcpy_d2h(0, mtp_commit_bf16_.data(), b0.dspark_mtp_kv.ptr, nbytes, false)) {
         return false;
     }
-    const int sl = std::clamp(slot_id, 0, DSV41_MAX_SLOTS - 1);
-    ensure_rope_tables(std::max(4096, accept_start_pos + n_acc + 64));
+    if (!skip_rope) ensure_rope_tables(std::max(4096, accept_start_pos + n_acc + 64));
     scatter_mtp_window_kv_bf16(n_acc, accept_start_pos, row_start, stride_rows, mtp_commit_bf16_.data(),
                                rope_cos_tbl_[0], rope_sin_tbl_[0], rope_max_pos_,
                                mtp_win_kv_host_[(size_t) sl], mtp_win_val_host_[(size_t) sl],
-                               mtp_win_pos_host_[(size_t) sl]);
+                               mtp_win_pos_host_[(size_t) sl], skip_rope);
     return true;
 }
 
@@ -839,9 +901,21 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
         return false;
     }
     rt_.sync(0);
-    const size_t copy_elems = (size_t) n_batch * (size_t) rps * (size_t) mtp_aux_.vocab_shard;
-    if (!rt_.memcpy_d2h(0, logits_host_vec[0].data(), mb.logits_out.ptr, copy_elems * sizeof(uint16_t), false)) {
-        return false;
+    const size_t n_active_rows = (size_t) n_batch * (size_t) rps;
+    if (mb.uses_top256) {
+        // Wave-8 P2: D2H only 256 candidates/row (7.7 KB at T=5 vs 323 KB -> 42x reduction!)
+        const size_t n_c = n_active_rows * 256u;
+        mtp_top256_val_host_.resize(n_c);
+        mtp_top256_idx_host_.resize(n_c);
+        if (!rt_.memcpy_d2h(0, mtp_top256_val_host_.data(), mb.top256_val.ptr, n_c * sizeof(uint16_t), false) ||
+            !rt_.memcpy_d2h(0, mtp_top256_idx_host_.data(), mb.top256_idx.ptr, n_c * sizeof(int32_t), false)) {
+            return false;
+        }
+    } else {
+        const size_t copy_elems = n_active_rows * (size_t) mtp_aux_.vocab_shard;
+        if (!rt_.memcpy_d2h(0, logits_host_vec[0].data(), mb.logits_out.ptr, copy_elems * sizeof(uint16_t), false)) {
+            return false;
+        }
     }
 
     const int     v_sh      = mtp_aux_.vocab_shard;
@@ -859,9 +933,17 @@ bool dsv41_rank_engine::propose_dspark_draft_batch_mp_worker(int                
     for (int di = 0; di < max_bsz; ++di) {
         for (int bi = 0; bi < n_batch; ++bi) {
             if (di >= block_sizes[(size_t) bi]) continue;
-            const float *    prev_emb = emb_tb + (size_t) prev_t[(size_t) bi] * (size_t) mrank;
-            const uint16_t * br       = logits_host_vec[0].data() + (size_t) (bi * rps + di) * (size_t) v_sh;
-            shm_best[bi][gr] = dsv41_markov_shard_argmax_topk(br, head_w, prev_emb, v_sh, mrank, gr * v_sh, topk_rank);
+            const float * prev_emb = emb_tb + (size_t) prev_t[(size_t) bi] * (size_t) mrank;
+            const size_t  row_i    = (size_t) (bi * rps + di);
+            if (mb.uses_top256) {
+                shm_best[bi][gr] = dsv41_markov_shard_argmax_from_top256(
+                    mtp_top256_val_host_.data() + row_i * 256u,
+                    mtp_top256_idx_host_.data() + row_i * 256u,
+                    head_w, prev_emb, 256, v_sh, mrank, gr * v_sh);
+            } else {
+                const uint16_t * br = logits_host_vec[0].data() + row_i * (size_t) v_sh;
+                shm_best[bi][gr] = dsv41_markov_shard_argmax_topk(br, head_w, prev_emb, v_sh, mrank, gr * v_sh, topk_rank);
+            }
         }
         barrier();
         for (int bi = 0; bi < n_batch; ++bi) {

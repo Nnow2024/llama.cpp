@@ -245,6 +245,7 @@ bool dsv41_mp_coordinator::spawn_and_init(const dsv41_engine_config & cfg,
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
+    shm_unlink((shm_name_ + "_ar").c_str());
     shm_unlink(shm_name_.c_str());
     shm_name_.clear();
     std::fprintf(stderr, "[dsv41-mp] 4-process AXSHMEM-NeuLink worker pool ready (world=%d, ring=[%d,%d,%d,%d], kernels=%d)\n",
@@ -362,7 +363,7 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
                                             int bucket_idx, int context_len, bool in_graph_comm,
                                             bool run_tails, bool use_carry_pool, bool want_top1,
                                             const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
-                                            std::vector<vocab_shard_top1> & out_top1) {
+                                            std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail) {
     if (!shm_ || items.empty() || (int) items.size() > DSV41_MAX_SLOTS ||
         bucket_rows <= 0 || bucket_rows > DSV41_MP_MAX_EMB_ROWS) return false;
     if (emb_bf16) {
@@ -374,7 +375,7 @@ bool dsv41_mp_coordinator::run_batched_mega(int bank, const uint16_t * emb_bf16,
     shm_->arg_b1 = run_tails ? 1u : 0u;
     shm_->arg_b2 = use_carry_pool ? 1u : 0u;
     shm_->arg_b3 = (want_top1 && run_tails) ? 1u : 0u;
-    shm_->arg_b4 = (!seed_stages.empty() && run_tails) ? 1u : 0u;
+    shm_->arg_b4 = (run_dspark_tail && run_tails) ? 1u : 0u;
     shm_->arg_b5 = emb_bf16 ? 1u : 0u;
 
     shm_->n_items = (int32_t) items.size();
@@ -596,11 +597,20 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 ok = eng.build_batched_exec_plan(shm->arg_i0, shm->arg_b0 != 0, shm->arg_b1 != 0);
                 if (rank == 0) refresh_caps_from_engine(eng, shm->caps);
                 break;
-            case dsv41_mp_cmd::MACRO_PREFILL_2048:
-                ok = eng.run_macro_prefill_2048_all_ranks_slot(shm->arg_i0, shm->arg_i1, shm->emb_bf16,
-                                                               shm->arg_i2, local_comm, local_sched,
-                                                               shm->arg_b0 != 0, shm->arg_b1 != 0);
+            case dsv41_mp_cmd::MACRO_PREFILL_2048: {
+                const char * sp4_env = std::getenv("GGML_AXERA_DSV41_SP4_PREFILL");
+                const bool   use_sp4 = !(sp4_env && sp4_env[0] == '0') &&
+                                       eng.sp4_prefill_2048_ready() && ((shm->arg_i1 % 2) == 0);
+                if (use_sp4) {
+                    ok = eng.run_macro_prefill_2048_sp4_mp_worker(
+                        shm->arg_i0, shm->arg_i1, shm->emb_bf16, shm->arg_i2, shm->arg_b1 != 0, barrier_fn);
+                } else {
+                    ok = eng.run_macro_prefill_2048_all_ranks_slot(shm->arg_i0, shm->arg_i1, shm->emb_bf16,
+                                                                   shm->arg_i2, local_comm, local_sched,
+                                                                   shm->arg_b0 != 0, shm->arg_b1 != 0);
+                }
                 break;
+            }
             case dsv41_mp_cmd::COMMIT_DSPARK_DEV:
                 if (eng.dspark_proj_outputs_kv()) {
                     ok = eng.commit_dspark_mtp_kv_dev_local(shm->arg_i0, shm->arg_i1, shm->arg_i2, shm->arg_i3, shm->arg_i4);
@@ -616,7 +626,8 @@ int dsv41_mp_worker_main(int argc, char ** argv) {
                 std::vector<dsv41_batched_seq_item> its(shm->items, shm->items + shm->n_items);
                 if (has_emb) ok = eng.upload_input_bf16_slot(bank, shm->emb_bf16, b_rows, &local_sched);
                 if (ok) ok = eng.prepare_batched_step_state(its, b_rows, ctx_len, &local_sched, carry);
-                if (ok) ok = eng.run_batched_40l_all_ranks(its, b_idx, local_comm, local_sched, in_g, tails, carry);
+                const bool run_dspark = want_st && tails;
+                if (ok) ok = eng.run_batched_40l_all_ranks(its, b_idx, local_comm, local_sched, in_g, tails, carry, run_dspark);
                 if (ok && want_t1 && tails) {
                     std::vector<vocab_shard_top1> t1;
                     ok = eng.read_lm_head_top1_all_rows(bank, b_rows, local_sched, t1);

@@ -328,9 +328,10 @@ class dsv41_rank_engine {
                                    int                                         bucket_idx,
                                    comm_group &                                comm,
                                    multichip_scheduler &                       sched,
-                                   bool                                        in_graph_comm  = false,
-                                   bool                                        run_tails      = true,
-                                   bool                                        use_carry_pool = false);
+                                   bool                                        in_graph_comm   = false,
+                                   bool                                        run_tails       = true,
+                                   bool                                        use_carry_pool  = false,
+                                   bool                                        run_dspark_tail = true);
     void reset_slot_carry(int slot_id);
 
     int           kv_context_len() const;
@@ -351,6 +352,7 @@ class dsv41_rank_engine {
     bool dspark_mtp_batched8_ready() const;
     void reset_dspark_window_kv(int slot_id, int pos_from = 0);
     bool dspark_proj_outputs_kv(int rank = 0) const;
+    bool dspark_proj_has_rope(int rank = 0) const;
     bool stage_dspark_mtp_kv_local(int bank, int rows, int n_stages, const dsv41_mp_seed_stage_desc * stages);
     bool commit_dspark_mtp_kv_batch_local(int n_commits, const dsv41_mp_commit_desc * commits);
     bool commit_dspark_mtp_kv_dev_local(int slot_id, int src_bank, int row_start, int n_acc, int accept_start_pos);
@@ -379,7 +381,8 @@ class dsv41_rank_engine {
                              bool                                          use_carry_pool,
                              bool                                          want_top1,
                              const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
-                             std::vector<vocab_shard_top1> &               out_top1);
+                             std::vector<vocab_shard_top1> &               out_top1,
+                             bool                                          run_dspark_tail = true);
     bool commit_and_propose_dspark_mp(const std::vector<dsv41_mp_commit_desc> & commits,
                                       int                                       n_propose,
                                       const int *                               slot_ids,
@@ -425,6 +428,7 @@ class dsv41_rank_engine {
 
     bool macro_prefill_2048_ready() const;
     bool ced_macro_prefill_2048_ready() const;
+    bool sp4_prefill_2048_ready() const;
     bool run_macro_prefill_2048_all_ranks_slot(int                   slot_id,
                                                int                   start_pos,
                                                const uint16_t *      emb_2048_bf16,
@@ -433,6 +437,12 @@ class dsv41_rank_engine {
                                                multichip_scheduler & sched,
                                                bool                  in_graph_comm = false,
                                                bool                  ced_enc_only  = false);
+    bool run_macro_prefill_2048_sp4_mp_worker(int                           slot_id,
+                                              int                           start_pos,
+                                              uint16_t *                    shm_emb_2048,
+                                              int                           context_len,
+                                              bool                          ced_enc_only,
+                                              const std::function<void()> & barrier);
 
     bool attn_tp4() const { return attn_tp4_; }
     int  loaded_kernel_count(int rank) const;
@@ -445,6 +455,12 @@ class dsv41_rank_engine {
         std::array<std::array<const mc_kernel_handle *, 7>, DSV41_NUM_BUCKETS>            sb_bucket{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           moe_bucket{};
         const mc_kernel_handle *                                                          moe_macro_2048 = nullptr;
+        const mc_kernel_handle *                                                          moe_macro_2048_sp4 = nullptr;
+        const mc_kernel_handle *                                                          sp4_mhc_ffn_prep_512 = nullptr;
+        const mc_kernel_handle *                                                          sp4_kv_append_swa = nullptr;
+        const mc_kernel_handle *                                                          sp4_kv_append_full = nullptr;
+        const mc_kernel_handle *                                                          sp4_kv_append_publish = nullptr;
+        std::array<const mc_kernel_handle *, DSV41_LAYERS>                                sp4_attn_rep{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           lm_head_bucket{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           lm_head_bucket_mxfp8{};
         std::array<const mc_kernel_handle *, DSV41_NUM_BUCKETS>                           dspark_main_proj{};
@@ -491,6 +507,9 @@ class dsv41_rank_engine {
         void *    pinned_input       = nullptr;
         size_t    pinned_input_bytes = 0;
         mc_buffer logits_out;
+        mc_buffer top256_val;        // [rows, 256] bf16 on-chip Top-256 values (Wave-8 P2)
+        mc_buffer top256_idx;        // [rows, 256] i32  on-chip Top-256 global IDs (Wave-8 P2)
+        bool      uses_top256 = false;
     };
     struct dsv41_mtp_exec_plan {
         bool                          ready            = false;
@@ -552,6 +571,8 @@ class dsv41_rank_engine {
     std::vector<std::vector<uint16_t>>                                 mtp_logits_host_;
     std::vector<std::vector<uint16_t>>                                 mtp_bat_logits_host_;
     std::vector<std::vector<uint16_t>>                                 mtp_bat8_logits_host_;
+    std::vector<uint16_t>                                              mtp_top256_val_host_;
+    std::vector<int32_t>                                               mtp_top256_idx_host_;
 
     struct macro_2048_rank_buffers {
         bool      allocated       = false;
@@ -598,6 +619,34 @@ class dsv41_rank_engine {
     bool                                 build_macro_2048_exec_plan();
     std::vector<macro_2048_rank_buffers> macro_2048_bufs_;
     std::vector<macro_2048_rank_plan>    macro_2048_plans_;
+
+    // Wave-8 P0: SP4 (2x256 tokens/chip) Replicated 64-Head Prefill resources & static plan
+    struct sp4_2048_rank_buffers {
+        bool      allocated = false;
+        mc_buffer swa_scratch;
+        mc_buffer swa_scale_scratch;
+        mc_buffer zero_512;
+        mc_buffer dummy_res;
+        mc_buffer dummy_pre;
+        mc_buffer dummy_post;
+        mc_buffer dummy_comb;
+        mc_buffer tmp_q_rep;
+    };
+    struct sp4_2048_layer_exec {
+        dsv41_kernel_call kv_append[2]{};
+        dsv41_kernel_call attn_rep[2]{};
+        dsv41_kernel_call ffn_prep{};
+        dsv41_kernel_call mid_x_ag{};
+        dsv41_kernel_call moe_sp4{};
+    };
+    struct sp4_2048_rank_plan {
+        bool                                          ready = false;
+        std::array<sp4_2048_layer_exec, DSV41_LAYERS> layers{};
+    };
+    bool                              ensure_sp4_2048_resources();
+    bool                              build_sp4_2048_exec_plan();
+    std::vector<sp4_2048_rank_buffers> sp4_2048_bufs_;
+    std::vector<sp4_2048_rank_plan>    sp4_2048_plans_;
 
     uint16_t *                           ensure_ar_host_ptr(int rank, size_t elems);
     uint16_t *                           ar_host_ptr(int rank);

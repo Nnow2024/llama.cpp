@@ -25,10 +25,11 @@ constexpr int DSV41_DSPARK_BLOCK_SIZE = 5;
 constexpr int DSV41_DSPARK_NOISE_ID   = 128799;
 constexpr int DSV41_MAX_SLOTS         = 32;
 
-constexpr int DSV41_NUM_BUCKETS                  = 8;
-constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128, 256, 1, 6 };
+constexpr int DSV41_NUM_BUCKETS                  = 9;
+constexpr int DSV41_BUCKET_ROWS[DSV41_NUM_BUCKETS] = { 8, 16, 32, 64, 128, 256, 1, 6, 4 };
 constexpr int DSV41_BUCKET_IDX_T1                = 6;
 constexpr int DSV41_BUCKET_IDX_T6                = 7;
+constexpr int DSV41_BUCKET_IDX_T4                = 8;
 
 enum class dsv41_layer_mode : uint8_t {
     SWA      = 0,  // layers 0, 1 (ratio 0)

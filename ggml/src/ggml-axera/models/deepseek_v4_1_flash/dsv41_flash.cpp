@@ -425,6 +425,9 @@ struct dsv41_flash_model final : model {
         if (allow_t1_t6 && need_rows == 1 && engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T1)) {
             return DSV41_BUCKET_IDX_T1;
         }
+        if (allow_t1_t6 && need_rows <= 4 && engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T4)) {
+            return DSV41_BUCKET_IDX_T4;
+        }
         if (allow_t1_t6 && need_rows <= 6 && engine.batched_attn_carry_ready(DSV41_BUCKET_IDX_T6)) {
             return DSV41_BUCKET_IDX_T6;
         }
@@ -488,7 +491,7 @@ struct dsv41_flash_model final : model {
         if (!engine.run_batched_mega_mp(DSV41_SHARED_BANK, staged_emb ? step_emb_scratch.data() : nullptr,
                                         bucket_rows, b_items, bucket_idx, context_len,
                                         in_graph_comm, run_tails, /*use_carry_pool=*/true,
-                                        need_logits && run_tails, s_descs, mega_top1)) {
+                                        need_logits && run_tails, s_descs, mega_top1, want_dspark)) {
             std::fprintf(stderr, "[dsv41] ERROR: run_batched_mega_mp failed (n_seq=%zu, T=%d, bi=%d, tails=%d)\n",
                          b_items.size(), bucket_rows, bucket_idx, run_tails ? 1 : 0);
             std::fflush(stderr);

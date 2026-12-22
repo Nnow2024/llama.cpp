@@ -347,6 +347,10 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.rank_roles[(size_t) rank]["moe_t2048"] = filename;
                         record_nl_meta(rank, "moe_t2048", "odd");
                         ++out.mapped_entries;
+                    } else if (parse_rank_suffix(k_val, "moe_prefill_sp4_r", rank) && rank >= 0 && rank < world) {
+                        out.rank_roles[(size_t) rank]["moe_sp4_t2048"] = filename;
+                        record_nl_meta(rank, "moe_sp4_t2048", "odd");
+                        ++out.mapped_entries;
                     } else if (parse_rank_suffix(k_val, "neulink_add_r", rank) && rank >= 0 && rank < world &&
                                parse_kv_token(entry_key, "parity", parity_val) &&
                                (parity_val == "even" || parity_val == "odd")) {
@@ -394,7 +398,7 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                         out.optional_roles[entry_key] = filename;
                         ++out.optional_entries;
                     }
-                } else if (rows == 1 || rows == 6 || rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256) {
+                } else if (rows == 1 || rows == 4 || rows == 6 || rows == 8 || rows == 16 || rows == 32 || rows == 64 || rows == 128 || rows == 256 || rows == 512) {
                     const std::string tsfx = "_t" + std::to_string(rows);
                     int               rank = -1;
                     std::string       parity_val;
@@ -573,6 +577,26 @@ bool dsv41_parse_aot_manifest_json(const std::string & json_text, int world, dsv
                     } else if (k_val == "ced_l20_kv_write_opt") {
                         out.shared_roles["ced_l20_kv_write"] = filename;
                         ++out.mapped_entries;
+                    } else if (k_val == "sp4_mhc_ffn_prep") {
+                        out.shared_roles["sp4_mhc_ffn_prep" + tsfx] = filename;
+                        ++out.mapped_entries;
+                    } else if (k_val == "sp4_kv_append" && parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (!ms.empty()) {
+                            out.shared_roles["sp4_kv_append_" + ms + tsfx] = filename;
+                            ++out.mapped_entries;
+                        }
+                    } else if (k_val == "sp4_attn_rep_carry" && parse_kv_token(entry_key, "mode", mode_val)) {
+                        if (mode_val.rfind("full_", 0) == 0) {
+                            out.shared_roles["sp4_attn_rep_carry_full" + tsfx] = filename;
+                            ++out.mapped_entries;
+                        }
+                    } else if (k_val == "sp4_attn_rep" && parse_kv_token(entry_key, "mode", mode_val)) {
+                        const std::string ms = map_attn_mode_suffix(mode_val);
+                        if (!ms.empty()) {
+                            out.shared_roles["sp4_attn_rep_" + ms + tsfx] = filename;
+                            ++out.mapped_entries;
+                        }
                     } else if (k_val == "dspark_mtp_attn_c4") {
                         out.shared_roles["dspark_mtp_attn" + tsfx] = filename;
                         ++out.mapped_entries;

@@ -153,7 +153,7 @@ public:
                           const std::vector<dsv41_batched_seq_item> & items, int bucket_idx, int context_len,
                           bool in_graph_comm, bool run_tails, bool use_carry_pool, bool want_top1,
                           const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
-                          std::vector<vocab_shard_top1> & out_top1);
+                          std::vector<vocab_shard_top1> & out_top1, bool run_dspark_tail = true);
     bool commit_and_propose_dspark(const std::vector<dsv41_mp_commit_desc> & commits, int n_propose,
                                    const int * slot_ids, const int32_t * anchor_tokens, const int32_t * anchor_pos,
                                    const int * n_max_per_seq, int32_t * const * out_drafts, int32_t * out_n_drafts);

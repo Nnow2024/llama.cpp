@@ -272,6 +272,21 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
             }
         }
         t.moe_macro_2048          = find_kernel(r, "moe_t2048");
+        t.moe_macro_2048_sp4      = find_kernel(r, "moe_sp4_t2048");
+        t.sp4_mhc_ffn_prep_512    = find_kernel(r, "sp4_mhc_ffn_prep_t512");
+        t.sp4_kv_append_swa       = find_kernel(r, "sp4_kv_append_swa_t256");
+        t.sp4_kv_append_full      = find_kernel(r, "sp4_kv_append_full_t256");
+        t.sp4_kv_append_publish   = find_kernel(r, "sp4_kv_append_publish_t256");
+        for (int l = 0; l < DSV41_LAYERS; ++l) {
+            const auto lspec = dsv41_describe_layer(l);
+            if (lspec.mode == dsv41_layer_mode::FULL) {
+                t.sp4_attn_rep[(size_t) l] = find_kernel(r, "sp4_attn_rep_carry_full_t256");
+            } else {
+                const std::string pfx = dsv41_layer_role_prefix(lspec.mode);
+                const std::string ms  = (pfx.rfind("attn_", 0) == 0) ? pfx.substr(5) : pfx;
+                t.sp4_attn_rep[(size_t) l] = find_kernel(r, "sp4_attn_rep_" + ms + "_t256");
+            }
+        }
         t.neulink_add_even_2048   = find_kernel(r, "neulink_add_even_t2048");
         t.neulink_add_odd_2048    = find_kernel(r, "neulink_add_odd_t2048");
         t.dspark_mtp_3l_super_t5  = find_kernel(r, "mtp_3l_super_t5");
@@ -311,6 +326,10 @@ void dsv41_rank_engine::rebuild_dispatch_table() {
             else        attn_need_rep_ = true;
             if (DSV41_BUCKET_ROWS[bi] >= 128 && !is_tp4) prefill_any_rep = true;
         }
+        if (resolved_[0].sp4_attn_rep[0] != nullptr) {
+            attn_need_rep_  = true;
+            prefill_any_rep = true;
+        }
         macro_attn_tp4_ = bucket_attn_tp4_[5];
         attn_tp4_       = attn_need_tp4_ && !attn_need_rep_;
     }
@@ -347,6 +366,8 @@ void dsv41_rank_engine::release() {
                 mb.pinned_input       = nullptr;
                 mb.pinned_input_bytes = 0;
             }
+            rt_.free(mb.top256_idx);
+            rt_.free(mb.top256_val);
             rt_.free(mb.input_slab);
             rt_.free(mb.init_comb);
             rt_.free(mb.init_post);
@@ -367,6 +388,17 @@ void dsv41_rank_engine::release() {
         }
         vec.clear();
     };
+    for (int r = (int) sp4_2048_bufs_.size() - 1; r >= 0; --r) {
+        auto & sb = sp4_2048_bufs_[(size_t) r];
+        if (!sb.allocated) continue;
+        rt_.free(sb.tmp_q_rep);
+        rt_.free(sb.dummy_comb); rt_.free(sb.dummy_post); rt_.free(sb.dummy_pre); rt_.free(sb.dummy_res);
+        rt_.free(sb.zero_512);
+        rt_.free(sb.swa_scale_scratch); rt_.free(sb.swa_scratch);
+        sb.allocated = false;
+    }
+    sp4_2048_bufs_.clear();
+    sp4_2048_plans_.clear();
     for (int r = (int) macro_2048_bufs_.size() - 1; r >= 0; --r) {
         auto & mb = macro_2048_bufs_[(size_t) r];
         if (!mb.allocated) continue;
@@ -402,6 +434,8 @@ void dsv41_rank_engine::release() {
     free_mtp_buf_vec(mtp_bufs_);
     mtp_plans_.clear();
     mtp_logits_host_.clear();
+    mtp_top256_val_host_.clear();
+    mtp_top256_idx_host_.clear();
     mtp_aux_ = {};
     for (int s = DSV41_SHARED_BANK; s >= 0; --s) {
         for (auto & b : bufs_[s]) {
@@ -1755,9 +1789,12 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
         if (enable_dspark) {
             const mc_kernel_handle * mp = resolve_bucket_dspark_main_proj(r, rows);
             if (mp) {
-                bool mp_has_kv = false;
+                bool mp_has_kv = false, mp_has_rope = false;
                 for (const auto & on : mp->output_names) {
                     if (on == "out_mtp_kv") { mp_has_kv = true; break; }
+                }
+                for (const auto & in_n : mp->input_names) {
+                    if (in_n == "cos0") { mp_has_rope = true; break; }
                 }
                 if (!mp_has_kv || (rw && rw->mtp_super_banks.count("wkv_b"))) {
                     uint8_t * taps_base = static_cast<uint8_t *>(b.dspark_taps.ptr);
@@ -1766,6 +1803,12 @@ bool dsv41_rank_engine::build_batched_exec_plan(int bucket_idx, bool enable_dspa
                         { "tap1", { taps_base + res_bytes,     res_bytes } },
                         { "tap2", { taps_base + 2 * res_bytes, res_bytes } },
                     };
+                    if (mp_has_rope && b.meta_slab.ptr) {
+                        const auto ml_mp = dsv41_meta_slab_layout::make(rows);
+                        const size_t rot_b = (size_t) rows * 32u * sizeof(float);
+                        in_mp["cos0"] = { slab_ptr_off(b.meta_slab.ptr, ml_mp.cos0), rot_b };
+                        in_mp["sin0"] = { slab_ptr_off(b.meta_slab.ptr, ml_mp.sin0), rot_b };
+                    }
                     if (rw) {
                         for (const auto & [wn, wb] : rw->dspark_proj) {
                             if (wb.ptr) in_mp[wn] = { wb.ptr, wb.bytes };
@@ -2166,7 +2209,8 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
                                                   multichip_scheduler &                       sched,
                                                   bool                                        in_graph_comm,
                                                   bool                                        run_tails,
-                                                  bool                                        use_carry_pool) {
+                                                  bool                                        use_carry_pool,
+                                                  bool                                        run_dspark_tail) {
     const bool ready_ok = use_carry_pool ? batched_attn_carry_ready(bucket_idx) : batched_attn_ready(bucket_idx);
     if (!ready_ok || items.empty()) return false;
     if (!batched_plans_[0][(size_t) bucket_idx].ready ||
@@ -2283,7 +2327,7 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
                         return;
                     }
                 }
-                if (run_tails && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
+                if (run_tails && run_dspark_tail && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
                     if (cfg_.async_stream) rt_.sync(rank);
                     if (!rt_.memcpy_d2d(rank, slot.tap_dst, slot.tap_src, slot.tap_bytes, false)) {
                         all_ok.store(false, std::memory_order_relaxed);
@@ -2327,7 +2371,7 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
                     }
                 }
             }
-            if (run_tails && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
+            if (run_tails && run_dspark_tail && slot.tap_bytes > 0 && slot.tap_src && slot.tap_dst) {
                 if (cfg_.async_stream) rt_.sync(rank);
                 if (!rt_.memcpy_d2d(rank, slot.tap_dst, slot.tap_src, slot.tap_bytes, false)) {
                     all_ok.store(false, std::memory_order_relaxed);
@@ -2373,7 +2417,9 @@ bool dsv41_rank_engine::run_batched_40l_all_ranks(const std::vector<dsv41_batche
         if (!is_sb_plan) sync_swa_scale_shadow(/*packed_to_shadow=*/false);
         if (run_tails) {
             bufs_[DSV41_SHARED_BANK][(size_t) rank].last_dspark_rows = plan.bucket_rows;
-            for (const auto & tk : plan.tails) {
+            for (size_t ti = 0; ti < plan.tails.size(); ++ti) {
+                if (ti > 0 && !run_dspark_tail) continue;
+                const auto & tk = plan.tails[ti];
                 if (tk.handle) {
                     if (!rt_.execute_raw(*tk.handle, tk.group,
                                          tk.inputs.data(), tk.inputs.size(),
@@ -2447,10 +2493,12 @@ bool dsv41_rank_engine::run_batched_mega_mp(int                                 
                                             bool                                          use_carry_pool,
                                             bool                                          want_top1,
                                             const std::vector<dsv41_mp_seed_stage_desc> & seed_stages,
-                                            std::vector<vocab_shard_top1> &               out_top1) {
+                                            std::vector<vocab_shard_top1> &               out_top1,
+                                            bool                                          run_dspark_tail) {
     if (!mp_active()) return false;
     return mp_->run_batched_mega(bank, emb_bf16, bucket_rows, items, bucket_idx, context_len,
-                                 in_graph_comm, run_tails, use_carry_pool, want_top1, seed_stages, out_top1);
+                                 in_graph_comm, run_tails, use_carry_pool, want_top1, seed_stages,
+                                 out_top1, run_dspark_tail);
 }
 
 
