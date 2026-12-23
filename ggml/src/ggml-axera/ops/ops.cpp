@@ -542,6 +542,35 @@ void output_head::bind(const kernel & lm, const ggml_tensor * output_weight) {
     }
     w                = output_weight;
     const int64_t N = w->ne[1], K = w->ne[0];
+    bf16            = lm.find_input("s") < 0;
+    if (bf16) {
+        mx4 = false;
+        vp  = lm.in_bytes("w") / (K * sizeof(ggml_bf16_t));
+        R   = lm.find_input("m") >= 0 ? (int) (lm.in_bytes("x") / (K * sizeof(ggml_bf16_t))) : 1;
+        GGML_ASSERT(lm.in_bytes("w") == (size_t) vp * K * sizeof(ggml_bf16_t) && vp >= N && vp - N < 64 &&
+                    lm.in_bytes("x") == R * K * sizeof(ggml_bf16_t) && lm.out_bytes("out") == R * vp * sizeof(float));
+        if (R > 1) {
+            yk = axera_cmm_alloc(R * N * sizeof(float));
+            mk = axera_cmm_alloc(sizeof(int32_t));
+        }
+        axera_page_in(w);
+        if (w->type == GGML_TYPE_BF16 && vp == N) {
+            q = axera_cmm_alloc((size_t) vp * K * sizeof(ggml_bf16_t));
+            memcpy(q->vir, w->data, q->size);
+            q->flush(q->vir, q->size);
+        } else {
+            q = axera_to_bf16(w);
+            if (vp > N) {
+                axera_cmm p = axera_cmm_alloc((size_t) vp * K * sizeof(ggml_bf16_t));
+                memcpy(p->vir, q->vir, q->size);
+                p->flush(p->vir, p->size);
+                q = std::move(p);
+            }
+        }
+        axera_drop_mapped(w, true);
+        x = axera_cmm_alloc(R * K * sizeof(ggml_bf16_t));
+        return;
+    }
     const int64_t sc = lm.in_bytes("s");
     vp               = sc / (K / AXERA_MX_GROUP);
     mx4              = lm.in_bytes("w") == vp * K / 2;
@@ -1919,8 +1948,10 @@ void output_head::run(ggml_cgraph * g, const graph_names & names, const std::vec
     std::vector<AX_ENGINE_IO_BUFFER_T> in(kk ? kk->info->nInputSize : 0), out(kk ? kk->info->nOutputSize : 0);
     if (kk) {
         in[kk->input("x")] = axera_io(x);
-        in[kk->input("w")] = axera_io(q, mx4 ? N * K / 2 : N * K);
-        in[kk->input("s")] = axera_io(s, N * K / AXERA_MX_GROUP);
+        in[kk->input("w")] = axera_io(q, bf16 ? (size_t) vp * K * sizeof(ggml_bf16_t) : mx4 ? N * K / 2 : N * K);
+        if (!bf16) {
+            in[kk->input("s")] = axera_io(s, N * K / AXERA_MX_GROUP);
+        }
     }
     std::vector<int> kr;  // the output rows of a kernel of R > 1 rows
     for (int r = 0; r < n_out; ++r) {

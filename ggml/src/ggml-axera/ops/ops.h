@@ -108,8 +108,9 @@ struct output_head {
     axera_cmm  yk, mk;                // a kernel of R rows per call (input m: the valid ones): its output, m
     axera_cmm  ffull;                 // the full-row fallback's output when the head kernel has no m (R == 1)
     axera_cmm  tx;                    // the fused topk kernel's input rows (tR, independent of the head's R)
-    int        R   = 1;
-    bool       mx4 = false;
+    int        R    = 1;
+    bool       mx4  = false;
+    bool       bf16 = false;
     std::vector<float>                 yn;    // the normalized output rows
     std::vector<int>                   rows;  // their rows in the graph
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;

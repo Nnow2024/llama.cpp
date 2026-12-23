@@ -38,7 +38,7 @@ seqstate::point seqstate::take() {
         spare.pop_back();
     }
     p.cell = -1;
-    p.zero = p.prompt = p.deferred = false;
+    p.zero = p.prompt = p.deferred = p.live = false;
     p.rows = 0;
     p.x.clear();
     p.p.clear();
@@ -55,6 +55,7 @@ void seqstate::give(point && p) {
 // the current page's restart point leaves: kept if a prompt ended in its page
 void seqstate::retire_cur() {
     if (cur.cell >= 0 && cur.prompt && cfg.kept_max > 0) {
+        materialize(cur);
         kept.push_front(std::move(cur));
         while ((int) kept.size() > cfg.kept_max) {
             give(std::move(kept.back()));
@@ -68,12 +69,16 @@ void seqstate::retire_cur() {
 
 // a restart point at c (a page's first cell): the model's current state, or the state after peek_k rows of the pending
 // verification
-void seqstate::begin_page(int64_t c, int peek_k) {
+void seqstate::begin_page(int64_t c, int peek_k, bool lazy) {
     retire_cur();
     cur      = take();
     cur.cell = c;
     if (c == 0) {
         cur.zero = true;
+        return;
+    }
+    if (lazy && peek_k < 0) {
+        cur.live = true;
         return;
     }
     cur.image.resize(caps.image_bytes);
@@ -99,6 +104,12 @@ void seqstate::record(const uint16_t * xr, const int32_t * pr, int batch_row0, i
 }
 
 bool seqstate::materialize(point & p) {
+    if (p.live) {
+        p.image.resize(caps.image_bytes);
+        m.seq_state_save(p.image.data());
+        p.live = false;
+        return true;
+    }
     if (!p.deferred) {
         return true;
     }
@@ -242,6 +253,8 @@ seq_status seqstate::run_decode(int64_t c0, const uint16_t * x, const int32_t * 
     const int     k  = (int) (c0 - s0);
     if (k == 0 && !(cur.cell == c0 && cur.rows == 0)) {
         begin_page(c0, -1);
+    } else if (cur.live) {
+        materialize(cur);
     }
     if (!m.seq_run_decode(c0, x, p4, 0)) {
         forget();
@@ -270,6 +283,8 @@ seq_status seqstate::run_verify(int64_t c0, int T, const uint16_t * x, const int
         }
         if (c % PG == 0 && !(cur.cell == c && cur.rows == 0)) {
             begin_page(c, -1);
+        } else if (cur.live) {
+            materialize(cur);
         }
         if (!m.seq_run_verify(c, n, x ? x + (size_t) r0 * W : nullptr, p4 + (size_t) r0 * 4, r0)) {
             forget();
@@ -313,6 +328,9 @@ seq_status seqstate::run_pages(int64_t s0, int k, int T, const uint16_t * x, con
     // A deferred image lives in the model's spare set only until this run's first model call (seq_state_load
     // included), so take every image out before touching the model. In particular, a kept point may still be deferred
     // when cur is loaded for a rewind; materializing it afterwards would find the model's copy already gone.
+    if (direct && lastp != s0 && cur.cell == s0 && cur.live) {
+        give(std::move(cur));  // continuing full/multi-page run skips saving intermediate page boundary
+    }
     if (!materialize(cur)) {
         state_cell = -1;
         return fail(SEQ_MISS, "the current restart point's image is gone");
@@ -326,8 +344,12 @@ seq_status seqstate::run_pages(int64_t s0, int k, int T, const uint16_t * x, con
         }
     }
     if (direct) {
-        if (!(cur.cell == s0 && cur.rows == 0) && partial && lastp == s0) {
-            begin_page(s0, -1);  // (the run stays in this page: its restart point is the state before the run)
+        if (partial && lastp == s0) {
+            if (!(cur.cell == s0 && cur.rows == 0)) {
+                begin_page(s0, -1);  // (the run stays in this page: its restart point is the state before the run)
+            } else if (cur.live) {
+                materialize(cur);
+            }
         }
     } else {
         cur.rows = k;
@@ -378,7 +400,7 @@ seq_status seqstate::run_pages(int64_t s0, int k, int T, const uint16_t * x, con
         record(x ? x + (size_t) b * W : nullptr, p4 + (size_t) b * 4, b, (int) (end - lastp));
     } else if (!partial) {
         state_cell = end;
-        begin_page(end, -1);  // a full last page: the next page starts here
+        begin_page(end, -1, true);  // a full last page: lazy until the state at `end` is about to be overwritten
     }
     cur.prompt = true;
     state_cell = end;
@@ -441,7 +463,9 @@ size_t seqstate::write(uint8_t * dst, size_t n, bool slim) {
         memcpy(o, &b, sizeof(b));
         o += sizeof(b);
         if (!p.zero) {
-            if (p.deferred) {  // straight from the model's spare set into the blob: one copy, not two
+            if (p.live) {
+                m.seq_state_save(o);
+            } else if (p.deferred) {  // straight from the model's spare set into the blob: one copy, not two
                 if (!m.seq_snap_fetch(o)) {
                     return false;
                 }
@@ -564,7 +588,8 @@ void seqstate::check() const {
     const auto point_ok = [&](const point & p) {
         if (p.cell % caps.page != 0 || p.rows < 0 || p.rows > caps.page || p.zero != (p.cell == 0) ||
             p.x.size() != (size_t) p.rows * caps.width || p.p.size() != (size_t) p.rows * 4 ||
-            (!p.zero && p.image.size() != caps.image_bytes)) {
+            (!p.zero && !p.live && p.image.size() != caps.image_bytes) ||
+            (p.live && (&p != &cur || p.zero || p.deferred || p.rows != 0 || p.cell != state_cell || ver_c0 >= 0))) {
             bad("a malformed restart point");
         }
         deferred += p.deferred;

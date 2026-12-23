@@ -17,17 +17,33 @@ namespace axera {
 struct mx_weight {
     const ggml_tensor * w;
     axera_cmm           q, s;
-    bool                fp8 = false;
+    bool                fp8  = false;
+    bool                bf16 = false;
     int64_t             N = 0, K = 0;
-    mx_weight(const ggml_tensor * w, bool fp8 = false) : w(w), fp8(fp8), N(w->ne[1]), K(w->ne[0]) {
-        if (fp8) {
+    mx_weight(const ggml_tensor * w, bool fp8 = false, bool bf16 = false)
+        : w(w), fp8(fp8), bf16(bf16), N(w->ne[1]), K(w->ne[0]) {
+        if (bf16) {
+            if (w->type != GGML_TYPE_BF16) {
+                q = axera_to_bf16(w);
+            }
+        } else if (fp8) {
             axera_quantize_mxfp8(w, q, s);
         } else if (w->type != GGML_TYPE_MXFP4) {
             axera_quantize_mxfp4(w, q, s);
         }
     }
-    // row r: its codes or its scales into dst
+    // row r: its codes (or bf16 elements) or its scales into dst
     void row(int64_t r, bool scales, uint8_t * dst) const {
+        if (bf16) {
+            GGML_ASSERT(!scales);
+            const size_t rb = (size_t) K * sizeof(ggml_bf16_t);
+            if (q) {
+                memcpy(dst, (const uint8_t *) q->vir + r * rb, rb);
+            } else {
+                memcpy(dst, (const uint8_t *) w->data + r * w->nb[1], rb);
+            }
+            return;
+        }
         const size_t code = fp8 ? K : K / 2;
         if (q) {
             memcpy(dst, scales ? (const uint8_t *) s->vir + r * (K / 32) : (const uint8_t *) q->vir + r * code,
@@ -48,7 +64,8 @@ struct gdn_bank_shape {
     int          L   = 0;           // layers
     int          ROT = 0;           // rotary dims of the attention layers
     int          KH = 16, VH = 48;  // delta-net key / value heads
-    bool         fp8 = false;       // MXFP8 projections (else MXFP4)
+    bool         fp8  = false;      // MXFP8 projections (else MXFP4)
+    bool         bf16 = false;      // BF16 projections (unquantized)
     // GGUF's tiled value head of HF (grouped) head g
     int tiled(int g) const {
         const int rep = VH / KH;

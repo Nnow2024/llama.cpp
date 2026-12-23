@@ -73,7 +73,8 @@ class qwen35_whole final : public model, public seq_model, gdn_state {
     params           prm;
     graph_names      names;
     const void *     bound = nullptr;
-    bool             fp8 = false;  // the prefill banks' projections: MXFP8 (else MXFP4), from the kernel IO shapes
+    bool             fp8  = false;  // the prefill banks' projections: MXFP8 (else MXFP4), from the kernel IO shapes
+    bool             bf16 = false;  // the prefill banks' projections: BF16 (unquantized), from the kernel IO shapes
     int              KH = 16, VH = 0, REP = 1;  // delta-net key / value heads (from the prefill kernels' IO)
 
     // the state pools (the base's delta-net pools): the KV cache
@@ -200,11 +201,22 @@ void qwen35_whole::init(const std::map<std::string, ggml_tensor *> & t, const gg
             }
         }
         GGML_ASSERT(code && scale && code->shape.size() >= 2 && scale->shape.size() >= 2);
-        const int64_t code_k = code->shape.back(), scale_k = scale->shape.back() * 32;
-        GGML_ASSERT(code_k == scale_k || code_k * 2 == scale_k);
-        fp8 = code_k == scale_k;
-        GGML_LOG_INFO("axera qwen35_whole: prefill banks are MXFP%d (%lld codes, %lld scales per row)\n",
-                      fp8 ? 8 : 4, (long long) code_k, (long long) scale->shape.back());
+        const int64_t code_k = code->shape.back();
+        int64_t code_elems = 1;
+        for (int64_t s : code->shape) {
+            code_elems *= s;
+        }
+        bf16 = code->dtype == 9 || code->bytes == (uint64_t) code_elems * sizeof(ggml_bf16_t);
+        if (bf16) {
+            fp8 = false;
+            GGML_LOG_INFO("axera qwen35_whole: prefill banks are BF16 (%lld elements per row)\n", (long long) code_k);
+        } else {
+            const int64_t scale_k = scale->shape.back() * 32;
+            GGML_ASSERT(code_k == scale_k || code_k * 2 == scale_k);
+            fp8 = code_k == scale_k;
+            GGML_LOG_INFO("axera qwen35_whole: prefill banks are MXFP%d (%lld codes, %lld scales per row)\n",
+                          fp8 ? 8 : 4, (long long) code_k, (long long) scale->shape.back());
+        }
         static const std::set<std::string> pools = { "x", "position_ids", "indptr", "indices", "last_page_len", "cache_location",
                                                      "valid_tokens", "b3_kv", "head_on", "out_row", "nout", "norm_w",
                                                      "w_lm", "s_lm" };
@@ -228,7 +240,7 @@ void qwen35_whole::init(const std::map<std::string, ggml_tensor *> & t, const gg
                     dd.shape[0] *= ncall;
                     dd.bytes *= ncall;
                 }
-                banks[d.name] = gdn_prefill_bank({ "qwen35_whole", L, ROT, KH, VH, fp8 }, t, dd, rp);
+                banks[d.name] = gdn_prefill_bank({ "qwen35_whole", L, ROT, KH, VH, fp8, bf16 }, t, dd, rp);
             }
         }
         axera_bank_sum("qwen35_whole", banks);

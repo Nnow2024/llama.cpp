@@ -11,7 +11,7 @@ namespace axera {
 axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string, ggml_tensor *> & t, const io_desc & d,
                            const rope & rp) {
     const int  L = s.L, ROT = s.ROT, VH = s.VH;
-    const bool fp8   = s.fp8;
+    const bool fp8 = s.fp8, bf16 = s.bf16;
     auto       tiled = [&](int g) { return s.tiled(g); };
     static const std::regex re("b([0-3])_(attn|mlp)_(.+)");
     std::smatch             mt;
@@ -62,9 +62,9 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
                 }
             }
         };
-        // MX rows r0 .. of a weight (value heads of row size hr from vrow on in HF order); scales or codes
+        // MX or BF16 rows r0 .. of a weight (value heads of row size hr from vrow on in HF order); scales or codes
         auto rows = [&](const mx_weight & w, int64_t r0, int64_t nr, bool scales, int64_t vrow = -1, int64_t hr = 0) {
-            const size_t rb = scales ? w.K / 32 : w.fp8 ? w.K : w.K / 2;
+            const size_t rb = scales ? w.K / 32 : w.bf16 ? (size_t) w.K * sizeof(ggml_bf16_t) : w.fp8 ? w.K : w.K / 2;
             GGML_ASSERT((size_t) nr * rb == bb);
             axera_host_pool().run(nr, [&](int64_t r) {
                 int64_t src = r0 + r;
@@ -76,7 +76,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
             });
         };
         auto cols = [&](const mx_weight & w, bool scales) {  // value heads of the input (columns) in HF order
-            const size_t rb = scales ? w.K / 32 : w.fp8 ? w.K : w.K / 2, cb = rb / VH;
+            const size_t rb = scales ? w.K / 32 : w.bf16 ? (size_t) w.K * sizeof(ggml_bf16_t) : w.fp8 ? w.K : w.K / 2, cb = rb / VH;
             GGML_ASSERT((size_t) w.N * rb == bb);
             axera_host_pool().run(w.N, [&](int64_t r) {
                 thread_local std::vector<uint8_t> src;
@@ -110,11 +110,15 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
             } else if (n.rfind("w_zp_scale", 0) == 0) {
                 fill(0.0f);
             } else if (n.size() == 2 && W.count(n.substr(1))) {
-                const mx_weight w(T(il, W.at(n.substr(1))), fp8);
+                const mx_weight w(T(il, W.at(n.substr(1))), fp8, bf16);
                 rows(w, 0, w.N, false);
             } else if (n.rfind("w_scale", 0) == 0 && W.count(n.substr(7))) {
-                const mx_weight w(T(il, W.at(n.substr(7))), fp8);
-                rows(w, 0, w.N, true);
+                if (bf16) {
+                    fill(1.0f);
+                } else {
+                    const mx_weight w(T(il, W.at(n.substr(7))), fp8);
+                    rows(w, 0, w.N, true);
+                }
             } else {
                 GGML_ABORT("axera %s: prefill: unexpected MLP input %s\n", s.who, d.name.c_str());
             }
@@ -150,8 +154,12 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
             } else if (n.rfind("w_zeropoint_", 0) == 0) {
                 fill(0.0f);
             } else if (W.count(p) && (n == "w_" + p || n == "w_scale_" + p)) {
-                const mx_weight w(T(il, W.at(p)), fp8);
-                rows(w, 0, w.N, n != "w_" + p);
+                if (bf16 && n != "w_" + p) {
+                    fill(1.0f);
+                } else {
+                    const mx_weight w(T(il, W.at(p)), fp8, bf16);
+                    rows(w, 0, w.N, n != "w_" + p);
+                }
             } else {
                 GGML_ABORT("axera %s: prefill: unexpected attention input %s\n", s.who, d.name.c_str());
             }
@@ -194,7 +202,7 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
             const bool scales = suffix == "_scale";
             GGML_ASSERT(suffix.empty() || scales);
             if (p == 'q' || p == 'k' || p == 'v') {
-                const mx_weight     w(T(il, "attn_qkv.weight"), fp8);
+                const mx_weight     w(T(il, "attn_qkv.weight"), fp8, bf16);
                 const int64_t nr = d.shape[1];  // rows q, k (nr each), then v (the rest)
                 if (p == 'v') {
                     rows(w, w.N - nr, nr, scales, w.N - nr, nr / VH);
@@ -202,13 +210,13 @@ axera_cmm gdn_prefill_bank(const gdn_bank_shape & s, const std::map<std::string,
                     rows(w, p == 'q' ? 0 : nr, nr, scales);
                 }
             } else if (p == 'z') {
-                const mx_weight w(T(il, "attn_gate.weight"), fp8);
+                const mx_weight w(T(il, "attn_gate.weight"), fp8, bf16);
                 rows(w, 0, w.N, scales, 0, w.N / VH);
-            } else if (p == 'a' || p == 'b') {  // small GGUF tensors: quantized to the bank's MX format like every projection
-                const mx_weight w(T(il, p == 'a' ? "ssm_alpha.weight" : "ssm_beta.weight"), fp8);
+            } else if (p == 'a' || p == 'b') {  // small GGUF tensors: quantized to the bank's format like every projection
+                const mx_weight w(T(il, p == 'a' ? "ssm_alpha.weight" : "ssm_beta.weight"), fp8, bf16);
                 rows(w, 0, w.N, scales, 0, 1);
             } else if (p == 'o') {
-                const mx_weight w(T(il, "ssm_out.weight"), fp8);
+                const mx_weight w(T(il, "ssm_out.weight"), fp8, bf16);
                 cols(w, scales);
             } else {
                 GGML_ABORT("axera %s: prefill: unexpected delta-net input %s\n", s.who, d.name.c_str());

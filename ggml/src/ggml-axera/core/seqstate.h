@@ -125,6 +125,7 @@ class seqstate {
         bool                  zero   = false;  // the zero state (cell 0): no image
         bool                  prompt = false;  // a prompt ended in this page: kept when the sequence moves on
         bool                  deferred = false;  // the image is still in the model (seq_snap_fetch)
+        bool                  live     = false;  // the image is the model's live state at `cell` (rows == 0)
         int                   rows   = 0;      // inputs recorded from `cell`
         std::vector<uint8_t, uninitialized_allocator<uint8_t>> image;
         std::vector<uint16_t> x;
@@ -154,7 +155,7 @@ class seqstate {
     point  take();
     void   give(point && p);
     void   retire_cur();
-    void    begin_page(int64_t c, int peek_k);
+    void    begin_page(int64_t c, int peek_k, bool lazy = false);
     void    record(const uint16_t * xr, const int32_t * pr, int batch_row0, int n);
     bool    materialize(point & p);
     void    drop_after(int64_t c);
