@@ -1,14 +1,21 @@
 #include "argmax_state.h"
-#include "../core/runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <iterator>
 #include <mutex>
 #include <vector>
 
+// Provided by core/runtime.cpp (declared directly to keep argmax_state free of private SDK headers).
+uint32_t axera_n_seq_max();
+extern std::atomic<uint64_t> axera_graph_epoch;
+
 namespace axera {
 namespace {
+
+// Maximum published output rows per batch (supports multi-slot verify batches up to 8 x 16 rows).
+constexpr int ARGMAX_MAX_ROWS = 128;
 
 struct state {
     struct publication {
@@ -36,8 +43,12 @@ static thread_local bool t_draft = false;
 static thread_local int  t_chain = 0;
 static std::mutex        g_chain_mu;
 static bool              g_chain_available = false;
-static std::vector<int32_t> g_chain_ids;
-static std::vector<float>   g_chain_logits;
+static std::vector<int32_t>   g_chain_ids;
+static std::vector<float>     g_chain_logits;
+static argmax_chain_direct_fn g_chain_direct_fn = nullptr;
+static void *                 g_chain_direct_user = nullptr;
+static int                    g_chain_max = 0;
+static std::atomic<bool>      g_batch_all_greedy{ false };
 
 }  // namespace
 
@@ -81,28 +92,82 @@ int argmax_chain_take(int32_t * ids, float * logits, int max_n) {
     return n;
 }
 
+void argmax_chain_set_direct(argmax_chain_direct_fn fn, void * user) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    // MTP creates a separate draft context on the same model.  Both qwen4exp
+    // instances call this during init(), but the direct chain belongs to the
+    // target instance (it owns the sampled token and h_nextn hand-off).  The
+    // target context is initialized first; keep that registration rather than
+    // letting the draft context overwrite it with a different token table.
+    if (g_chain_direct_fn == nullptr) {
+        g_chain_direct_fn   = fn;
+        g_chain_direct_user = user;
+    }
+}
+
+bool argmax_chain_direct_available() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_chain_direct_fn != nullptr;
+}
+
+bool argmax_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in,
+                             int n_chain, int32_t * out_ids) {
+    argmax_chain_direct_fn fn = nullptr;
+    void * user = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        fn   = g_chain_direct_fn;
+        user = g_chain_direct_user;
+    }
+    return fn ? fn(first_id, pos0, h_in, n_chain, out_ids, user) : false;
+}
+
+void argmax_chain_set_max(int n) {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    g_chain_max = n;
+}
+
+int argmax_chain_max() {
+    std::lock_guard<std::mutex> lk(g_chain_mu);
+    return g_chain_max;
+}
+
+void argmax_set_batch_all_greedy(bool all_greedy) {
+    g_batch_all_greedy.store(all_greedy, std::memory_order_release);
+}
+
+bool argmax_batch_all_greedy() {
+    return g_batch_all_greedy.load(std::memory_order_acquire);
+}
+
 int argmax_configure(bool enabled, const int32_t * ids, int32_t n) {
     state & v = s();
     std::lock_guard<std::mutex> lk(v.mu);
-    v.enabled = false;
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
-    v.pubs.clear();
-    v.suppress.clear();
-    if (ids && n > 0) {
-        v.suppress.assign(ids, ids + n);
-        std::sort(v.suppress.begin(), v.suppress.end());
-        v.suppress.erase(std::unique(v.suppress.begin(), v.suppress.end()), v.suppress.end());
-    }
+    v.R = ARGMAX_MAX_ROWS;
+    const bool multi_slot = axera_n_seq_max() > 1;
     if (!enabled) {
+        if (!multi_slot) {
+            v.enabled = false;
+            v.pubs.clear();
+            v.suppress.clear();
+        }
         return 0;
     }
-    // A sampler is configured before the adapter loads the manifest. Request the fast path now; the combined head
-    // publishes rows once it runs, and a manifest without one simply never publishes (the caller then falls back to
-    // the full logits). Four is the largest head the model code binds, including MTP verify.
-    v.enabled = true;
+    std::vector<int32_t> next_sup;
+    if (ids && n > 0) {
+        next_sup.assign(ids, ids + n);
+        std::sort(next_sup.begin(), next_sup.end());
+        next_sup.erase(std::unique(next_sup.begin(), next_sup.end()), next_sup.end());
+    }
+    if (v.enabled && v.suppress == next_sup) {
+        return v.R;
+    }
+    v.pubs.clear();
+    v.suppress = std::move(next_sup);
+    v.enabled  = true;
     return v.R;
 }
 
@@ -113,7 +178,7 @@ void argmax_reset() {
     // a head may publish whether or not the sampler that owns this configuration asks for fused rows: the MTP draft
     // head is always greedy while the request's target sampler may not be, and both share this process-wide state.
     // A take still happens only from a sampler that configured npu_argmax (rows > 0 below).
-    v.R = 4;
+    v.R = ARGMAX_MAX_ROWS;
     v.pubs.clear();
     v.suppress.clear();
 }

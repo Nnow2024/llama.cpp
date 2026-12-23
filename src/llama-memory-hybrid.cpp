@@ -4,6 +4,9 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <algorithm>
+#include <unordered_map>
+
 //
 // llama_memory_hybrid
 //
@@ -64,6 +67,17 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_recr
     )) {}
 
+static bool backend_supports_ragged_hybrid() {
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * fn = (bool (*)()) ggml_backend_reg_get_proc_address(
+            ggml_backend_reg_get(i), "ggml_backend_supports_ragged_hybrid");
+        if (fn && fn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     static const bool mprof = getenv("LLAMA_GRAPH_PROF") != nullptr;
     struct macc { int64_t n = 0, split = 0, recr = 0, attn = 0, make = 0; };
@@ -75,11 +89,40 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        const bool has_prompt = balloc.get_n_tokens() > balloc.get_n_outputs();
+        const bool unified    = (mem_attn->get_n_stream() == 1);
+        bool       multi_seq  = false;
+        if (has_prompt && !embd_all && unified && backend_supports_ragged_hybrid()) {
+            const llama_batch & b = balloc.get_batch();
+            if (b.n_tokens > 1 && b.seq_id) {
+                const llama_seq_id s0 = b.seq_id[0][0];
+                for (int32_t i = 1; i < b.n_tokens; ++i) {
+                    if (b.seq_id[i][0] != s0) {
+                        multi_seq = true;
+                        break;
+                    }
+                }
+                if (multi_seq) {
+                    std::unordered_map<llama_seq_id, int32_t> seq_cnt;
+                    int32_t max_cnt = 0;
+                    for (int32_t i = 0; i < b.n_tokens; ++i) {
+                        max_cnt = std::max(max_cnt, ++seq_cnt[b.seq_id[i][0]]);
+                    }
+                    if (max_cnt > 512) {
+                        multi_seq = false;
+                    }
+                }
+            }
+        }
+
         while (true) {
             llama_ubatch ubatch;
 
-            if (embd_all) {
-                // if all tokens are output, split by sequence
+            if (multi_seq) {
+                // pack ragged multi-prompt and mixed prefill+decode batches into <=256-token ubatches
+                ubatch = balloc.split_simple(std::min<uint32_t>(n_ubatch, 256));
+            } else if (embd_all || has_prompt) {
+                // keep single-sequence long prompts unfragmented (hits 4K prefill kernels)
                 ubatch = balloc.split_seq(n_ubatch);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
@@ -155,9 +198,37 @@ bool llama_memory_hybrid::get_can_shift() const {
     return mem_attn->get_can_shift();
 }
 
+bool llama_memory_hybrid::can_seq_rm_partial() const {
+    // seq_rm() tries the recurrent cache first and refuses the whole edit if it
+    // cannot roll its state back; without snapshots a partial removal of a
+    // non-empty sequence always fails.
+    return mem_recr->can_seq_rm_partial();
+}
+
+static void axera_hybrid_notify_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) {
+    static auto * fn = []() {
+        auto * reg = ggml_backend_reg_by_name("AXERA");
+        return reg ? (void (*)(int32_t, int32_t, int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_notify_seq_rm") : nullptr;
+    }();
+    if (fn) {
+        fn(seq_id, p0, p1);
+    }
+}
+
+static void axera_hybrid_notify_seq_keep(int32_t seq_id) {
+    static auto * fn = []() {
+        auto * reg = ggml_backend_reg_by_name("AXERA");
+        return reg ? (void (*)(int32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_notify_seq_keep") : nullptr;
+    }();
+    if (fn) {
+        fn(seq_id);
+    }
+}
+
 void llama_memory_hybrid::clear(bool data) {
     mem_attn->clear(data);
     mem_recr->clear(data);
+    axera_hybrid_notify_seq_rm(-1, -1, -1);
 }
 
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -166,7 +237,13 @@ bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
-    return mem_attn->seq_rm(seq_id, p0, p1);
+    if (!mem_attn->seq_rm(seq_id, p0, p1)) {
+        return false;
+    }
+    if (seq_id < 0 || (p0 <= 0 && p1 < 0)) {
+        axera_hybrid_notify_seq_rm((int32_t) seq_id, (int32_t) p0, (int32_t) p1);
+    }
+    return true;
 }
 
 void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -177,6 +254,7 @@ void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);
+    axera_hybrid_notify_seq_keep((int32_t) seq_id);
 }
 
 void llama_memory_hybrid::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {

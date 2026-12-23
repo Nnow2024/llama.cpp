@@ -530,8 +530,24 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
-    const uint32_t n_seq_tokens = ubatch.n_seq_tokens;
-    const uint32_t n_seqs       = ubatch.n_seqs;
+    std::vector<std::pair<uint32_t, uint32_t>> seq_runs;
+    if (ubatch.equal_seqs()) {
+        seq_runs.reserve(ubatch.n_seqs);
+        for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+            seq_runs.emplace_back(s * ubatch.n_seq_tokens, ubatch.n_seq_tokens);
+        }
+    } else {
+        for (uint32_t t = 0; t < ubatch.n_tokens; ) {
+            const llama_seq_id sid = ubatch.seq_id[t][0];
+            uint32_t len = 1;
+            while (t + len < ubatch.n_tokens && ubatch.seq_id[t + len][0] == sid) {
+                ++len;
+            }
+            seq_runs.emplace_back(t, len);
+            t += len;
+        }
+    }
+    const uint32_t n_seqs = (uint32_t) seq_runs.size();
 
     // if we have enough unused cells before the current head ->
     //   better to start searching from the beginning of the cache, hoping to fill it
@@ -539,19 +555,12 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         head = 0;
     }
 
-    // For recurrent state architectures (like Mamba or RWKV),
-    // each cache cell can store the state for a whole sequence.
-    // A slot should be always be contiguous.
-
-    // can only process batches with an equal number of new tokens in each sequence
-    GGML_ASSERT(ubatch.equal_seqs());
-
     int32_t min = size - 1;
     int32_t max = 0;
 
     // everything should fit if all seq_ids are smaller than the max
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const uint32_t i = s*n_seq_tokens; // first token of sequence set s
+        const uint32_t i = seq_runs[s].first; // first token of sequence set s
         const uint32_t n_seq_id = ubatch.n_seq_id[i];
 
         for (uint32_t j = 0; j < n_seq_id; ++j) {
@@ -614,7 +623,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
     // find usable cell range
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const uint32_t i = s*n_seq_tokens;
+        const uint32_t i = seq_runs[s].first;
         const llama_seq_id seq_id = ubatch.seq_id[i][0];
         auto & seq_meta = cells[seq_id];
         bool has_cell = false;
@@ -653,7 +662,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
     // gather and re-order
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const uint32_t i = s*n_seq_tokens;
+        const uint32_t i = seq_runs[s].first;
         const int32_t dst_id = s + min;
         const int32_t src_id = cells[ubatch.seq_id[i][0]].tail;
         if (dst_id != src_id) {
@@ -678,16 +687,17 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 
     // update the pos of the used seqs
     for (uint32_t s = 0; s < n_seqs; ++s) {
-        const uint32_t i = s*n_seq_tokens;
-        const llama_pos last_pos = ubatch.pos[i + n_seq_tokens - 1];
+        const uint32_t i    = seq_runs[s].first;
+        const uint32_t slen = seq_runs[s].second;
+        const llama_pos last_pos = ubatch.pos[i + slen - 1];
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) slen) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
-                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
+                __func__, last_pos, cell.pos, ubatch.seq_id[i][0], slen);
         }
         cell.pos = last_pos;
         cell.seq_id.clear();
@@ -743,6 +753,12 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
 bool llama_memory_recurrent::get_can_shift() const {
     // shifting the pos is trivial for recurrent models
     return true;
+}
+
+bool llama_memory_recurrent::can_seq_rm_partial() const {
+    // snapshots can roll a layer state back; a filtered cache (no layer
+    // buffers, as in the MTP draft context) only moves its position back
+    return n_rs_seq > 0 || is_empty();
 }
 
 bool llama_memory_recurrent::is_empty() const {

@@ -18,6 +18,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "ggml-axera.h"
 #include "../src/llama-ext.h" // llama_set_embeddings_nextn (target h_nextn while drafting)
 #include "log.h"
 #include "sampling.h"
@@ -33,6 +34,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cinttypes>
 #include <cstdlib>
@@ -557,8 +559,11 @@ struct server_slot {
     int   spec_retry_at = 0;
     bool  spec_retry_one = false;
     bool  spec_structured = false;
-    bool  spec_nextn_on     = true;  // ctx_tgt currently computes h_nextn
-    bool  spec_mtp          = false;
+    bool  spec_nextn_on        = true;  // ctx_tgt currently computes h_nextn
+    bool  spec_dflash_taps_on  = true;  // ctx_tgt currently taps layers for DFlash
+    bool  spec_mtp             = false;
+    bool  spec_dflash          = false;
+    bool  spec_adaptive        = true;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -640,6 +645,15 @@ struct server_slot {
         // request turned them off to run the target at plain speed
         if (spec_mtp && ctx_tgt) {
             llama_set_embeddings_nextn(ctx_tgt, true, false);
+        }
+        if (spec_dflash) {
+            if (spec && !spec_dflash_taps_on) {
+                common_speculative_set_dflash_taps(spec, true);
+                spec_dflash_taps_on = true;
+            }
+            if (ctx_tgt) {
+                llama_set_prebuild_decode(ctx_tgt, false);
+            }
         }
 
         n_predict_max = -1;
@@ -833,14 +847,7 @@ struct server_slot {
         }
         spec_round_t0 = ggml_time_us();
 
-        static const bool adaptive = [] {
-            const char * e = getenv("LLAMA_SPEC_ADAPTIVE");
-            const bool   v = e == nullptr || atoi(e) != 0;
-            if (getenv("LLAMA_SPEC_GATE_DEBUG")) {
-                fprintf(stderr, "spec gate: LLAMA_SPEC_ADAPTIVE=%s -> %d\n", e ? e : "(unset)", (int) v);
-            }
-            return v;
-        }();
+        const bool adaptive = spec_adaptive;
         // probe schedule: the first at 8 generated tokens, then every 20.  A probe is 3 chain steps, each compared
         // with the token the target generates plainly next; two windows already match the verified acceptance of the
         // scenes we measured, and a third covers the slower starters.
@@ -953,12 +960,34 @@ struct server_slot {
             }
         }
 
+        static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+        static const bool dflash_skip_prebuild = getenv("LLAMA_DFLASH_SKIP_PREBUILD") == nullptr || atoi(getenv("LLAMA_DFLASH_SKIP_PREBUILD")) != 0;
+        if (dflash_adaptive && spec_dflash && window_mode) {
+            const bool single_seq = llama_n_seq_max(ctx_tgt) == 1;
+            if (!spec_gate_init) {
+                spec_gate_init = true;
+                spec_gate_on   = true;
+                if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
+            }
+            if (spec_gate_locked) {
+                if (single_seq && spec_dflash_taps_on) {
+                    common_speculative_set_dflash_taps(spec, false);
+                    spec_dflash_taps_on = false;
+                    llama_set_prebuild_decode(ctx_tgt, true);
+                }
+                return 0;
+            }
+            if (single_seq || dflash_skip_prebuild) llama_set_prebuild_decode(ctx_tgt, false);
+        }
+
         // determine the max draft that fits the current slot state
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
 
-        if (n_remaining() > 0) {
+        // Keep fixed T=8 verify shape at the tail for DFlash (process_token stops at exact n_predict),
+        // avoiding 4-5x 25ms target graph rebuilds for the final 1..7 tokens.
+        if (n_remaining() > 0 && !spec_dflash) {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
@@ -971,9 +1000,8 @@ struct server_slot {
         return n_draft_max;
     }
 
-    void note_trial_round(int n_accepted, int n_draft) {
-        static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                     atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+    void note_trial_round(int n_accepted, int n_draft, int n_active_gen = 1) {
+        const bool adaptive = spec_adaptive;
         static const bool window_mode = getenv("LLAMA_SPEC_GATE_WINDOW") == nullptr ||
                                         atoi(getenv("LLAMA_SPEC_GATE_WINDOW")) != 0;
         if (!adaptive) {
@@ -1000,6 +1028,63 @@ struct server_slot {
                 spec_retry_at    = (int) stats.n_gen + retry_gap;
                 llama_set_prebuild_decode(ctx_tgt, true);
                 SLT_INF(*this, "adaptive MTP off (retry %d/%d)\n", n_accepted, n_draft);
+            }
+            return;
+        }
+        static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+        if (dflash_adaptive && window_mode && spec_dflash && !spec_gate_locked && n_draft > 0 && n_active_gen == 1) {
+            // Block-size-invariant tau (= 1 + accepted_per_round) gate: works identically for T=8 and T=16.
+            // Break-even vs Plain T=1 is tau ~ 3.0-3.2; default 2.65 cleanly disables low-acceptance
+            // open-ended chat (~2.0) while leaving doc/code/math (>=3.6) untouched.
+            static const bool dflash_ctx_adaptive = getenv("LLAMA_DFLASH_CTX_ADAPTIVE") == nullptr ||
+                atoi(getenv("LLAMA_DFLASH_CTX_ADAPTIVE")) != 0;
+            float default_close_tau = 1.95f;
+            if (dflash_ctx_adaptive) {
+                const int n_ctx_cur = prompt.n_tokens();
+                if (n_ctx_cur >= 98304) {
+                    default_close_tau = 1.30f;
+                } else if (n_ctx_cur >= 49152) {
+                    default_close_tau = 1.45f;
+                } else if (n_ctx_cur >= 16384) {
+                    default_close_tau = 1.60f;
+                }
+            }
+            const float close_tau = getenv("LLAMA_DFLASH_CLOSE_TAU")
+                ? (float) atof(getenv("LLAMA_DFLASH_CLOSE_TAU")) : default_close_tau;
+            const int min_rounds = getenv("LLAMA_DFLASH_WINDOW_MIN")
+                ? std::max(4, atoi(getenv("LLAMA_DFLASH_WINDOW_MIN"))) : 10;
+
+            if (spec_window_n == spec_window_cap) {
+                spec_window_total_acc   -= spec_window_acc[spec_window_pos];
+                spec_window_total_draft -= spec_window_draft[spec_window_pos];
+            } else {
+                spec_window_n++;
+            }
+            spec_window_acc[spec_window_pos]   = n_accepted;
+            spec_window_draft[spec_window_pos] = n_draft;
+            spec_window_total_acc   += n_accepted;
+            spec_window_total_draft += n_draft;
+            spec_window_all_acc     += n_accepted;
+            spec_window_all_draft   += n_draft;
+            spec_window_pos = (spec_window_pos + 1) % spec_window_cap;
+            spec_window_rounds++;
+
+            if (spec_window_rounds >= min_rounds && spec_window_n > 0) {
+                const float win_tau = 1.0f + (float) spec_window_total_acc / (float) spec_window_n;
+                const float all_tau = 1.0f + (float) spec_window_all_acc   / (float) spec_window_rounds;
+                if (win_tau < close_tau && all_tau < close_tau + 0.10f) {
+                    spec_gate_on     = false;
+                    spec_gate_locked = true;
+                    if (llama_n_seq_max(ctx_tgt) == 1) {
+                        if (spec_dflash_taps_on) {
+                            common_speculative_set_dflash_taps(spec, false);
+                            spec_dflash_taps_on = false;
+                        }
+                        llama_set_prebuild_decode(ctx_tgt, true);
+                    }
+                    SLT_INF(*this, "adaptive DFlash off (win_tau=%.2f, all_tau=%.2f < %.2f after %d rounds)\n",
+                            (double) win_tau, (double) all_tau, (double) close_tau, spec_window_rounds);
+                }
             }
             return;
         }
@@ -1707,6 +1792,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    bool spec_adaptive = true;
 
     // only used by SERVER_TASK_TYPE_TTS, on the main loop thread
     std::unique_ptr<mtmd_helper::gen_audio> tts_gen;
@@ -1726,6 +1812,8 @@ private:
 
     // slots / clients
     std::vector<server_slot> slots;
+    size_t prefill_rr_cursor = 0;
+    std::vector<server_slot *> prefill_rr_order;
 
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
@@ -1898,6 +1986,9 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool spec_dflash = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -2199,6 +2290,11 @@ private:
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
         }
+        if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+            fprintf(stderr, "qh3 spec types: tgt=%d dft=%d tgt_n_rs=%u dft_n_rs=%u\n",
+                    (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                    llama_n_rs_seq(ctx_tgt), ctx_dft ? llama_n_rs_seq(ctx_dft) : 0u);
+        }
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
@@ -2213,6 +2309,23 @@ private:
             llama_set_prebuild_decode(ctx_dft, false);
         }
 
+        {
+            const char * env_adaptive = getenv("LLAMA_SPEC_ADAPTIVE");
+            if (env_adaptive != nullptr && env_adaptive[0] != '\0') {
+                spec_adaptive = atoi(env_adaptive) != 0;
+            } else {
+                char arch[64] = {};
+                const bool is_qwen4exp =
+                    llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) >= 0 &&
+                    std::strcmp(arch, "qwen4exp") == 0;
+                spec_adaptive = !is_qwen4exp;
+            }
+            if (getenv("LLAMA_SPEC_GATE_DEBUG")) {
+                fprintf(stderr, "spec gate: LLAMA_SPEC_ADAPTIVE=%s -> %d\n",
+                        env_adaptive ? env_adaptive : "(unset)", (int) spec_adaptive);
+            }
+        }
+
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
@@ -2225,9 +2338,11 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.spec_mtp = spec_mtp;
-            slot.n_ctx   = n_ctx_slot();
+            slot.spec          = spec.get();
+            slot.spec_mtp      = spec_mtp;
+            slot.spec_dflash   = spec_dflash;
+            slot.spec_adaptive = spec_adaptive;
+            slot.n_ctx         = n_ctx_slot();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2835,8 +2950,7 @@ private:
             : SLOT_STATE_STARTED;
 
         if (spec && ctx_dft && params_base.speculative.draft.n_max > 0) {
-            static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                         atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+            const bool adaptive = spec_adaptive;
             static const bool window_mode = getenv("LLAMA_SPEC_GATE_WINDOW") == nullptr ||
                                             atoi(getenv("LLAMA_SPEC_GATE_WINDOW")) != 0;
             bool cold_dormant = false;
@@ -4584,6 +4698,40 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
+        if (spec) {
+            static const bool df_adapt = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+            static const int  df_max_c = getenv("LLAMA_DFLASH_MAX_CONC") ? atoi(getenv("LLAMA_DFLASH_MAX_CONC")) : 4;
+            if (df_adapt && df_max_c > 0) {
+                int n_busy = 0;
+                for (const auto & sl : slots) {
+                    if (sl.spec_dflash && (sl.state == SLOT_STATE_GENERATING || sl.state == SLOT_STATE_PROCESSING_PROMPT)) ++n_busy;
+                }
+                if (n_busy > df_max_c) {
+                    for (auto & sl : slots) {
+                        if (sl.spec_dflash && !sl.spec_gate_locked &&
+                            (sl.state == SLOT_STATE_GENERATING || sl.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                            sl.spec_gate_init = true; sl.spec_gate_on = false; sl.spec_gate_locked = true;
+                            sl.spec_draft.clear();
+                            SLT_INF(sl, "adaptive DFlash off (concurrency %d > %d -> Plain batch_decode)\n", n_busy, df_max_c);
+                        }
+                    }
+                }
+                if (n_busy > 0) {
+                    int n_active_df = 0;
+                    for (const auto & sl : slots) {
+                        if (sl.spec_dflash && !sl.spec_gate_locked &&
+                            (sl.state == SLOT_STATE_GENERATING || sl.state == SLOT_STATE_PROCESSING_PROMPT)) ++n_active_df;
+                    }
+                    static bool global_df_taps = true;
+                    const bool want_taps = n_active_df > 0;
+                    if (want_taps != global_df_taps) {
+                        common_speculative_set_dflash_taps(spec.get(), want_taps);
+                        global_df_taps = want_taps;
+                    }
+                }
+            }
+        }
+
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING) {
@@ -4630,7 +4778,13 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        static const bool spec_fast_loop = getenv("LLAMA_SPEC_FAST_LOOP") == nullptr ||
+                            atoi(getenv("LLAMA_SPEC_FAST_LOOP")) != 0;
+                        if (!spec_fast_loop || !slot.spec_dflash) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4720,6 +4874,12 @@ private:
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
+                    if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                        fprintf(stderr, "qh3 ckpt: slot=%d draft=%zu tgt_type=%d dft_type=%d use_dft=%d pos_max=%d\n",
+                                slot.id, draft.size(), (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                                (int) use_ckpt_dft, ckpt.pos_max);
+                    }
+
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
 
@@ -4751,9 +4911,57 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+            static const bool prefill_rr_env = getenv("LLAMA_PREFILL_ROUND_ROBIN") == nullptr ||
+                atoi(getenv("LLAMA_PREFILL_ROUND_ROBIN")) != 0;
+            constexpr int rr_tail_sync = 256;
+            auto slot_prompt_rem = [](const server_slot & sl) -> int {
+                if (!sl.task) {
+                    return 0;
+                }
+                if (sl.state == SLOT_STATE_STARTED) {
+                    return sl.task->n_tokens();
+                }
+                return std::max(0, sl.task->n_tokens() - sl.prompt.n_tokens());
+            };
+            int n_prompt_slots = 0;
+            int n_peer_mid     = 0; // remaining in (rr_tail_sync, n_batch]
+            int n_peer_at_tail = 0; // remaining in (0, rr_tail_sync]
+            int64_t sum_prompt_rem = 0;
+            if (prefill_rr_env && slots.size() > 1) {
+                for (const auto & sl : slots) {
+                    if (sl.state == SLOT_STATE_STARTED || sl.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        const int rem = slot_prompt_rem(sl);
+                        ++n_prompt_slots;
+                        sum_prompt_rem += rem;
+                        if (rem > rr_tail_sync && rem <= n_batch) {
+                            ++n_peer_mid;
+                        } else if (rem > 0 && rem <= rr_tail_sync) {
+                            ++n_peer_at_tail;
+                        }
+                    }
+                }
+            }
+            const bool rr_active = prefill_rr_env && n_prompt_slots >= 2 &&
+                                   (sum_prompt_rem + (int64_t) batch.size() > (int64_t) n_batch);
+            bool rr_chunk_added = false;
+            const size_t n_slots_tot = slots.size();
+            const size_t rr_start    = (rr_active && n_slots_tot > 0) ? (prefill_rr_cursor % n_slots_tot) : 0;
+            prefill_rr_order.clear();
+            prefill_rr_order.reserve(n_slots_tot);
+            for (size_t step = 0; step < n_slots_tot; ++step) {
+                prefill_rr_order.push_back(&slots[(rr_start + step) % n_slots_tot]);
+            }
+
+            iterate(prefill_rr_order, [&](server_slot & slot) {
+                if (!add_ok || batch.size() >= n_batch || rr_chunk_added) {
                     return; // batch is full, skip remaining slots
+                }
+                if (rr_active && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    const int est_rem = slot_prompt_rem(slot);
+                    // Wait for peer prompts on their final chunk (>256, <=n_batch) so all peers coalesce their last 256 tokens together.
+                    if (est_rem > 0 && est_rem <= rr_tail_sync && n_peer_mid > 0) {
+                        return;
+                    }
                 }
 
                 if (!slot.is_processing()) {
@@ -5195,6 +5403,20 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
+                    // On the Axera NPU a checkpoint forces a prompt batch to end at the last user message (and at the
+                    // near-end offsets), which leaves the tail unaligned. qwen4exp can only prefill a whole 256-token
+                    // page, so plan_batch() decodes that unaligned tail one token at a time: a <256 token prompt then
+                    // costs 27 ms/token instead of one page, and every longer prompt pays a fixed ~7 s for its last
+                    // ~256 tokens. A pure append still reuses the live state at the prompt tip; a rewritten prefix
+                    // replays the prompt in one batch. LLAMA_SERVER_CKPT_AXERA=1 restores checkpoints for debugging.
+                    static const bool ckpt_axera = [] {
+                        const char * e = getenv("LLAMA_SERVER_CKPT_AXERA");
+                        return e ? atoi(e) != 0 : ggml_backend_reg_by_name("AXERA") != nullptr;
+                    }();
+                    if (ckpt_axera) {
+                        do_checkpoint = false;
+                    }
+
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
                         if (!add_prompt_mixed(slot)) {
@@ -5258,8 +5480,30 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // Keep long prompts (> 512 rem) page-aligned (256-tok boundary) when batching alongside other slots.
+                    const int n_rem = slot.task->n_tokens() - slot.prompt.n_tokens();
+                    const int room  = n_batch - batch.size();
+                    int       b_lim = n_batch;
+                    if (batch.size() > 0 && n_rem > 512) {
+                        if (room < std::min(n_rem, 512)) {
+                            return;
+                        }
+                        if (n_rem > room && (slot.prompt.n_tokens() % 256) == 0) {
+                            b_lim = batch.size() + (room & ~255);
+                        }
+                    }
+                    // Under round-robin concurrent prefill, coalesce the final 256-token page across peer slots
+                    // so concurrent requests finish prefill together and decode in lockstep without prefill stalls.
+                    const bool can_rr_coalesce = rr_active && !input_tokens.has_mtmd && !wait_shared &&
+                                                 n_decision_first < 0 && alora_scale <= 0.0f && !do_checkpoint &&
+                                                 n_rem > rr_tail_sync && n_rem <= room &&
+                                                 ((n_peer_mid >= 2) || (n_peer_at_tail > 0));
+                    if (can_rr_coalesce) {
+                        b_lim = batch.size() + (n_rem - rr_tail_sync);
+                    }
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < b_lim) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -5430,6 +5674,12 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
+                    if (rr_active && n_tokens_cur > 0) {
+                        prefill_rr_cursor = ((size_t) slot.id + 1) % n_slots_tot;
+                        if (n_tokens_cur >= rr_tail_sync) {
+                            rr_chunk_added = true;
+                        }
+                    }
                 }
 
                 if (!slot_batched) {
@@ -5543,6 +5793,77 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Zero-topology-change tap skip: on non-tail chunks of a long prompt where every active DFlash slot
+        // still has >= max_ctx_rows prompt tokens remaining AFTER this sub-batch, skip tap copies & projections
+        // purely via a runtime bridge flag (never toggling ggml_tensor output flags -> zero graph rebuild).
+        static const bool skip_nontail_en = getenv("LLAMA_DFLASH_SKIP_NONTAIL_TAPS") == nullptr || atoi(getenv("LLAMA_DFLASH_SKIP_NONTAIL_TAPS")) != 0;
+        static const ggml_axera_dflash * ax_df = []() -> const ggml_axera_dflash * {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            return reg ? (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash") : nullptr;
+        }();
+        bool skip_nontail_taps = false;
+        if (skip_nontail_en && spec && !has_output && !batch.has_embd() && ax_df && ax_df->max_ctx_rows && ax_df->set_skip_prefill_taps) {
+            const int32_t max_ctx = ax_df->max_ctx_rows();
+            if (max_ctx > 0 && batch.view.size() > 0) {
+                bool all_nontail = true;
+                std::map<int32_t, int32_t> slot_max_pos;
+                for (int i = off; i < off + batch.view.size(); ++i) {
+                    const auto & bt = batch.tokens[i];
+                    if (!bt.is_prompt || bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size()) {
+                        all_nontail = false;
+                        break;
+                    }
+                    auto it = slot_max_pos.find(bt.id_slot);
+                    if (it == slot_max_pos.end() || bt.pos[0] > it->second) {
+                        slot_max_pos[bt.id_slot] = bt.pos[0];
+                    }
+                }
+                if (all_nontail && !slot_max_pos.empty()) {
+                    for (const auto & kv : slot_max_pos) {
+                        const server_slot & sl = slots[kv.first];
+                        if (!sl.task || !sl.spec_dflash) {
+                            all_nontail = false;
+                            break;
+                        }
+                        const int32_t rem_after = (int32_t) sl.task->n_tokens() - (kv.second + 1);
+                        if (rem_after < max_ctx) {
+                            all_nontail = false;
+                            break;
+                        }
+                    }
+                    skip_nontail_taps = all_nontail;
+                }
+            }
+        }
+        if (skip_nontail_taps) {
+            ax_df->set_skip_prefill_taps(1);
+        }
+
+        static const ggml_axera_argmax * ax_am = []() -> const ggml_axera_argmax * {
+            ggml_backend_reg_t reg = ggml_backend_reg_by_name("AXERA");
+            if (!reg) {
+                return nullptr;
+            }
+            return (const ggml_axera_argmax *) ggml_backend_reg_get_proc_address(
+                reg, "ggml_backend_axera_argmax");
+        }();
+        const bool set_argmax_hint = has_output && ax_am && ax_am->set_batch_all_greedy;
+        if (set_argmax_hint) {
+            bool all_greedy = true;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                const auto & bt = batch.tokens[i];
+                if (!bt.output) {
+                    continue;
+                }
+                if (bt.id_slot < 0 || (size_t) bt.id_slot >= slots.size() ||
+                    !common_sampler_is_npu_argmax_pure(slots[bt.id_slot].smpl.get())) {
+                    all_greedy = false;
+                    break;
+                }
+            }
+            ax_am->set_batch_all_greedy(all_greedy ? 1 : 0);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5552,6 +5873,12 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (set_argmax_hint) {
+            ax_am->set_batch_all_greedy(0);
+        }
+        if (skip_nontail_taps) {
+            ax_df->set_skip_prefill_taps(0);
+        }
 
         if (ret != 0) {
             {
@@ -5559,8 +5886,15 @@ private:
 
                 if (ret == LLAMA_DECODE_RET_SEQ_MISS) {
                     SRV_WRN("%s", "the model lost the sequence state for this batch; clearing the slot cache and replaying the prompt\n");
-                    // only the slots in this failed sub-batch: the rest of the logical batch is in the context too, but
-                    // their prompts are still sound and clearing them would throw away work for no reason
+                    bool has_prompt_slot = false;
+                    for (int i = off; i < off + batch.view.size(); ++i) {
+                        const int id_slot = batch.tokens[i].id_slot;
+                        if (id_slot >= 0 && (size_t) id_slot < slots.size() &&
+                            slots[id_slot].state != SLOT_STATE_GENERATING) {
+                            has_prompt_slot = true;
+                            break;
+                        }
+                    }
                     std::vector<bool> cleared(slots.size(), false);
                     for (int i = off; i < off + batch.view.size(); ++i) {
                         const int id_slot = batch.tokens[i].id_slot;
@@ -5569,6 +5903,11 @@ private:
                         }
                         cleared[id_slot] = true;
                         server_slot & slot = slots[id_slot];
+                        if (has_prompt_slot && slot.state == SLOT_STATE_GENERATING) {
+                            slot.i_batch = -1;
+                            slot.spec_i_batch.clear();
+                            continue;
+                        }
                         slot.prompt_clear();
                         slot.state       = SLOT_STATE_STARTED;
                         slot.i_batch     = -1;
@@ -5639,34 +5978,38 @@ private:
         // cost acceptance, never output correctness
         if (spec) {
             const server_slot * sb = batch.slot_batched;
-            static const bool adaptive = getenv("LLAMA_SPEC_ADAPTIVE") == nullptr ||
-                                         atoi(getenv("LLAMA_SPEC_ADAPTIVE")) != 0;
+            const bool adaptive = spec_adaptive;
             // with drafting permanently off there is nothing to catch the draft context up to, and skipping the
             // catch-up is the whole point of the dormant state.  A probe round must run it, otherwise the probe
             // drafts from a stale context.
-            const bool dormant = adaptive && params_base.n_parallel == 1 && sb && sb->spec_mtp &&
-                                 !sb->spec_gate_on;
-            // Once the acceptance window has closed the gate for this request there is no future probe, so the draft
-            // context is intentionally left stale.  Skipping the speculative hook entirely also avoids copying every
-            // target hidden row into an observe queue that will never be consumed.
-            // A locked dormant request has no future probe or retry (unless a retry explicitly unlocked it), so its
-            // prompt prefill must not call the speculative hook either: process_task may have disabled the target's
-            // h_nextn rows, and the draft context's KV will never be consumed.
-            const bool dormant_skip = dormant && sb->spec_gate_locked;
-            if (dormant_skip) {
-                // plain target decode: no draft work while the gate is closed
-            } else if (dormant) {
-                // single-token dormant rounds only queue the target row for the next probe; a prompt batch is still
-                // decoded by the draft context so the MTP KV covers the prompt before the first probe
-                common_speculative_set_observe(spec.get(), batch.view.size() == 1);
-            } else {
-                common_speculative_set_observe(spec.get(), false);
+            static const bool dflash_adaptive = getenv("LLAMA_DFLASH_ADAPTIVE") == nullptr || atoi(getenv("LLAMA_DFLASH_ADAPTIVE")) != 0;
+            int n_df_locked = 0;
+            if (dflash_adaptive && sb && sb->spec_dflash) {
+                for (int i = off; i < off + batch.view.size(); ++i) {
+                    const int id_slot = batch.tokens[i].id_slot;
+                    if (id_slot >= 0 && (size_t) id_slot < slots.size() && slots[id_slot].spec_gate_locked) ++n_df_locked;
+                }
+            }
+            const bool df_all_locked = dflash_adaptive && sb && sb->spec_dflash && n_df_locked == batch.view.size();
+            const bool dormant = (params_base.n_parallel == 1 && sb && adaptive && sb->spec_mtp && !sb->spec_gate_on) || df_all_locked;
+            const bool dormant_skip = skip_nontail_taps || df_all_locked || (dormant && sb && sb->spec_gate_locked);
+            if (!dormant_skip) {
+                common_speculative_set_observe(spec.get(), dormant && batch.view.size() == 1);
             }
             bool ok = true;
             if (!dormant_skip) {
-                queue_tasks.yield_to_queue([&]() {
-                    ok = common_speculative_process(spec.get(), batch.view);
-                });
+                if (n_df_locked > 0) {
+                    common_batch active_view(ctx_tgt);
+                    for (int k = 0; k < batch.view.size(); ++k) {
+                        const int id_slot = batch.tokens[off + k].id_slot;
+                        if (id_slot >= 0 && (size_t) id_slot < slots.size() && slots[id_slot].spec_gate_locked) continue;
+                        const auto & tok = batch.view.tokens[k];
+                        active_view.add(tok.id, tok.pos[0], tok.seq_id, false);
+                    }
+                    queue_tasks.yield_to_queue([&]() { ok = common_speculative_process(spec.get(), active_view); });
+                } else {
+                    queue_tasks.yield_to_queue([&]() { ok = common_speculative_process(spec.get(), batch.view); });
+                }
             }
 
             if (!ok) {
@@ -5767,7 +6110,7 @@ private:
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
-                if (slot.can_speculate()) {
+                if (slot.can_speculate() && !slot.spec_gate_locked) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
@@ -5845,7 +6188,13 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                static const bool spec_fast_loop = getenv("LLAMA_SPEC_FAST_LOOP") == nullptr ||
+                    atoi(getenv("LLAMA_SPEC_FAST_LOOP")) != 0;
+                // smpl_save is only restored when use_ckpt_tgt triggers on rollback (n_rollback <= n_draft).
+                const bool need_smpl_save = !spec_fast_loop ||
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                common_sampler_ptr smpl_save(need_smpl_save ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5874,6 +6223,15 @@ private:
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
+                if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                    fprintf(stderr, "qh3 rollback: slot=%d prompt_n=%d drafts=%zu accepted=%zu n_rollback=%u "
+                            "tgt_type=%d dft_type=%d ckpt_pos_max=%d ckpt_n=%d draft_data=%zu\n",
+                            slot.id, slot.prompt.n_tokens(), slot.spec_draft.size(), accepted.size(), n_rollback,
+                            (int) ctx_tgt_seq_rm_type, (int) ctx_dft_seq_rm_type,
+                            slot.spec_ckpt.pos_max, (int) slot.spec_ckpt.n_tokens,
+                            slot.spec_ckpt.data_dft.size());
+                }
+
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_rollback > llama_n_rs_seq(ctx_tgt));
@@ -5899,6 +6257,10 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
+                        if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                            fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=ckpt range=[%d,-1) prompt_n=%d\n",
+                                    slot.id, ckpt.pos_max + 1, slot.prompt.n_tokens());
+                        }
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
@@ -5927,7 +6289,9 @@ private:
 
             slot.stats.update_gen_last();
 
-            slot.note_trial_round((int) n_accepted, (int) n_draft);
+            int n_active_gen = 0;
+            for (const auto & sc : slots) if (sc.state == SLOT_STATE_GENERATING) ++n_active_gen;
+            slot.note_trial_round((int) n_accepted, (int) n_draft, n_active_gen);
 
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
@@ -5948,6 +6312,10 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
+            if (getenv("GGML_AXERA_SPEC_DEBUG")) {
+                fprintf(stderr, "qh3 seq_rm_apply: slot=%d path=partial range=[%d,-1) prompt_n=%d\n",
+                        slot.id, slot.prompt.tokens.pos_next(), slot.prompt.n_tokens());
+            }
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             for (size_t i = 0; i < ids.size(); ++i) {

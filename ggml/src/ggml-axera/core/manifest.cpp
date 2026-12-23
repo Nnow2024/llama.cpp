@@ -1,8 +1,13 @@
 // Axera NPU backend core: the kernel directory's manifest.json and its kernels
 
 #include "manifest.h"
+#include "../models/deepseek_v4_1_flash/dsv41_plan.h"
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <memory>
 #include <thread>
 
 #include <map>
@@ -69,12 +74,14 @@ void async_noop(AX_ENGINE_HANDLE, AX_ENGINE_CONTEXT_T, async_task_t, int32_t, vo
 // one call in flight: the descriptors live here until its wait
 struct async_call {
     const kernel *                     k = nullptr;
-    const char *                       what = "";
+    std::string                        what;
     std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
     std::vector<uint32_t>              attrs;
     AX_ENGINE_IO_T                     io{};
     async_options                      opt{};
     async_task_t                       id = 0;
+    bool                               submitted = false;  // the runtime accepted this call
+    bool                               done      = false;  // no task to wait for (synchronous fallback)
 };
 
 [[noreturn]] void npu_fail(const kernel & k, const std::vector<AX_ENGINE_IO_BUFFER_T> & in,
@@ -83,8 +90,8 @@ struct async_call {
         const auto & bufs = o ? out : in;
         for (size_t i = 0; i < bufs.size(); ++i) {
             const AX_ENGINE_IOMETA_T & mt = o ? k.info->pOutputs[i] : k.info->pInputs[i];
-            fprintf(stderr, "axera: %s 0x%x: %s %zu %s: %u bytes (bound %u at phy 0x%llx)\n", api, ret, o ? "output" : "input",
-                    i, mt.pName, mt.nSize, bufs[i].nSize, (unsigned long long) bufs[i].phyAddr);
+            fprintf(stderr, "axera: %s 0x%x: %s %zu %s: %llu bytes (bound %llu at phy 0x%llx)\n", api, ret, o ? "output" : "input",
+                    i, mt.pName, (unsigned long long) mt.nSize, (unsigned long long) bufs[i].nSize, (unsigned long long) bufs[i].phyAddr);
         }
     }
     GGML_ABORT("axera: %s: kernel %s failed (%s 0x%x)\n", what, k.desc->role.c_str(), api, ret);
@@ -129,7 +136,7 @@ bool async_submit(async_call & c, size_t slot) {
         return false;
     }
     if (rc != 0 || !c.id) {
-        npu_fail(k, c.in, c.out, rc, "RunAsync", c.what);
+        npu_fail(k, c.in, c.out, rc, "RunAsync", c.what.c_str());
     }
     return true;
 }
@@ -138,7 +145,7 @@ void async_wait(async_call & c) {
     int32_t       result = 0;
     const int32_t rc     = aapi().wait(c.k->handle, c.id, ASYNC_WAIT_MS, &result);
     if (rc != 0 || result != 0) {
-        npu_fail(*c.k, c.in, c.out, rc != 0 ? rc : result, rc != 0 ? "WaitAsync" : "async task", c.what);
+        npu_fail(*c.k, c.in, c.out, rc != 0 ? rc : result, rc != 0 ? "WaitAsync" : "async task", c.what.c_str());
     }
 }
 
@@ -171,55 +178,243 @@ bool axera_npu_async() {
 }
 
 struct axera_npu_batch::impl {
-    std::vector<async_call *> calls;  // (stable addresses: the runtime holds the descriptors)
+    struct job {
+        const kernel *                     k = nullptr;
+        std::string                        what;
+        std::vector<AX_ENGINE_IO_BUFFER_T> in, out;
+    };
+    bool                      force_async = false;
+    bool                      async_ok = false;
+    bool                      threaded = false;
+    std::thread               worker;
+    std::mutex                mu;
+    std::condition_variable   cv_work, cv_ready;
+    std::deque<std::unique_ptr<job>> jobs;
+    // Every accepted call, in submission order.  The submit worker appends
+    // before it calls RunAsync so a waiter can release an earlier task and
+    // keep the runtime queue moving even while the worker is blocked.
+    std::deque<async_call *>  calls;
+    std::vector<async_call *> spare;
+    size_t                    inflight_jobs = 0;  // popped jobs not yet in `calls`
+    bool                      stop = false;
 };
 
-axera_npu_batch::axera_npu_batch() : p(new impl) {}
+static bool batch_async_ok(bool force_async) {
+    if (axera_npu_async()) {
+        return true;
+    }
+    if (!force_async) {
+        return false;
+    }
+    const async_api & api = aapi();
+    if (!api.create_context || !api.run || !api.run_group || !api.wait || !api.capability) {
+        return false;
+    }
+    uint32_t      cap = 0;
+    const int32_t rc  = api.capability(&cap);
+    if (rc != 0 || !(cap & ASYNC_CAP)) {
+        return false;
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "axera: NPU calls asynchronous (prefill batch)\n");
+    }
+    return true;
+}
+
+void axera_npu_batch::worker_main(impl * p) {
+    for (;;) {
+        std::unique_ptr<axera_npu_batch::impl::job> j;
+        {
+            std::unique_lock<std::mutex> lk(p->mu);
+            p->cv_work.wait(lk, [&] { return p->stop || !p->jobs.empty(); });
+            if (p->stop && p->jobs.empty()) {
+                return;
+            }
+            j = std::move(p->jobs.front());
+            p->jobs.pop_front();
+            ++p->inflight_jobs;
+        }
+        async_call * c = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            if (!p->spare.empty()) {
+                c = p->spare.back();
+                p->spare.pop_back();
+            }
+        }
+        if (!c) {
+            c = new async_call;
+        }
+        c->k         = j->k;
+        c->what      = j->what;
+        c->in        = j->in;
+        c->out       = j->out;
+        c->attrs.clear();
+        c->io        = {};
+        c->opt       = {};
+        c->id        = 0;
+        c->submitted = false;
+        c->done      = false;
+        size_t slot = 0;
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            for (const async_call * q : p->calls) {
+                slot += q->k == j->k;
+            }
+            p->calls.push_back(c);
+            --p->inflight_jobs;
+        }
+        p->cv_ready.notify_all();
+        axera_thermal_guard();
+        axera_timer t("kernel: RunAsync (submit)");
+        const bool ok = async_submit(*c, slot);
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            c->submitted = ok;
+            c->done      = !ok;
+        }
+        p->cv_ready.notify_all();
+        if (!ok) {
+            // A kernel that refuses asynchronous submission is not expected
+            // for the Qwen4 prefill set.  Running it synchronously here would
+            // race the tasks already in flight on other contexts; fail closed
+            // instead of silently corrupting the chain.
+            GGML_ABORT("axera: prefill submit worker: kernel %s refused async\n",
+                       j->k->desc->role.c_str());
+        }
+    }
+}
+
+axera_npu_batch::axera_npu_batch(bool force_async) : p(new impl) {
+    p->force_async = force_async;
+    p->async_ok    = batch_async_ok(force_async);
+    const char * e = std::getenv("GGML_AXERA_Q4E_SUBMIT_THREAD");
+    const bool want_thread = !e || !*e || std::atoi(e) != 0;
+    p->threaded = p->async_ok && want_thread;
+    if (p->threaded) {
+        p->worker = std::thread(worker_main, p);
+    }
+}
 
 axera_npu_batch::~axera_npu_batch() {
     wait();
+    {
+        std::lock_guard<std::mutex> lk(p->mu);
+        p->stop = true;
+    }
+    p->cv_work.notify_all();
+    if (p->worker.joinable()) {
+        p->worker.join();
+    }
+    for (async_call * c : p->spare) {
+        delete c;
+    }
     delete p;
 }
 
 size_t axera_npu_batch::size() const {
-    return p->calls.size();
+    std::lock_guard<std::mutex> lk(p->mu);
+    return p->calls.size() + p->jobs.size() + p->inflight_jobs;
 }
 
 void axera_npu_batch::add(const kernel & k, std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_IO_BUFFER_T> & out,
                           const char * what) {
     GGML_ASSERT(in.size() == k.info->nInputSize && out.size() == k.info->nOutputSize);
-    if (axera_npu_async() && !k.async_refused) {
+    if (p->threaded && !k.async_refused) {
+        auto j    = std::make_unique<impl::job>();
+        j->k      = &k;
+        j->what   = what;
+        j->in     = in;
+        j->out    = out;
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            p->jobs.push_back(std::move(j));
+        }
+        p->cv_work.notify_one();
+        return;
+    }
+    if (p->async_ok && !k.async_refused) {
+        // Caller asked for the old inline submission window.
         size_t slot = 0;
         for (const async_call * c : p->calls) {
             slot += c->k == &k;
         }
-        auto * c = new async_call;
-        c->k     = &k;
-        c->what  = what;
-        c->in    = in;
-        c->out   = out;
+        async_call * c = nullptr;
+        if (!p->spare.empty()) {
+            c = p->spare.back();
+            p->spare.pop_back();
+        } else {
+            c = new async_call;
+        }
+        c->k         = &k;
+        c->what      = what;
+        c->in        = in;
+        c->out       = out;
+        c->attrs.clear();
+        c->io  = {};
+        c->opt = {};
+        c->id  = 0;
+        c->submitted = false;
+        c->done      = false;
         axera_thermal_guard();
         axera_timer t("kernel: RunAsync (submit)");
         if (async_submit(*c, slot)) {
+            c->submitted = true;
             p->calls.push_back(c);
             return;
         }
-        delete c;
+        p->spare.push_back(c);
     }
     wait();  // (a synchronous call after the calls in flight)
     k.run(in, out, what);
 }
 
 void axera_npu_batch::wait() {
-    if (p->calls.empty()) {
+    const size_t total = size();
+    wait_prefix(total);
+}
+
+void axera_npu_batch::wait_prefix(size_t n) {
+    if (n == 0) {
         return;
     }
     axera_timer t("kernel: WaitAsync (batch)");
-    for (async_call * c : p->calls) {
-        async_wait(*c);
-        delete c;
+    if (!p->threaded) {
+        if (p->calls.empty()) {
+            return;
+        }
+        n = std::min(n, p->calls.size());
+        for (size_t i = 0; i < n; ++i) {
+            async_wait(*p->calls[i]);
+            p->spare.push_back(p->calls[i]);
+        }
+        p->calls.erase(p->calls.begin(), p->calls.begin() + (std::ptrdiff_t) n);
+        return;
     }
-    p->calls.clear();
+    while (n > 0) {
+        async_call * c = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(p->mu);
+            p->cv_ready.wait(lk, [&] {
+                return !p->calls.empty() && (p->calls.front()->submitted || p->calls.front()->done);
+            });
+            c = p->calls.front();
+            p->calls.pop_front();
+        }
+        if (c->submitted && !c->done) {
+            async_wait(*c);
+        }
+        {
+            std::lock_guard<std::mutex> lk(p->mu);
+            c->submitted = false;
+            c->done      = false;
+            p->spare.push_back(c);
+        }
+        p->cv_ready.notify_all();
+        --n;
+    }
 }
 
 kernel::~kernel() {
@@ -462,17 +657,120 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
     }
 }
 
+static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel_desc & d);
+
+static bool is_lazy_role(const std::string & model_name, const std::string & role) {
+    if (model_name == "qwen35_moe_sgl") {
+        return role == "decode.verify.mtp" || role == "gdn.apply.mtp" ||
+               role == "decode.verify.batch" || role == "decode.verify.batch4" ||
+               role == "decode.verify.t16" || role == "gdn.apply.t16" ||
+               role == "lm_head.verify16" || role == "lm_head.draft" || role == "lm_head.gemm" ||
+               role == "mixed.step.t128" || role == "vit" ||
+               role.rfind("mtp.", 0) == 0 || role.rfind("dflash.", 0) == 0;
+    }
+    if (model_name == "qwen38_27b") {
+        // multi-concurrency & DFlash2 kernels load only on demand (the -np 1 / MTP=1 path never runs them)
+        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" ||
+               role == "mixed.step.t128.dflash" || role == "lm_head.verify8" ||
+               role == "lm_head.verify16" || role == "lm_head.verify32" ||
+               role == "gdn.apply" ||
+               role.rfind("decode.verify.dflash", 0) == 0 ||
+               role.rfind("dflash.", 0) == 0;
+    }
+    if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
+        model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
+        return false;
+    }
+    return role.rfind("mtp_", 0) == 0 || role.rfind("ver_", 0) == 0;
+}
+
 kernel & manifest::get(const std::string & role) const {
-    auto it = loaded.find(role);
-    if (it == loaded.end()) {
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        auto it = loaded.find(role);
+        if (it != loaded.end() && it->second) {
+            return *it->second;
+        }
+    }
+    auto dit = kernels.find(role);
+    if (dit == kernels.end()) {
         GGML_ABORT("axera: the manifest of %s (model %s) has no kernel for %s\n", dir.c_str(), model.c_str(), role.c_str());
     }
-    return *it->second;
+    const int64_t k0 = ggml_time_us();
+    auto k = load_kernel(dir, dit->second);
+    const double took_ms = (ggml_time_us() - k0) / 1e3;
+    if (std::getenv("GGML_AXERA_PROF")) {
+        fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", role.c_str(), took_ms, dit->second.file.c_str());
+    }
+    std::lock_guard<std::mutex> lk(load_mu);
+    auto & slot = loaded[role];
+    if (!slot) {
+        slot = std::move(k);
+    }
+    return *slot;
+}
+
+void manifest::preload(const std::vector<std::string> & roles) const {
+    std::vector<const kernel_desc *> order;
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        for (const std::string & role : roles) {
+            auto dit = kernels.find(role);
+            if (dit == kernels.end()) {
+                continue;
+            }
+            auto lit = loaded.find(role);
+            if (lit != loaded.end() && lit->second) {
+                continue;
+            }
+            order.push_back(&dit->second);
+        }
+    }
+    if (order.empty()) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    const char * lt = std::getenv("AXERA_KERNEL_LOAD_THREADS");
+    const int nt = std::min<int>((int) order.size(), lt ? std::max(1, std::atoi(lt)) : 8);
+    std::vector<std::unique_ptr<kernel>> out(order.size());
+    std::vector<double> took(order.size());
+    std::atomic<size_t> nextk{ 0 };
+    auto one = [&] {
+        for (size_t i; (i = nextk.fetch_add(1)) < order.size();) {
+            const int64_t k0 = ggml_time_us();
+            out[i] = load_kernel(dir, *order[i]);
+            took[i] = (ggml_time_us() - k0) / 1e3;
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 1; i < nt; ++i) {
+        th.emplace_back(one);
+    }
+    one();
+    for (auto & t : th) {
+        t.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(load_mu);
+        for (size_t i = 0; i < order.size(); ++i) {
+            auto & slot = loaded[order[i]->role];
+            if (!slot) {
+                slot = std::move(out[i]);
+            }
+        }
+    }
+    if (std::getenv("GGML_AXERA_PROF")) {
+        for (size_t i = 0; i < order.size(); ++i) {
+            fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", order[i]->role.c_str(), took[i], order[i]->file.c_str());
+        }
+    }
+    GGML_LOG_INFO("axera: %s: %zu lazy kernels loaded in %.2f s\n", dir.c_str(), order.size(), (ggml_time_us() - t0) / 1e6);
 }
 
 kernel & manifest::load_memory(const std::string & role, std::vector<char> model) const {
+    std::lock_guard<std::mutex> lk(load_mu);
     auto it = loaded.find(role);
-    if (it != loaded.end()) {
+    if (it != loaded.end() && it->second) {
         GGML_ASSERT(it->second->model == model);
         return *it->second;
     }
@@ -555,6 +853,20 @@ static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel
                (d.out[i].bytes > UINT32_MAX || d.out[i].bytes == k->info->pOutputs[i].nSize);
     }
     if (!same) {
+        fprintf(stderr, "axera: kernel %s: engine in=%u out=%u, manifest in=%zu out=%zu\n",
+                d.role.c_str(), k->info->nInputSize, k->info->nOutputSize, d.in.size(), d.out.size());
+        for (uint32_t i = 0; i < k->info->nInputSize; ++i) {
+            const char * mn = i < d.in.size() ? d.in[i].name.c_str() : "<none>";
+            const uint64_t mb = i < d.in.size() ? d.in[i].bytes : 0;
+            fprintf(stderr, "axera: in[%u] engine %s %llu | manifest %s %llu\n", i,
+                    k->info->pInputs[i].pName, (unsigned long long) k->info->pInputs[i].nSize, mn, (unsigned long long) mb);
+        }
+        for (uint32_t i = 0; i < k->info->nOutputSize; ++i) {
+            const char * mn = i < d.out.size() ? d.out[i].name.c_str() : "<none>";
+            const uint64_t mb = i < d.out.size() ? d.out[i].bytes : 0;
+            fprintf(stderr, "axera: out[%u] engine %s %llu | manifest %s %llu\n", i,
+                    k->info->pOutputs[i].pName, (unsigned long long) k->info->pOutputs[i].nSize, mn, (unsigned long long) mb);
+        }
         GGML_ABORT("axera: kernel %s (%s): its IO is not the manifest's\n", d.role.c_str(), path.c_str());
     }
     return k;
@@ -575,6 +887,16 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     m->context = j.at("context").get<int64_t>();
     m->cores   = j.at("cores").get<int>();
     m->phases  = j.value("phases", 4);
+    if (j.contains("multichip")) {
+        const auto & mcj = j.at("multichip");
+        m->mc.world      = mcj.value("world", 1);
+        m->mc.tp         = mcj.value("tp", 1);
+        m->mc.ep         = mcj.value("ep", 1);
+        m->mc.comm_mode  = mcj.value("comm", std::string(m->mc.world > 1 ? "inproc" : "none"));
+        if (mcj.contains("rank_dirs")) {
+            m->mc.rank_dirs = mcj.at("rank_dirs").get<std::vector<std::string>>();
+        }
+    }
     for (const auto & [kind, ps] : j.at("params").items()) {
         for (const auto & [name, p] : ps.items()) {
             param_desc d;
@@ -632,8 +954,16 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
     // AXERA_KERNEL_LOAD_THREADS=1 goes back to one at a time.
     const char * lt = std::getenv("AXERA_KERNEL_LOAD_THREADS");
     const int    nt = lt ? std::max(1, std::atoi(lt)) : 8;
+    if (m->mc.world > 1) {
+        GGML_LOG_INFO("axera: %s: multi-chip model %s (world=%d), deferring %zu kernels to AXCL rank engine\n",
+                      dir.c_str(), m->model.c_str(), m->mc.world, m->kernels.size());
+        return m;
+    }
     std::vector<const kernel_desc *> order;
     for (const auto & [role, d] : m->kernels) {
+        if (is_lazy_role(m->model, role)) {
+            continue;
+        }
         order.push_back(&d);
         m->loaded[role] = nullptr;
     }
@@ -660,11 +990,55 @@ static std::unique_ptr<manifest> load_manifest(const std::string & dir) {
             fprintf(stderr, "axera prof: kernel load %-24s %8.1f ms  %s\n", order[i]->role.c_str(), took[i], order[i]->file.c_str());
         }
     }
-    GGML_LOG_INFO("axera: %s: model %s, context %lld, %zu kernels loaded in %.1f s\n", dir.c_str(), m->model.c_str(),
-                  (long long) m->context, m->kernels.size(), (ggml_time_us() - t0) / 1e6);
+    GGML_LOG_INFO("axera: %s: model %s, context %lld, %zu/%zu kernels loaded in %.1f s\n", dir.c_str(), m->model.c_str(),
+                  (long long) m->context, order.size(), m->kernels.size(), (ggml_time_us() - t0) / 1e6);
     if (std::getenv("GGML_AXERA_PROF")) {
-        fprintf(stderr, "axera prof: kernels: %zu loaded in %.2f s\n", m->kernels.size(), (ggml_time_us() - t0) / 1e6);
+        fprintf(stderr, "axera prof: kernels: %zu/%zu loaded in %.2f s\n", order.size(), m->kernels.size(), (ggml_time_us() - t0) / 1e6);
     }
+    return m;
+}
+
+bool axcl_multichip_env_active() {
+    const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+    if (aot && aot[0]) {
+        return true;
+    }
+    const char * w = std::getenv("GGML_AXERA_MC_WORLD");
+    return w && std::atoi(w) > 1;
+}
+
+static std::unique_ptr<manifest> load_aot_manifest_stub(const std::string & aot_path, const char * dir_env) {
+    const char * w_env = std::getenv("GGML_AXERA_MC_WORLD");
+    const int    world = (w_env && std::atoi(w_env) > 0) ? std::atoi(w_env) : 4;
+
+    dsv41_aot_manifest aot;
+    if (!dsv41_load_aot_manifest_file(aot_path, world, aot)) {
+        GGML_LOG_ERROR("axera: failed to parse GGML_AXERA_AOT_MANIFEST=%s\n", aot_path.c_str());
+        return nullptr;
+    }
+    auto m               = std::make_unique<manifest>();
+    m->model             = "deepseek_v4_1_flash";
+    m->aot_manifest_path = aot_path;
+    m->context           = aot.context_len > 0 ? aot.context_len : 4096;
+    m->cores             = 4;
+    m->mc.world          = world;
+    m->mc.tp             = world;
+    m->mc.ep             = world;
+    m->mc.comm_mode      = "axccl";
+    if (dir_env && dir_env[0]) {
+        m->dir = dir_env;
+    } else {
+        const size_t slash = aot_path.find_last_of('/');
+        m->dir             = (slash != std::string::npos) ? aot_path.substr(0, slash) : ".";
+    }
+    for (const auto & [role, file] : aot.shared_roles) {
+        kernel_desc kd;
+        kd.role          = role;
+        kd.file          = file;
+        m->kernels[role] = std::move(kd);
+    }
+    GGML_LOG_INFO("axera: loaded Strict-AOT manifest %s (entries=%d, world=%d, context=%lld, dspark_v2=%d)\n",
+                  aot_path.c_str(), aot.mapped_entries, world, (long long) m->context, (int) aot.dspark_v2);
     return m;
 }
 
@@ -672,12 +1046,23 @@ const manifest * kernels() {
     static std::once_flag            once;
     static std::unique_ptr<manifest> m;
     std::call_once(once, [] {
+        const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+        const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
+        if (aot && aot[0]) {
+            m = load_aot_manifest_stub(aot, dir);
+            return;
+        }
+        if (axcl_multichip_env_active()) {
+            if (dir && dir[0]) {
+                m = load_manifest(dir);
+            }
+            return;
+        }
         if (!axera_runtime_init()) {
             return;
         }
-        const char * e = std::getenv("GGML_AXERA_KERNEL_DIR");
-        if (e && e[0]) {
-            m = load_manifest(e);
+        if (dir && dir[0]) {
+            m = load_manifest(dir);
         }
     });
     return m.get();

@@ -178,6 +178,18 @@ static const char * ggml_backend_axera_buffer_type_get_name(ggml_backend_buffer_
 static ggml_backend_buffer_t ggml_backend_axera_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     auto * ctx = new ggml_backend_axera_buffer_context;
     ctx->size  = std::max<size_t>(size, AXERA_ALIGNMENT);
+    if (axera::axcl_multichip_env_active()) {
+        const size_t padded = (ctx->size + AXERA_ALIGNMENT - 1) & ~(AXERA_ALIGNMENT - 1);
+        if (posix_memalign(&ctx->vir, AXERA_ALIGNMENT, padded) != 0 || !ctx->vir) {
+            GGML_LOG_ERROR("%s: failed to allocate %zu bytes of host buffer\n", __func__, size);
+            delete ctx;
+            return nullptr;
+        }
+        std::memset(ctx->vir, 0, padded);
+        ctx->host_alloc = true;
+        ctx->nc         = true;
+        return ggml_backend_buffer_init(buft, ggml_backend_axera_buffer_i, ctx, size);
+    }
     if (AX_SYS_MemAllocCached(&ctx->phy, &ctx->vir, (AX_U32) ctx->size, AXERA_ALIGNMENT, (const AX_S8 *) "ggml") != 0) {
         GGML_LOG_ERROR("%s: failed to allocate %zu bytes of CMM\n", __func__, size);
         ctx->vir = nullptr;
@@ -214,7 +226,7 @@ static size_t ggml_backend_axera_buffer_type_get_alloc_size(ggml_backend_buffer_
                     (strncmp(t->name, "cache_k_l", 9) == 0 || strncmp(t->name, "cache_v_l", 9) == 0);
     const axera::manifest * m = axera::kernels();
     if (kv) {
-        axera_note_kv_cells(t->ne[1]);  // (the context llama.cpp runs with: the adapters size their pools to it)
+        axera_note_kv_cells(t->ne[1] * t->ne[2]);  // (the context llama.cpp runs with: the adapters size their pools to it)
     }
     return kv && m ? std::max(n, (size_t) (t->ne[2] - 1) * t->nb[2] + (size_t) m->context * t->nb[1]) : n;
     GGML_UNUSED(buft);

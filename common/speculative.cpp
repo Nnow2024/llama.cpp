@@ -14,6 +14,7 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 
 #include <algorithm>
+#include <random>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -76,6 +77,27 @@ static const ggml_axera_argmax * spec_axera_api() {
     return api;
 }
 
+static const ggml_axera_dflash * spec_axera_dflash_api() {
+    static const ggml_axera_dflash * api = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        return reg ? (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash") : nullptr;
+    }();
+    return api;
+}
+
+static const ggml_axera_dspark_draft * spec_axera_dspark_api() {
+    static const ggml_axera_dspark_draft * api = [] {
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_AXERA_NAME);
+        return reg ? (const ggml_axera_dspark_draft *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dspark_draft") : nullptr;
+    }();
+    return api;
+}
+
+static bool spec_axera_dspark_native_available() {
+    const ggml_axera_dspark_draft * api = spec_axera_dspark_api();
+    return api && api->available && api->available() != 0;
+}
+
 // the fused draft head publishes its (id, logit) row for a sampler that cannot identify it by the host logits row
 static void spec_draft_scope(bool on) {
     const ggml_axera_argmax * api = spec_axera_api();
@@ -99,6 +121,28 @@ static void spec_chain_set_n(int n) {
 static int spec_chain_take(int32_t * ids, float * logits, int max_n) {
     const ggml_axera_argmax * api = spec_axera_api();
     return api && api->chain_take ? api->chain_take(ids, logits, max_n) : 0;
+}
+
+static bool spec_chain_direct_available() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_AXERA_MTP_DIRECT_CHAIN");
+        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_direct_available && api->chain_run_direct && api->chain_direct_available();
+}
+
+static bool spec_chain_run_direct(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids) {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_run_direct && api->chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) != 0;
+}
+
+static int spec_chain_max_n() {
+    const ggml_axera_argmax * api = spec_axera_api();
+    return api && api->chain_max_n ? api->chain_max_n() : 0;
 }
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
@@ -283,8 +327,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    // adaptive-gate helpers, implemented by the MTP drafter
+    // adaptive-gate helpers, implemented by the MTP / DFlash drafters
     virtual void set_observe(bool /*observe*/) {}
+    virtual void set_dflash_taps(bool /*enable*/) {}
     virtual bool flush_observed() { return true; }
     virtual bool probe(llama_seq_id /*seq_id*/, llama_token /*id_last*/, llama_pos /*pos0*/, int /*n*/,
                        llama_token * /*out*/) { return false; }
@@ -1155,6 +1200,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
+        if (!is_lilicorr) {
+            if (const ggml_axera_dflash * df = spec_axera_dflash_api(); df && df->configure) {
+                df->configure(target_layer_ids, target_layer_ids_n, block_size);
+            }
+        }
+
         if (is_dspark && this->params.p_min > 0.0f) {
             char buf[16] = {};
             const bool has_conf =
@@ -1170,12 +1221,18 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, sample_from_anchor=%s\n", __func__,
                 block_size, mask_token_id, target_layer_ids_n, sample_from_anchor ? "true" : "false");
 
-        // DFlash input is [id_last, <mask> * (block_size-1)]: in-place denoising yields at most
-        // block_size-1 draft tokens, anchor-first DSpark yields a full block_size draft tokens
-        const int32_t n_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        // DFlash input is [id_last, <mask> * (block_size-1)]: single-pass denoising yields at most
+        // block_size-1 draft tokens; chained multi-pass DFlash2 (LLAMA_DFLASH_CHAIN_MAX_PASSES > 1)
+        // allows up to 15 drafts for T=16 target verification.
+        const int32_t chain_max_passes = []() {
+            const char * v = std::getenv("LLAMA_DFLASH_CHAIN_MAX_PASSES");
+            return v ? std::max(1, std::min(4, std::atoi(v))) : 1;
+        }();
+        const int32_t base_draft_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+        const int32_t n_draft_max    = (is_dflash2 && chain_max_passes > 1) ? std::max(base_draft_max, 15) : base_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
-            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
-                    __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
+            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds max draft %d (block_size=%d) -- clamping\n",
+                    __func__, this->params.n_max, this->params.n_min, n_draft_max, block_size);
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
@@ -1237,8 +1294,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    bool dflash_taps_enabled = true;
+
+    void set_dflash_taps(bool enable) override {
+        dflash_taps_enabled = enable;
+        for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+            llama_set_embeddings_layer_inp(params.ctx_tgt, (uint32_t) target_layer_ids[k], enable);
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+        if (!dflash_taps_enabled || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
@@ -1256,7 +1322,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     }
 
     bool process(const common_batch & batch_in) override {
-        if (batch_in.size() <= 0) {
+        if (!dflash_taps_enabled || batch_in.size() <= 0) {
             return true;
         }
 
@@ -1302,6 +1368,36 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
                 continue;
+            }
+
+            if (!is_lilicorr) {
+                const ggml_axera_dflash * df = spec_axera_dflash_api();
+                if (df && df->zero_copy_taps && df->zero_copy_taps() && df->commit_context) {
+                    std::vector<int32_t> pos_v((size_t) n_rows);
+                    for (int32_t i = 0; i < n_rows; ++i) {
+                        pos_v[(size_t) i] = (int32_t) batch_in.tokens[i_batch_beg[seq_id] + i].pos[0];
+                    }
+                    if (df->commit_context(seq_id, i_batch_beg[seq_id], n_rows, pos_v.data())) {
+                        // Advance ctx_dft's KV cache metadata cleanly without building/running batch_inject.
+                        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+                            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+                            batch_inject.clear();
+                            for (int32_t i = 0; i < n_chunk; ++i) {
+                                const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                                batch_inject.add(0, p, seq_id, false);
+                            }
+                            llama_set_process_meta_only(ctx_dft, true);
+                            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                            llama_set_process_meta_only(ctx_dft, false);
+                            if (rc != 0) {
+                                LOG_ERR("%s: meta-only llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                        __func__, rc, (int) n_chunk, (int) offset);
+                                return false;
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
@@ -1378,7 +1474,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t single_pass_max = is_dspark && sample_from_anchor ? block_size : block_size - 1;
+            const int32_t n_draft = std::min(params.n_max, single_pass_max);
             const int32_t n_block_tokens = is_lilicorr ? block_size : n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1397,8 +1494,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        const ggml_axera_dflash * df = spec_axera_dflash_api();
+        const bool npu_greedy_draft = (n_seq == 1 && !is_dflash2 && !is_lilicorr && !is_dspark &&
+                                       params.p_min <= 0.0f && df && df->active && df->active() &&
+                                       df->set_greedy_draft && df->take_draft_ids);
+        if (npu_greedy_draft) {
+            df->set_greedy_draft(1);
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (npu_greedy_draft) {
+            df->set_greedy_draft(0);
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -1418,33 +1526,152 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             auto & result = *dp.result;
 
             if (is_dflash2 || is_lilicorr) {
-                // Both DFlash and LiliCorr greedily walk the candidate lattice.
+                static const bool sample_rej_on = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_SAMPLE_REJ");
+                    return !v || std::atoi(v) != 0;
+                }();
+                static const float rej_temp_scale = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_REJ_TEMP_SCALE");
+                    return v ? std::max(0.05f, (float) std::atof(v)) : 0.5f;
+                }();
+                static const int32_t chain_max_passes = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_MAX_PASSES");
+                    return v ? std::max(1, std::min(4, std::atoi(v))) : 1;
+                }();
+                static const int32_t chain_prefix = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_PREFIX");
+                    return v ? std::max(1, std::min(5, std::atoi(v))) : 1;
+                }();
+                static const float chain_conf_thr = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_CONF_THR");
+                    return v ? (float) std::atof(v) : 0.15f;
+                }();
+                static const float chain_step_min_p = []() {
+                    const char * v = std::getenv("LLAMA_DFLASH_CHAIN_STEP_MIN_P");
+                    return v ? (float) std::atof(v) : 0.0f;
+                }();
+
+                const bool do_sample_rej = is_dflash2 && sample_rej_on && dp.result_q != nullptr && dp.temp > 0.0f;
+                const float inv_t = do_sample_rej ? (1.0f / std::max(1e-4f, dp.temp * rej_temp_scale)) : 1.0f;
+                std::mt19937 rng((uint32_t) (dp.seed ^ ((uint32_t) seq_id * 2654435761u) ^ ((uint32_t) dp.pos0 * 2246822519u)));
+
+                auto walk_lattice = [&](const float * lat, int32_t row_beg, int32_t start_i, int32_t end_i,
+                                        int32_t max_emit, float & prod_prob, float & min_prob) {
+                    const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
+                    int32_t predecessor = 0;
+                    std::vector<float> probs((size_t) top_k);
+                    for (int32_t i = start_i; i < end_i && (int32_t) result.size() < max_emit; ++i) {
+                        const float * row    = lat + (size_t) (row_beg + i) * n_embd_dec;
+                        const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+                        float s_max = scores[0];
+                        for (int32_t k = 1; k < top_k; ++k) {
+                            if (scores[k] > s_max) {
+                                s_max = scores[k];
+                            }
+                        }
+                        float sum = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[(size_t) k] = std::exp((scores[k] - s_max) * inv_t);
+                            sum += probs[(size_t) k];
+                        }
+                        const float inv_sum = 1.0f / std::max(sum, 1e-30f);
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[(size_t) k] *= inv_sum;
+                        }
+
+                        if (do_sample_rej) {
+                            const float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+                            float cdf = 0.0f;
+                            int32_t pick = top_k - 1;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                cdf += probs[(size_t) k];
+                                if (u <= cdf) {
+                                    pick = k;
+                                    break;
+                                }
+                            }
+                            predecessor = pick;
+                        } else {
+                            predecessor = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
+                        }
+
+                        const float p_chosen = probs[(size_t) predecessor];
+                        if (params.p_min > 0.0f && p_chosen < params.p_min) {
+                            break;
+                        }
+                        if (start_i > 1 && chain_step_min_p > 0.0f && p_chosen < chain_step_min_p) {
+                            break;
+                        }
+                        prod_prob *= p_chosen;
+                        if (p_chosen < min_prob) {
+                            min_prob = p_chosen;
+                        }
+                        result.push_back((llama_token) row[predecessor]);
+                        if (do_sample_rej) {
+                            std::vector<llama_token_data> q_vec((size_t) top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                q_vec[(size_t) k] = llama_token_data{ (llama_token) row[k], scores[k], probs[(size_t) k] };
+                            }
+                            dp.result_q->push_back(std::move(q_vec));
+                        }
+                    }
+                };
+
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-                int32_t predecessor = 0;
-                for (int32_t i = 1; i < (is_dflash2 ? n_block_tokens : params.n_max + 1); ++i) {
-                    const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                    const int32_t top_k = is_dflash2 ? selector_top_k : lilicorr_top_k;
-                    const float * scores = row + top_k + (size_t) predecessor * top_k;
+                float p1_prod = 1.0f;
+                float p1_min  = 1.0f;
+                walk_lattice(lattice, beg, 1, is_dflash2 ? n_block_tokens : params.n_max + 1,
+                             params.n_max, p1_prod, p1_min);
 
-                    predecessor = (int32_t) std::distance(scores,
-                            std::max_element(scores, scores + top_k));
-                    if (params.p_min > 0.0f) {
-                        // softmax(scores) at the argmax, i.e. 1 / sum(exp(s_k - s_max))
-                        float sum = 0.0f;
-                        for (int32_t k = 0; k < top_k; ++k) {
-                            sum += std::exp(scores[k] - scores[predecessor]);
+                // Confidence-gated adaptive multi-pass overlapped-prefix chaining for T=16 verify!
+                if (is_dflash2 && n_seq == 1 && chain_max_passes > 1 &&
+                    (int32_t) result.size() == block_size - 1 &&
+                    (int32_t) result.size() < params.n_max &&
+                    p1_prod >= chain_conf_thr) {
+                    const int32_t pfx = std::min(chain_prefix, block_size - 2);
+                    float prev_prod = p1_prod;
+                    for (int32_t pass = 2; pass <= chain_max_passes && (int32_t) result.size() < params.n_max; ++pass) {
+                        if (pass > 2 && prev_prod < chain_conf_thr) {
+                            break;
                         }
-                        if (1.0f / sum < params.p_min) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
+
+                        common_batch chain_batch(ctx_dft);
+                        const int32_t cur_n      = (int32_t) result.size();
+                        const int32_t start_off  = cur_n - pfx;
+                        const llama_pos base_pos = dp.pos0 + 1 + start_off;
+                        for (int32_t i = 0; i < block_size; ++i) {
+                            const llama_token tok = (i < pfx) ? result[(size_t) (start_off + i)] : mask_token_id;
+                            chain_batch.add(tok, base_pos + i, seq_id, false);
+                        }
+                        const int cret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, chain_batch.get());
+                        if (cret != 0) {
+                            LOG_WRN("%s: DFlash2 chain pass %d returned %d\n", __func__, pass, cret);
+                            break;
+                        }
+                        const float * clat = llama_get_embeddings_nextn(ctx_dft);
+                        if (!clat) {
+                            break;
+                        }
+                        const size_t before_sz = result.size();
+                        float pk_prod = 1.0f;
+                        float pk_min  = 1.0f;
+                        walk_lattice(clat, 0, pfx, block_size, params.n_max, pk_prod, pk_min);
+                        prev_prod = pk_prod;
+                        if (result.size() == before_sz) {
                             break;
                         }
                     }
-                    result.push_back((llama_token) row[predecessor]);
                 }
 
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
                 }
                 continue;
             }
@@ -1478,8 +1705,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.push_back(id);
                 }
             } else {
+                bool took_npu_ids = false;
+                if (npu_greedy_draft && n_block_tokens > 1) {
+                    std::vector<int32_t> npu_ids((size_t) (n_block_tokens - 1));
+                    const int32_t got = df->take_draft_ids(npu_ids.data(), n_block_tokens - 1);
+                    if (got == n_block_tokens - 1) {
+                        for (int32_t i = 0; i < got; ++i) {
+                            const llama_token id = npu_ids[(size_t) i];
+                            common_sampler_accept(smpl, id, true);
+                            result.push_back(id);
+                        }
+                        took_npu_ids = true;
+                    }
+                }
                 // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
-                for (int32_t i = 1; i < n_block_tokens; ++i) {
+                for (int32_t i = 1; !took_npu_ids && i < n_block_tokens; ++i) {
                     common_sampler_sample(smpl, ctx_dft, beg + i, true);
 
                     const auto * cur_p = common_sampler_get_candidates(smpl, true);
@@ -1633,6 +1873,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        // qwen4exp verifies one sampled token plus up to (verify_rows - 1)
+        // draft tokens.  Going past that makes the verify path fall back to a
+        // degraded per-row decode, so clamp once here and never take it.
+        const int chain_max = spec_chain_max_n();
+        if (chain_max > 0 && this->params.n_max > chain_max) {
+            SPC_WRN("draft-mtp: --spec-draft-n-max %d exceeds the %d-row verify kernel; clamping to %d\n",
+                    this->params.n_max, chain_max + 1, chain_max);
+            this->params.n_max = chain_max;
+            this->n_max = chain_max;
+        }
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         obs.assign(n_seq, {});
@@ -1671,7 +1922,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
-        if (pos_max < N - 1 && !is_mem_shared) {
+        if (pos_max < N - 1 && !is_mem_shared && !spec_chain_direct_available()) {
             SPC_WRN("ctx_dft pos_max=%d < N-1=%d - "
                     "process() hook may not have run on every prefill ubatch "
                     "(need_embd / output flag on every prompt position?). "
@@ -1818,13 +2069,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 spec_timer tdft("spec process: dft");
+                static const bool skip_prompt_catchup = [] {
+                    const char * e = getenv("GGML_AXERA_MTP_SKIP_PROMPT_CATCHUP");
+                    return e == nullptr || atoi(e) != 0;
+                }();
                 const bool meta_only = no_catchup && n_tokens <= params.n_max + 1;
-                if (meta_only) {
-                    llama_set_process_meta_only(ctx_dft, true);
-                }
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (meta_only) {
-                    llama_set_process_meta_only(ctx_dft, false);
+                const bool prompt_skip = skip_prompt_catchup && no_catchup && n_tokens > params.n_max + 1;
+                const bool skip_direct_meta = (meta_only || prompt_skip) && !chain_heads && n_seq == 1 &&
+                                              (prompt_skip || batch_in.tokens[k0].pos[0] > 0) &&
+                                              spec_chain_direct_available();
+                int32_t rc = 0;
+                if (!skip_direct_meta) {
+                    if (meta_only) {
+                        llama_set_process_meta_only(ctx_dft, true);
+                    }
+                    rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (meta_only) {
+                        llama_set_process_meta_only(ctx_dft, false);
+                    }
                 }
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
@@ -1940,6 +2202,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool run_chain(llama_seq_id seq_id, llama_token id_last, llama_pos pos0, int n_chain, llama_token * out) {
+        if (spec_chain_direct_available() && n_chain >= 1 && n_chain <= 4) {
+            int32_t ids[4] = {};
+            if (spec_chain_run_direct(id_last, pos0, pending_h[seq_id].data(), n_chain, ids)) {
+                for (int t = 0; t < n_chain; ++t) {
+                    out[t] = ids[t];
+                }
+                return true;
+            }
+        }
         auto & ctx_dft = params.ctx_dft;
         static const bool align = [] {
             const char * e = getenv("GGML_AXERA_MTP_ALIGN_BATCH");
@@ -1970,6 +2241,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     bool probe(llama_seq_id seq_id, llama_token id_last, llama_pos pos0, int n, llama_token * out) override {
+        const int chain_max = spec_chain_max_n();
+        if (chain_max > 0 && n > chain_max) {
+            static bool warned = false;
+            if (!warned) {
+                SPC_WRN("draft-mtp probe chain %d exceeds the verify kernel; clamping to %d\n", n, chain_max);
+                warned = true;
+            }
+            n = chain_max;
+        }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq || n < 2 || n > 4 || !spec_chain_available()) {
             return false;
         }
@@ -2041,13 +2321,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (seq_id >= 0) {
                 auto &    dp      = dparams[seq_id];
-                const int n_chain = dp.n_max > 0 ? std::min<int>(params.n_max, dp.n_max) : params.n_max;
-                if (n_chain >= 2 && n_chain <= 4 && dp.result->empty() && spec_chain_available()) {
+                const int chain_max = spec_chain_max_n();
+                const int n_max_eff = chain_max > 0 ? std::min<int>(params.n_max, chain_max) : params.n_max;
+                const int n_chain = dp.n_max > 0 ? std::min<int>(n_max_eff, dp.n_max) : n_max_eff;
+                const bool direct_chain = spec_chain_direct_available();
+                if (n_chain >= (direct_chain ? 1 : 2) && n_chain <= 4 && dp.result->empty() &&
+                    (direct_chain || spec_chain_available())) {
                     // Fold the catch-up into the chain: the chain rewrites every draft cell from the first one.
                     // Dropping the stale tail is optional because a step only attends to its own prefix.
                     static const bool chain_rm = getenv("GGML_AXERA_MTP_CHAIN_RM") == nullptr ||
                                                  atoi(getenv("GGML_AXERA_MTP_CHAIN_RM")) != 0;
-                    if (chain_rm) {
+                    if (chain_rm && !direct_chain) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, dp.pos0, -1);
                     }
                     spec_timer tdft("spec draft: chain dft");
@@ -2211,6 +2495,109 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
+struct common_speculative_impl_dspark_native : public common_speculative_impl {
+    const ggml_axera_dspark_draft * api = nullptr;
+
+    common_speculative_impl_dspark_native(
+            const common_params_speculative & params, uint32_t n_seq,
+            const ggml_axera_dspark_draft * api_in)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, n_seq,
+                                  params.draft.n_max > 0 ? std::min<int32_t>(params.draft.n_max, 5) : 5)
+        , api(api_in)
+    {
+        SPC_TRC("%s", "adding native in-process speculative implementation 'draft-dspark' (3L MTP + Markov + N-gram)\n");
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (api && api->on_reset) {
+            api->on_reset((int32_t) seq_id, 0);
+        }
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+        if (!api || (!api->draft && !api->draft_batch)) return;
+
+        if (api->draft_batch) {
+            std::vector<int32_t>         seq_ids;
+            std::vector<const int32_t *> prompt_ptrs;
+            std::vector<int32_t>         prompt_lens;
+            std::vector<int32_t>         anchors;
+            std::vector<int32_t>         anchor_pos;
+            std::vector<int32_t>         req_maxs;
+            std::vector<int32_t>         flat_buf;
+            std::vector<int32_t *>       out_ptrs;
+            std::vector<int32_t>         out_counts;
+
+            const int32_t stride = std::max<int32_t>(1, n_max);
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting || !dp.result) {
+                    continue;
+                }
+                const int32_t req_max = std::min<int32_t>(dp.n_max > 0 ? dp.n_max : n_max, n_max);
+                seq_ids.push_back((int32_t) seq_id);
+                prompt_ptrs.push_back((dp.prompt && !dp.prompt->empty()) ? dp.prompt->data() : nullptr);
+                prompt_lens.push_back(dp.prompt ? (int32_t) dp.prompt->size() : 0);
+                anchors.push_back((int32_t) dp.id_last);
+                anchor_pos.push_back((int32_t) dp.pos0);
+                req_maxs.push_back(req_max);
+            }
+            if (seq_ids.empty()) {
+                return;
+            }
+            const int32_t n_act = (int32_t) seq_ids.size();
+            flat_buf.assign((size_t) n_act * (size_t) stride, 0);
+            out_ptrs.resize((size_t) n_act);
+            out_counts.assign((size_t) n_act, 0);
+            for (int32_t i = 0; i < n_act; ++i) {
+                out_ptrs[(size_t) i] = flat_buf.data() + (size_t) i * (size_t) stride;
+            }
+            api->draft_batch(n_act, seq_ids.data(), prompt_ptrs.data(), prompt_lens.data(),
+                             anchors.data(), anchor_pos.data(), req_maxs.data(),
+                             out_ptrs.data(), out_counts.data());
+            for (int32_t i = 0; i < n_act; ++i) {
+                auto & dp = dparams[(size_t) seq_ids[(size_t) i]];
+                dp.result->clear();
+                const int32_t n_got = std::min<int32_t>(out_counts[(size_t) i], req_maxs[(size_t) i]);
+                for (int32_t k = 0; k < n_got; ++k) {
+                    dp.result->push_back((llama_token) out_ptrs[(size_t) i][k]);
+                }
+            }
+            return;
+        }
+
+        std::vector<int32_t> buf((size_t) std::max<int32_t>(1, n_max));
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || !dp.result) {
+                continue;
+            }
+            const int32_t req_max = std::min<int32_t>(dp.n_max > 0 ? dp.n_max : n_max, n_max);
+            if ((int32_t) buf.size() < req_max) buf.resize((size_t) req_max);
+            const int32_t * p_ptr = (dp.prompt && !dp.prompt->empty()) ? dp.prompt->data() : nullptr;
+            const int32_t   p_len = dp.prompt ? (int32_t) dp.prompt->size() : 0;
+            const int n_got = api->draft((int32_t) seq_id, p_ptr, p_len,
+                                         (int32_t) dp.id_last, (int32_t) dp.pos0,
+                                         req_max, buf.data());
+            dp.result->clear();
+            for (int i = 0; i < n_got && i < req_max; ++i) {
+                dp.result->push_back((llama_token) buf[(size_t) i]);
+            }
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (api && api->on_accept) {
+            api->on_accept((int32_t) seq_id, (int32_t) n_accepted);
+        }
+    }
+};
+
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
@@ -3094,7 +3481,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,    params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
-        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr || spec_axera_dspark_native_available());
     }
 
     std::vector<std::unique_ptr<common_speculative_impl>> impls = {};
@@ -3120,8 +3507,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
-                        config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                if (config.params.draft.ctx_dft == nullptr && spec_axera_dspark_native_available()) {
+                    impls.push_back(std::make_unique<common_speculative_impl_dspark_native>(
+                            config.params, n_seq, spec_axera_dspark_api()));
+                } else {
+                    impls.push_back(std::make_unique<common_speculative_impl_draft_dflash>(
+                            config.params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK));
+                }
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {
@@ -3261,6 +3653,15 @@ void common_speculative_set_observe(common_speculative * spec, bool observe) {
     }
     for (auto & impl : spec->impls) {
         impl->set_observe(observe);
+    }
+}
+
+void common_speculative_set_dflash_taps(common_speculative * spec, bool enable) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_dflash_taps(enable);
     }
 }
 

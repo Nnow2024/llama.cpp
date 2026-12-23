@@ -25,7 +25,13 @@ struct model {
     virtual size_t state_size(uint32_t flags) const { (void) flags; return 0; }
     virtual size_t state_write(void * dst, size_t size, uint32_t flags) { (void) dst; (void) size; (void) flags; return 0; }
     virtual size_t state_read(const void * src, size_t size, uint32_t flags) { (void) src; (void) size; (void) flags; return 0; }
+    virtual size_t state_seq_size(int32_t seq_id, uint32_t flags) const { (void) seq_id; return state_size(flags); }
+    virtual size_t state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) { (void) seq_id; return state_write(dst, size, flags); }
+    virtual size_t state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) { (void) seq_id; return state_read(src, size, flags); }
+    virtual void memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) { (void) seq_id; (void) p0; (void) p1; }
+    virtual void memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) { (void) seq_id_src; (void) seq_id_dst; (void) p0; (void) p1; }
     virtual void state_flush() {}  // every deferred state_write is complete on return (any thread)
+    virtual void state_commit(int64_t n_cells) { (void) n_cells; }
     // The state machine's result for the graph that just failed (axera::seq_status; 0: no miss). llama.cpp turns a
     // seq miss into a retryable decode result so the server can discard the stale prompt and replay from cell 0.
     virtual int last_state_status() const { return 0; }
@@ -34,6 +40,12 @@ struct model {
     // one-time host work for a graph that a later compute will run (llama.cpp can hand the next graph over before
     // its first token, e.g. a decode graph built while the prompt's call is still open: no output is produced here)
     virtual void prewarm(ggml_cgraph * g) { GGML_UNUSED(g); }
+    virtual void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) { (void) seq_id; (void) p0; (void) p1; }
+    virtual void on_seq_keep(int32_t seq_id) { (void) seq_id; }
+    // For composite adapters that bundle independent sub-models (e.g. target LLM + DFlash draft),
+    // identify which sub-model owns sequence state for a graph or a serialized state blob.
+    virtual model * state_adapter(const ggml_cgraph * g) { (void) g; return this; }
+    virtual model * state_adapter_for_blob(const void * src, size_t size) { (void) src; (void) size; return this; }
 };
 
 // the adapter of the manifest's model; aborts for a model this backend has no adapter for
@@ -69,8 +81,12 @@ std::shared_ptr<model> make_qwen38_27b(const manifest & m);  // Qwen3.8-27B: the
 std::shared_ptr<model> make_qwen4exp(const manifest & m);
 // MiniCPM5-15B-A2.5B: host-scheduled gated attention, dense layer 0, SPMD MoE and head.
 std::shared_ptr<model> make_minicpm5_moe(const manifest & m);
+// DeepSeek-V4.1-Flash (4xAX8860 TP4+EP4 + CED + DSpark, world=1 single-chip compatible).
+std::shared_ptr<model> make_deepseek_v4_1_flash(const manifest & m);
 std::shared_ptr<model> make_qwen35_whole(const manifest & m);  // Qwen3.5 dense (and MiniCPM-OCR's text decoder)
 std::shared_ptr<model> make_qwen35_moe_sgl(const manifest & m);  // Qwen3.5/3.6-35B-A3B with the sgl NVFP4 kernels
+std::shared_ptr<model> make_dflash(const manifest & m);        // DFlash non-causal block-diffusion draft
+bool dflash_graph(const ggml_cgraph * g);
 std::shared_ptr<model> make_moe_gqa(const manifest & m);  // the 48-layer GQA MoE models (hy_mt2, q3vl30): one prefill page and one decode row
 std::shared_ptr<model> make_lightnav(const manifest & m);  // LightNav-0 / Qwen3-VL-4B dense text tower: six NVFP4 groups over shared KV
 std::shared_ptr<model> make_qwen3vl4b(const manifest & m);  // Qwen3-VL-2B/4B/8B dense text tower: NVFP4 groups over shared KV

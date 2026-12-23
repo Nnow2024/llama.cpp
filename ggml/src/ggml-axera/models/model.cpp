@@ -48,7 +48,7 @@ bool llm_graph(const ggml_cgraph * g) {
 // the language model with its multimodal parts: each graph to the adapter of its kind (vision encoder, audio encoder,
 // the language model, else (Qwen3-TTS) a generation graph)
 struct composite final : model {
-    std::shared_ptr<model> llm, vit, audio, gen;
+    std::shared_ptr<model> llm, vit, audio, gen, dflash;
 
     // The graphs seen lately and their adapters. llama.cpp reuses a context's graph, and with MTP two contexts take
     // turns every round, so one remembered graph would scan every node's sources again on each call.
@@ -62,6 +62,9 @@ struct composite final : model {
     size_t next = 0;
 
     model * select(const ggml_cgraph * g) {
+        if (dflash && dflash_graph(g)) {
+            return dflash.get();
+        }
         if (vit && (vit_graph(g) || minicpm_ocr_vit_graph(g))) {
             return vit.get();
         }
@@ -80,17 +83,21 @@ struct composite final : model {
         return llm.get();
     }
 
-    ggml_status compute(ggml_cgraph * g) override {
+    model * select_cached(const ggml_cgraph * g) {
         const ggml_tensor * first = g->n_nodes > 0 ? g->nodes[0] : nullptr;
         const ggml_tensor * last  = g->n_nodes > 0 ? g->nodes[g->n_nodes - 1] : nullptr;
         for (const seen & e : recent) {
             if (e.g == g && e.n == g->n_nodes && e.first == first && e.last == last && e.m) {
-                return e.m->compute(g);
+                return e.m;
             }
         }
         seen & e = recent[next++ % (sizeof(recent) / sizeof(recent[0]))];
         e        = {g, g->n_nodes, first, last, select(g)};
-        return e.m->compute(g);
+        return e.m;
+    }
+
+    ggml_status compute(ggml_cgraph * g) override {
+        return select_cached(g)->compute(g);
     }
 
     void prewarm(ggml_cgraph * g) override {
@@ -109,6 +116,30 @@ struct composite final : model {
         return llm ? llm->state_read(src, size, flags) : 0;
     }
 
+    size_t state_seq_size(int32_t seq_id, uint32_t flags) const override {
+        return llm ? llm->state_seq_size(seq_id, flags) : 0;
+    }
+
+    size_t state_seq_write(int32_t seq_id, void * dst, size_t size, uint32_t flags) override {
+        return llm ? llm->state_seq_write(seq_id, dst, size, flags) : 0;
+    }
+
+    size_t state_seq_read(int32_t seq_id, const void * src, size_t size, uint32_t flags) override {
+        return llm ? llm->state_seq_read(seq_id, src, size, flags) : 0;
+    }
+
+    void memory_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->memory_seq_rm(seq_id, p0, p1);
+        }
+    }
+
+    void memory_seq_cp(int32_t seq_id_src, int32_t seq_id_dst, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+        }
+    }
+
     int last_state_status() const override {
         return llm ? llm->last_state_status() : 0;
     }
@@ -117,6 +148,38 @@ struct composite final : model {
         if (llm) {
             llm->state_flush();
         }
+    }
+
+    void state_commit(int64_t n_cells) override {
+        if (llm) {
+            llm->state_commit(n_cells);
+        }
+    }
+
+    void on_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) override {
+        if (llm) {
+            llm->on_seq_rm(seq_id, p0, p1);
+        }
+    }
+
+    void on_seq_keep(int32_t seq_id) override {
+        if (llm) {
+            llm->on_seq_keep(seq_id);
+        }
+    }
+
+    model * state_adapter(const ggml_cgraph * g) override {
+        return select_cached(g);
+    }
+
+    model * state_adapter_for_blob(const void * src, size_t size) override {
+        // Matches DF_STATE_MAGIC in models/dflash/dflash.cpp.
+        static constexpr char   DFLASH_STATE_MAGIC[] = "AXDF01";
+        static constexpr size_t DFLASH_MAGIC_LEN     = 6;
+        if (dflash && src && size >= DFLASH_MAGIC_LEN && memcmp(src, DFLASH_STATE_MAGIC, DFLASH_MAGIC_LEN) == 0) {
+            return dflash.get();
+        }
+        return llm ? llm.get() : this;
     }
 };
 
@@ -138,19 +201,20 @@ struct adapter_row {
 
 constexpr adapter_row adapters[] = {
     { "qwen38_27b",     make_qwen38,         make_qwen35_vit_full,      true,  true,  true,  true  },
-    { "qwen4exp",       make_qwen4exp,       nullptr,                   true,  true,  false, true  },
+    { "qwen4exp",       make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
     // Qwen4's GGUF model_type spellings share this adapter.  qwen4_exp is the
     // Flash-Next name; qwen4_moe is the 35B-A3B text tower.  The HF text
     // config uses the *_text spellings, so accept those too.
-    { "qwen4_exp",      make_qwen4exp,       nullptr,                   true,  true,  false, true  },
-    { "qwen4_exp_text", make_qwen4exp,       nullptr,                   true,  true,  false, true  },
-    { "qwen4_moe",      make_qwen4exp,       nullptr,                   true,  true,  false, true  },
-    { "qwen4_moe_text", make_qwen4exp,       nullptr,                   true,  true,  false, true  },
+    { "qwen4_exp",      make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
+    { "qwen4_exp_text", make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
+    { "qwen4_moe",      make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
+    { "qwen4_moe_text", make_qwen4exp,       make_qwen35_vit_full,      true,  true,  true,  true  },
     { "minicpm5_moe",   make_minicpm5_moe,   nullptr,                   true,  true,  true,  true  },
     { "qwen35_whole",   make_qwen35_whole,   make_qwen35_vit_full,      true,  false, false, true  },
     // the Qwen3.5-0.8B design with the head merged into its kernels
     { "minicpm_ocr",    make_qwen35_whole,   make_minicpm_ocr_vit_full, false, false, false, false },
     { "qwen35_moe_sgl", make_qwen35_moe_sgl, make_qwen35_vit_full,      true,  true,  false, true  },
+    { "dflash",         make_dflash,         nullptr,                   true,  true,  false, true  },
     // the text tower is the published 35B-A3B NVFP4 stack
     { "minicpmv4_7",    make_qwen35_moe_sgl, make_minicpmv4_7_vit_full, true,  true,  false, false },
     { "hy_mt2",         make_moe_gqa,        nullptr,                   true,  true,  false, false },
@@ -168,6 +232,7 @@ constexpr adapter_row adapters[] = {
     // the base LM is on the NPU only with its prefill kernel (else llama.cpp runs it on the CPU): see model_caps_of
     { "voxcpm2_base",   make_phase_dense,    nullptr,                   false, false, false, false },
     { "hymt",           make_hymt,           nullptr,                   true,  false, false, false },
+    { "deepseek_v4_1_flash", make_deepseek_v4_1_flash, nullptr,     true,  true,  false, true  },
 };
 
 const adapter_row & adapter_of(const manifest & m) {
@@ -185,23 +250,25 @@ static std::shared_ptr<model> make_model_of(const manifest & m) {
     const adapter_row &    row = adapter_of(m);
     std::shared_ptr<model> llm = row.llm(m);
     bool vision = false, vision1 = false, audio = false, gen = false;
+    const bool dflash = m.has("dflash.draft") && m.model != "dflash";
     for (const auto & [role, k] : m.kernels) {
         vision  = vision || role.rfind("vit.", 0) == 0;
         vision1 = vision1 || role == "vit";  // the whole vision encoder in one kernel
         audio  = audio || role.rfind("audio.", 0) == 0;
         gen    = gen || role.rfind("cp.", 0) == 0;
     }
-    if (!vision && !vision1 && !audio && !gen) {
+    if (!vision && !vision1 && !audio && !gen && !dflash) {
         return llm;
     }
     if (vision1 && !row.vit) {
         GGML_ABORT("axera: %s/manifest.json: model %s has no one-kernel vision encoder\n", m.dir.c_str(), row.name);
     }
-    auto c   = std::make_shared<composite>();
-    c->llm   = llm;
-    c->vit   = vision1 ? row.vit(m) : vision ? make_qwen35_vit(m) : nullptr;
-    c->audio = audio ? make_qwen3_asr(m) : nullptr;
-    c->gen   = gen ? make_qwen3_tts(m) : nullptr;
+    auto c    = std::make_shared<composite>();
+    c->llm    = llm;
+    c->vit    = vision1 ? row.vit(m) : vision ? make_qwen35_vit(m) : nullptr;
+    c->audio  = audio ? make_qwen3_asr(m) : nullptr;
+    c->gen    = gen ? make_qwen3_tts(m) : nullptr;
+    c->dflash = dflash ? make_dflash(m) : nullptr;
     return c;
 }
 
@@ -250,7 +317,7 @@ bool mmproj_host_weights(const manifest & m) {
 }
 
 bool scheduler_llm_graph(const ggml_cgraph * g) {
-    return llm_graph(g);
+    return llm_graph(g) || dflash_graph(g);
 }
 
 }  // namespace axera

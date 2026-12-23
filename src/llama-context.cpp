@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-axera.h"
 
 #include <map>
 #include <atomic>
@@ -11,6 +12,8 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -22,11 +25,37 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 
 static int llama_backend_state_status(ggml_backend_t backend);
+
+static std::mutex g_llama_mem_ctx_mu;
+static std::unordered_map<const llama_memory_i *, llama_context *> g_llama_mem_ctx;
+
+static void llama_mem_ctx_register(const llama_memory_i * mem, llama_context * ctx) {
+    if (!mem) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    g_llama_mem_ctx[mem] = ctx;
+}
+
+static void llama_mem_ctx_unregister(const llama_memory_i * mem) {
+    if (!mem) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    g_llama_mem_ctx.erase(mem);
+}
+
+static llama_context * llama_mem_ctx_find(const llama_memory_i * mem) {
+    std::lock_guard<std::mutex> lock(g_llama_mem_ctx_mu);
+    auto it = g_llama_mem_ctx.find(mem);
+    return it != g_llama_mem_ctx.end() ? it->second : nullptr;
+}
 
 //
 // llama_context
@@ -195,6 +224,9 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    if (model.hparams.dsv4_external_weights && cparams.n_rs_seq == 0) {
+        cparams.n_rs_seq = 8;
+    }
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -370,6 +402,23 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // qwen4exp's layer-first prefill groups one MoE call across whole 256-row
+    // pages.  The manifest's 4096-row tier is the only one that covers two
+    // default 2048-row ubatches, so keep a 2048-row request from silently
+    // disabling it.  Smaller explicit values (for memory-limited runs) are
+    // left alone; prompts <= 2048 still produce the same single ubatch.
+    const char * q4e_ub_floor = getenv("GGML_AXERA_Q4E_UB_FLOOR");
+    const bool q4e_ub_floor_on = !q4e_ub_floor || !*q4e_ub_floor || atoi(q4e_ub_floor) != 0;
+    if (q4e_ub_floor_on && model.arch == LLM_ARCH_QWEN4EXP && cparams.n_batch >= 2048 && cparams.n_ubatch >= 2048) {
+        const uint32_t floor = std::min<uint32_t>(4096, cparams.n_ctx);
+        if (cparams.n_ubatch < floor) {
+            LLAMA_LOG_INFO("%s: qwen4exp prefill ubatch floor: %u -> %u (batch %u -> %u)\n",
+                    __func__, cparams.n_ubatch, floor, cparams.n_batch, std::max(cparams.n_batch, floor));
+            cparams.n_batch  = std::max(cparams.n_batch, floor);
+            cparams.n_ubatch = floor;
+        }
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -438,6 +487,19 @@ llama_context::llama_context(
         auto * fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_seq_max");
         if (fn) {
             fn(cparams.n_seq_max);
+        }
+
+        auto * ctx_seq_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx_seq");
+        if (ctx_seq_fn) {
+            ctx_seq_fn(cparams.n_ctx_seq);
+        }
+
+        // The Qwen4 adapter sizes its paged QSA state from this value.  Pass
+        // the per-sequence padded context so a -c below the package maximum
+        // does not allocate the maximum-sized bank.
+        auto * nctx_fn = (void (*)(uint32_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_ctx");
+        if (nctx_fn) {
+            nctx_fn(cparams.n_ctx_seq);
         }
 
         auto * limit_fn = (uint32_t (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_n_seq_max_limit");
@@ -630,9 +692,13 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    llama_mem_ctx_register(memory.get(), this);
 }
 
 llama_context::~llama_context() {
+    llama_mem_ctx_unregister(memory.get());
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -876,6 +942,7 @@ void llama_context::sched_reserve() {
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
+    ggml_cgraph * gf_prewarm = nullptr;
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
@@ -895,6 +962,7 @@ void llama_context::sched_reserve() {
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
+        gf_prewarm = gf;
     }
 
     // A whole-graph backend gets one more plan with the topology of a runtime prompt: fewer output rows than tokens,
@@ -904,6 +972,19 @@ void llama_context::sched_reserve() {
         ggml_cgraph * gf = graph_reserve(n_tokens, n_seqs, (uint32_t) runtime_outputs, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute prompt buffers");
+        }
+        gf_prewarm = gf;
+    }
+
+    if (!model.hparams.no_alloc && gf_prewarm) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto fn = (void (*)(ggml_backend_t, ggml_cgraph *))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_prewarm_graph");
+            if (fn) {
+                fn(backend, gf_prewarm);
+                break;
+            }
         }
     }
 
@@ -1489,6 +1570,16 @@ void llama_context::set_warmup(bool value) {
 
 void llama_context::set_dummy_batch(bool value) {
     cparams.dummy_batch = value;
+
+    // the adapter skips its model-specific decode work for a probe/dummy batch whose outputs and recurrent state are
+    // discarded (common_context_can_seq_rm() probes a context this way)
+    for (const auto & dev : model.devices) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+        auto fn = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_set_dummy");
+        if (fn) {
+            fn(value);
+        }
+    }
 }
 
 void llama_context::set_prebuild_decode(bool value) {
@@ -1730,6 +1821,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const int64_t gp_t2 = gprof ? ggml_time_us() : 0;
+    if (ubatch.seq_id && ubatch.n_tokens > 0) {
+        std::vector<int32_t> sids(ubatch.n_tokens);
+        for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+            sids[t] = ubatch.seq_id[t][0];
+        }
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * fn = (void (*)(const int32_t *, uint32_t))
+                ggml_backend_reg_get_proc_address(ggml_backend_reg_get(i), "ggml_backend_set_ubatch_seq_ids");
+            if (fn) {
+                fn(sids.data(), ubatch.n_tokens);
+            }
+        }
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     const int64_t gp_c1 = gprof ? ggml_time_us() : 0;
     static int64_t gp_dec_n = 0, gp_dec_in = 0, gp_dec_comp = 0;
@@ -1795,6 +1899,12 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
     if (!enabled || (!prebuild_decode && n_tokens == 1) || !mctx || cparams.warmup || cparams.embeddings) {
         return no(!enabled ? "disabled" : (!prebuild_decode && n_tokens == 1) ? "disabled by caller" : !mctx ? "no memory context" :
                   cparams.warmup ? "warmup" : "embeddings");
+    }
+
+    // llama_kv_cache_dsv4 rejects bounded seq_rm(seq, p0, p1 >= 0) and partial rollback when n_rs_seq == 0;
+    // applying a dummy decode cell here would leave pos_max advanced by +1 and fail the next real batch.
+    if (dynamic_cast<const llama_kv_cache_dsv4 *>(memory.get()) != nullptr) {
+        return no("dsv4 memory");
     }
 
     llama_batch_ext nb(this);
@@ -1883,12 +1993,19 @@ bool llama_context::graph_prebuild_decode(const llama_memory_context_i * mctx, u
         }
     }
 
-    // remove the dummy KV cell and put the recurrent allocator metadata back. The next real token continues this
+    // remove the dummy KV cells and put the recurrent allocator metadata back. The next real token continues this
     // sequence at the same position, so its apply() reproduces the placement the graph was built with.
     // The recurrent rollback can reject a partial range, which would also stop the hybrid wrapper from clearing the
-    // KV cell. The recurrent metadata is restored wholesale below, so only the attention cache needs the removal.
+    // KV cells. The recurrent metadata is restored wholesale below, so the attention and indexer caches need the
+    // removal (a sparse-attention model places the dummy token in both).
     if (mem_hybrid) {
-        mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        // a sparse-attention model also placed the dummy token in its indexer cache
+        auto * mem_hybrid_idx = dynamic_cast<llama_memory_hybrid_idx *>(mem_hybrid);
+        if (mem_hybrid_idx) {
+            mem_hybrid_idx->seq_rm_attn_idx(0, pos, pos + n_tokens);
+        } else {
+            mem_hybrid->get_mem_attn()->seq_rm(0, pos, pos + n_tokens);
+        }
     } else {
         memory->seq_rm(0, pos, pos + n_tokens);
     }
@@ -2841,6 +2958,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
+    // When Axera NPU zero-copy DFlash tap handoff is active, Target writes the tapped hidden states
+    // directly into NPU CMM and Draft consumes them via NPU dflash.fc without copying FP32 to host.
+    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("Axera")) {
+        auto * df = (const ggml_axera_dflash *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_axera_dflash");
+        if (df && df->zero_copy_taps && df->zero_copy_taps()) {
+            return false;
+        }
+    }
     bool extracted = false;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
@@ -4173,12 +4298,30 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
+// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
+// appends one blob per backend instance that reports a size, tagged with the context's backend index.
+static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
+}
+
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        const llama_pos pmax = memory->seq_pos_max(seq_id);
+        if (pmax >= 0) {
+            const int64_t live_cells = (int64_t) pmax + 1;
+            for (auto & backend : backends) {
+                auto * commit_fn = (void (*)(ggml_backend_t, int64_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_commit");
+                if (commit_fn) {
+                    commit_fn(backend.get(), live_cells);
+                }
+            }
+        }
         memory->state_write(io, seq_id, flags);
     }
 
-    state_write_backends(io, flags);
+    state_write_backends(io, flags, seq_id);
 
     return io.n_bytes();
 }
@@ -4188,17 +4331,9 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         memory->state_read(io, seq_id, flags);
     }
 
-    state_read_backends(io, flags);
+    state_read_backends(io, flags, seq_id);
 
     return io.n_bytes();
-}
-
-// a backend may keep an adapter's state outside the llama.cpp caches (ggml-axera: private CMM pools). The state stream
-// appends one blob per backend instance that reports a size, tagged with the context's backend index.
-static void * llama_backend_state_proc(ggml_backend_t backend, const char * name) {
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr;
 }
 
 // a backend that keeps its sequence state outside llama.cpp's caches can report why the last graph failed
@@ -4207,22 +4342,22 @@ static int llama_backend_state_status(ggml_backend_t backend) {
     return status_fn ? status_fn(backend) : 0;
 }
 
-void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags) {
+void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_flags flags, llama_seq_id seq_id) {
     uint32_t count = 0;
     for (auto & backend : backends) {
-        auto * size_fn = (size_t (*)(ggml_backend_t, uint32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_size");
-        if (size_fn && size_fn(backend.get(), flags) > 0) {
+        auto * size_fn = (size_t (*)(ggml_backend_t, int32_t, uint32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_state_size");
+        if (size_fn && size_fn(backend.get(), (int32_t) seq_id, flags) > 0) {
             ++count;
         }
     }
     io.write(&count, sizeof(count));
     for (uint32_t i = 0; i < backends.size(); ++i) {
         ggml_backend_t backend = backends[i].get();
-        auto * size_fn = (size_t (*)(ggml_backend_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_size");
+        auto * size_fn = (size_t (*)(ggml_backend_t, int32_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_size");
         if (!size_fn) {
             continue;
         }
-        const size_t size = size_fn(backend, flags);
+        const size_t size = size_fn(backend, (int32_t) seq_id, flags);
         if (size == 0) {
             continue;
         }
@@ -4233,14 +4368,14 @@ void llama_context::state_write_backends(llama_io_write_i & io, llama_state_seq_
             io.write(nullptr, size);  // (the dummy writer only counts)
             continue;
         }
-        auto * write_fn = (size_t (*)(ggml_backend_t, void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_write");
+        auto * write_fn = (size_t (*)(ggml_backend_t, int32_t, void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_write");
         std::vector<uint8_t> data;
         uint8_t * dst = io.reserve(size);
         if (!dst) {
             data.resize(size);
             dst = data.data();
         }
-        const size_t written = write_fn ? write_fn(backend, dst, size, flags) : 0;
+        const size_t written = write_fn ? write_fn(backend, (int32_t) seq_id, dst, size, flags) : 0;
         if (written != size) {
             throw std::runtime_error(format("backend %u wrote %zu of %zu state bytes", i, written, size));
         }
@@ -4259,7 +4394,7 @@ void llama_context::state_flush_backends() {
     }
 }
 
-void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_flags flags) {
+void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_flags flags, llama_seq_id seq_id) {
     uint32_t count = 0;
     io.read(&count, sizeof(count));
     for (uint32_t n = 0; n < count; ++n) {
@@ -4271,7 +4406,7 @@ void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_fl
             throw std::runtime_error(format("invalid backend state entry %u/%" PRIu64, i, size));
         }
         ggml_backend_t backend = backends[i].get();
-        auto * read_fn = (size_t (*)(ggml_backend_t, const void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_read");
+        auto * read_fn = (size_t (*)(ggml_backend_t, int32_t, const void *, size_t, uint32_t)) llama_backend_state_proc(backend, "ggml_backend_state_read");
         if (!read_fn) {
             throw std::runtime_error(format("backend %u has state data but no state reader", i));
         }
@@ -4282,8 +4417,24 @@ void llama_context::state_read_backends(llama_io_read_i & io, llama_state_seq_fl
             io.read(data.data(), data.size());
             src = data.data();
         }
-        if (read_fn(backend, src, (size_t) size, flags) != size) {
+        if (read_fn(backend, (int32_t) seq_id, src, (size_t) size, flags) != size) {
             throw std::runtime_error(format("backend %u failed to restore its state", i));
+        }
+    }
+}
+
+void llama_context::notify_backends_memory_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    for (auto & backend : backends) {
+        if (auto * fn = (void (*)(ggml_backend_t, int32_t, int32_t, int32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_memory_seq_rm")) {
+            fn(backend.get(), (int32_t) seq_id, (int32_t) p0, (int32_t) p1);
+        }
+    }
+}
+
+void llama_context::notify_backends_memory_seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    for (auto & backend : backends) {
+        if (auto * fn = (void (*)(ggml_backend_t, int32_t, int32_t, int32_t, int32_t)) llama_backend_state_proc(backend.get(), "ggml_backend_memory_seq_cp")) {
+            fn(backend.get(), (int32_t) seq_id_src, (int32_t) seq_id_dst, (int32_t) p0, (int32_t) p1);
         }
     }
 }
@@ -4916,6 +5067,10 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     return ctx->get_memory();
 }
 
+bool llama_memory_can_seq_rm_partial(llama_memory_t mem) {
+    return mem && mem->can_seq_rm_partial();
+}
+
 float * llama_get_embeddings_nextn(llama_context * ctx) {
     ctx->synchronize();
 
@@ -5031,6 +5186,9 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+    if (auto * ctx = llama_mem_ctx_find(mem)) {
+        ctx->notify_backends_memory_seq_rm(-1, 0, -1);
+    }
 }
 
 bool llama_memory_seq_rm(
@@ -5042,7 +5200,17 @@ bool llama_memory_seq_rm(
         return true;
     }
 
-    return mem->seq_rm(seq_id, p0, p1);
+    const bool ok = mem->seq_rm(seq_id, p0, p1);
+    if (ok) {
+        if (auto * ctx = llama_mem_ctx_find(mem)) {
+            if (seq_id >= 0 && mem->seq_pos_max(seq_id) < 0) {
+                ctx->notify_backends_memory_seq_rm(seq_id, 0, -1);
+            } else {
+                ctx->notify_backends_memory_seq_rm(seq_id, p0, p1);
+            }
+        }
+    }
+    return ok;
 }
 
 void llama_memory_seq_cp(
@@ -5056,6 +5224,9 @@ void llama_memory_seq_cp(
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    if (auto * ctx = llama_mem_ctx_find(mem)) {
+        ctx->notify_backends_memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void llama_memory_seq_keep(
@@ -5079,6 +5250,11 @@ void llama_memory_seq_add(
     }
 
     mem->seq_add(seq_id, p0, p1, delta);
+    if (delta != 0) {
+        if (auto * ctx = llama_mem_ctx_find(mem)) {
+            ctx->notify_backends_memory_seq_rm(seq_id, p0 < 0 ? 0 : p0, -1);
+        }
+    }
 }
 
 void llama_memory_seq_div(

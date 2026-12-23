@@ -1,0 +1,467 @@
+// Host unit tests for M1.5 mc_device_runtime + dsv41_rank_engine (world=1 and world=4, SDK-free).
+#include "../core/axcl_runtime.h"
+#include "../core/comm.h"
+#include "../core/multichip_sched.h"
+#include "../models/deepseek_v4_1_flash/dsv41_engine.h"
+#include "../models/deepseek_v4_1_flash/dsv41_plan.h"
+
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace axera;
+
+namespace {
+
+void test_mc_runtime_basics() {
+    mc_device_runtime rt;
+    assert(rt.init(4, /*prefer_axcl=*/false));
+    assert(rt.kind() == mc_backend_kind::HOST_SIM);
+    assert(rt.world() == 4);
+
+    for (int r = 0; r < 4; ++r) {
+        assert(rt.bind_thread(r));
+        mc_buffer b0 = rt.alloc(r, 1024);
+        mc_buffer b1 = rt.alloc(r, 1024);
+        assert(b0.ptr != nullptr && b1.ptr != nullptr);
+        assert((reinterpret_cast<uintptr_t>(b0.ptr) % 128u) == 0u);
+
+        std::vector<uint8_t> src(1024, (uint8_t) (0x20 + r));
+        std::vector<uint8_t> dst(1024, 0);
+        assert(rt.memcpy_h2d(r, b0.ptr, src.data(), 1024));
+        assert(rt.memcpy_d2d(r, b1.ptr, b0.ptr, 1024));
+        assert(rt.memcpy_d2h(r, dst.data(), b1.ptr, 1024));
+        assert(dst == src);
+
+        mc_kernel_handle h;
+        assert(rt.load_kernel(r, "moe_ver4", "/fake/rank/moe.axmodel", h));
+        assert(h.loaded);
+        assert(rt.execute(h, (uint32_t) r, { { b0.ptr, 1024 } }, { { b1.ptr, 1024 } }));
+        rt.unload_kernel(h);
+        rt.free(b0);
+        rt.free(b1);
+
+        const mc_rank_stats st = rt.stats(r);
+        assert(st.exec_calls == 1);
+        assert(st.bytes_h2d == 1024);
+        assert(st.bytes_d2d == 1024);
+        assert(st.bytes_d2h == 1024);
+    }
+    assert(rt.sync_all());
+    rt.finalize();
+    printf("[PASS] test_mc_runtime_basics\n");
+}
+
+
+static void test_ccl_ar_mode_0x80305b04_shm_fallback_and_teardown() {
+#if defined(__linux__)
+    constexpr int    W = 4;
+    constexpr size_t N = 5120;
+    const std::string root_tag = "ut_pix_fallback_" + std::to_string((int) ::getpid());
+
+    std::vector<std::vector<uint16_t>> host_in(W, std::vector<uint16_t>(N));
+    std::vector<uint16_t>              ref(N);
+    for (int r = 0; r < W; ++r) {
+        for (size_t i = 0; i < N; ++i) {
+            host_in[r][i] = f32_to_bf16((float) (r + 1) * 0.5f + (float) (i % 13) * 0.0625f);
+        }
+    }
+    reduce_sum_bf16_4_scalar(host_in[0].data(), host_in[1].data(), host_in[2].data(), host_in[3].data(), ref.data(), N);
+
+    // 1. AUTO mode + simulated 0x80305b04 -> transparently latches into POSIX SHM AVX2 AllReduce.
+    {
+        setenv("GGML_AXERA_AR_MODE", "auto", 1);
+        mc_device_runtime rt;
+        assert(rt.init(W, /*prefer_axcl=*/false));
+        assert(rt.configured_ar_mode() == ar_mode::AUTO);
+        rt.set_sim_ccl_status(AXERA_AXCCL_UNSUPPORTED_OP);
+
+        std::vector<mc_buffer> send_b(W), recv_b(W);
+        for (int r = 0; r < W; ++r) {
+            assert(rt.init_ccl_mp(r, W, root_tag));
+            assert(!rt.using_shm_ar(r));
+            send_b[r] = rt.alloc(r, N * sizeof(uint16_t));
+            recv_b[r] = rt.alloc(r, N * sizeof(uint16_t));
+            assert(rt.memcpy_h2d(r, send_b[r].ptr, host_in[r].data(), N * sizeof(uint16_t)));
+        }
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r) {
+            th.emplace_back([&, r]() {
+                assert(rt.ccl_allreduce_bf16(r, send_b[r].ptr, recv_b[r].ptr, N, false));
+                assert(rt.using_shm_ar(r));
+                // Second call goes directly to SHM without retrying AXCCL.
+                assert(rt.ccl_allreduce_bf16(r, send_b[r].ptr, recv_b[r].ptr, N, false));
+            });
+        }
+        for (auto & t : th) t.join();
+        for (int r = 0; r < W; ++r) {
+            std::vector<uint16_t> out(N, 0);
+            assert(rt.memcpy_d2h(r, out.data(), recv_b[r].ptr, N * sizeof(uint16_t)));
+            assert(out == ref);
+            const auto st = rt.stats(r);
+            assert(st.ccl_axccl_calls == 1);
+            assert(st.ccl_shm_calls == 2);
+            rt.free(send_b[r]);
+            rt.free(recv_b[r]);
+        }
+        rt.finalize();
+    }
+
+    // 2. Strict AXCCL mode + 0x80305b04 -> returns false cleanly (no silent fallback).
+    {
+        setenv("GGML_AXERA_AR_MODE", "axccl", 1);
+        mc_device_runtime rt;
+        assert(rt.init(W, /*prefer_axcl=*/false));
+        rt.set_sim_ccl_status(AXERA_AXCCL_UNSUPPORTED_OP);
+        assert(rt.init_ccl_mp(0, W, root_tag + "_strict"));
+        mc_buffer b = rt.alloc(0, 64 * sizeof(uint16_t));
+        assert(!rt.ccl_allreduce_bf16(0, b.ptr, b.ptr, 64, false));
+        assert(!rt.using_shm_ar(0));
+        rt.free(b);
+        rt.finalize();
+    }
+
+    // 3. Direct SHM mode -> bypasses AXCCL completely (0 axccl calls).
+    {
+        setenv("GGML_AXERA_AR_MODE", "shm", 1);
+        mc_device_runtime rt;
+        assert(rt.init(W, /*prefer_axcl=*/false));
+        std::vector<mc_buffer> send_b(W), recv_b(W);
+        for (int r = 0; r < W; ++r) {
+            assert(rt.init_ccl_mp(r, W, root_tag + "_direct"));
+            assert(rt.using_shm_ar(r));
+            send_b[r] = rt.alloc(r, N * sizeof(uint16_t));
+            recv_b[r] = rt.alloc(r, N * sizeof(uint16_t));
+            assert(rt.memcpy_h2d(r, send_b[r].ptr, host_in[r].data(), N * sizeof(uint16_t)));
+        }
+        std::vector<std::thread> th;
+        for (int r = 0; r < W; ++r) {
+            th.emplace_back([&, r]() {
+                assert(rt.ccl_allreduce_bf16(r, send_b[r].ptr, recv_b[r].ptr, N, false));
+            });
+        }
+        for (auto & t : th) t.join();
+        for (int r = 0; r < W; ++r) {
+            std::vector<uint16_t> out(N, 0);
+            assert(rt.memcpy_d2h(r, out.data(), recv_b[r].ptr, N * sizeof(uint16_t)));
+            assert(out == ref);
+            const auto st = rt.stats(r);
+            assert(st.ccl_axccl_calls == 0);
+            assert(st.ccl_shm_calls == 1);
+            rt.free(send_b[r]);
+            rt.free(recv_b[r]);
+        }
+        rt.finalize();
+    }
+    unsetenv("GGML_AXERA_AR_MODE");
+#endif
+    std::printf("[PASS] test_ccl_ar_mode_0x80305b04_shm_fallback_and_teardown\n");
+}
+
+
+void test_p1_neulink_fused_manifest_patching_and_40l_exec() {
+    // 1. Parse a P1 fused manifest with rank-specific fused attn/moe + standalone neulink_add kernels.
+    const char * tmp_root = std::getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0]) tmp_root = "/tmp";
+    const std::string tmp_dir = std::string(tmp_root) + "/dsv41_p1_nl_test_" + std::to_string(static_cast<long>(::getpid()));
+    assert(::system(("mkdir -p " + tmp_dir).c_str()) == 0);
+
+    // Create a real 36-site patch table + template binary on disk to test end-to-end file read + in-RAM SET_IMM patch.
+    const char * kSigs[8] = {
+        "even_s1_b", "even_s1_a", "even_s2_b", "even_s2_a",
+        "odd_s1_b",  "odd_s1_a",  "odd_s2_b",  "odd_s2_a",
+    };
+    auto write_template_and_table = [&](const std::string & base, const char * buf_res) {
+        std::ostringstream tbl;
+        size_t off = 32;
+        auto emit = [&](const char * res, int peer) {
+            tbl << off << " 0x0 # " << res << " peer=" << peer << " gpr=0 hi=0\n";
+            tbl << (off + 8) << " 0x0 # " << res << " peer=" << peer << " gpr=1 hi=1\n";
+            off += 16;
+        };
+        const int partners[4] = { 3, 1, 1, 3 };
+        for (int s = 0; s < 4; ++s) { emit(kSigs[s], 0); emit(kSigs[s], partners[s]); }
+        for (int s = 4; s < 8; ++s) { emit(kSigs[s], 0); }
+        for (int sc = 0; sc < 2; ++sc) { for (int p : { 0, 1, 3 }) emit(buf_res, p); }
+
+        std::vector<uint8_t> bin(off + 32, 0x5Au);
+        std::ofstream bofs(tmp_dir + "/" + base + ".axmodel", std::ios::binary);
+        bofs.write(reinterpret_cast<const char *>(bin.data()), (std::streamsize) bin.size());
+        bofs.close();
+        std::ofstream tofs(tmp_dir + "/" + base + ".patch_table.txt");
+        tofs << tbl.str();
+        tofs.close();
+    };
+
+    write_template_and_table("attn_fused_r0", "partial");
+    write_template_and_table("moe_fused_r0",  "partial");
+    write_template_and_table("nl_even_r0",    "buffer");
+    write_template_and_table("nl_odd_r0",     "buffer");
+
+    std::ostringstream mj;
+    mj << "{\n  \"schema_version\": 2, \"count\": 20, \"contexts\": [4096], \"slab\": 256, \"entries\": {\n";
+    const char * modes[6] = { "swa_L00", "full_L02", "reuse_L03", "publish_L20", "reuse_L21", "reindex_L24" };
+    for (int i = 0; i < 6; ++i) {
+        mj << "    \"k=attention_batched_opt_r0|prec=native|T=8|mode=" << modes[i]
+           << "|ctx=4096|slab=256\": {\"filename\": \"attn_fused_r0.axmodel\", \"neulink_fused\": true, "
+              "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"attn_fused_r0.patch_table.txt\"},\n";
+    }
+    mj << "    \"k=attention_batched_opt_carry_r0|prec=native|T=8|mode=full_L02|ctx=4096|slab=256\": "
+          "{\"filename\": \"attn_fused_r0.axmodel\", \"neulink_fused\": true, \"neulink_parity\": \"even\", "
+          "\"neulink_sym_slot\": \"attn\", \"patch_table\": \"attn_fused_r0.patch_table.txt\"},\n";
+    mj << "    \"k=moe_opt_r0|prec=native|T=8\": {\"filename\": \"moe_fused_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"moe_fused_r0.patch_table.txt\"},\n";
+    mj << "    \"k=lm_head_fused_mxfp8_r0|prec=mxfp8|T=8\": {\"filename\": \"lmh_r0.axmodel\"},\n";
+    mj << "    \"k=dspark_main_proj_c4|prec=native|T=8\": {\"filename\": \"dspark_t8.axmodel\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=even|T=128\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=odd|T=128\": {\"filename\": \"nl_odd_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=even|T=2048\": {\"filename\": \"nl_even_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"even\", \"neulink_sym_slot\": \"attn\", \"patch_table\": \"nl_even_r0.patch_table.txt\"},\n";
+    mj << "    \"k=neulink_add_r0|parity=odd|T=2048\": {\"filename\": \"nl_odd_r0.axmodel\", \"neulink_fused\": true, "
+          "\"neulink_parity\": \"odd\", \"neulink_sym_slot\": \"moe\", \"patch_table\": \"nl_odd_r0.patch_table.txt\"}\n";
+    mj << "  }\n}\n";
+
+    dsv41_aot_manifest aot;
+    assert(dsv41_parse_aot_manifest_json(mj.str(), 4, aot));
+    assert(aot.has_neulink_fused);
+    assert(aot.has_batched_attn && aot.has_batched_attn_carry);
+    assert(aot.rank_roles[0].count("attn_batched_swa_t8") == 1);
+    assert(aot.rank_roles[0].count("attn_batched_carry_full_t8") == 1);
+    assert(aot.rank_roles[0].count("moe_t8") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_even_t128") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_odd_t128") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_even_t2048") == 1);
+    assert(aot.rank_roles[0].count("neulink_add_odd_t2048") == 1);
+
+    // 2. Simulate MP4 worker rank 0 init order: init_runtime_only -> init_mp_shmem -> load_all_kernels.
+    dsv41_engine_config cfg = dsv41_engine_config_from_aot_manifest(aot, tmp_dir, 4, /*prefer_axcl=*/false);
+    cfg.rank_role_files        = { cfg.rank_role_files[0] };
+    cfg.rank_role_neulink_meta = { cfg.rank_role_neulink_meta[0] };
+    cfg.world                  = 1;
+    cfg.global_world           = 4;
+    cfg.global_rank            = 0;
+
+    dsv41_rank_engine eng;
+    assert(eng.init_runtime_only(cfg));
+    uint8_t uid[128] = {};
+    assert(eng.init_mp_shmem(uid, "", nullptr));
+    assert(eng.load_all_kernels());
+    assert(eng.neulink_fused_active());
+    assert(eng.resolve_neulink_add(0, 128, false) != nullptr);
+    assert(eng.resolve_neulink_add(0, 128, true)  != nullptr);
+    assert(eng.resolve_neulink_add(0, 2048, false) != nullptr);
+    assert(eng.resolve_neulink_add(0, 2048, true)  != nullptr);
+
+    const mc_kernel_handle * ka = eng.resolve_bucket_attn_batched_carry(0, 8);
+    const mc_kernel_handle * km = eng.resolve_bucket_moe(0, 8);
+    assert(ka && ka->neulink_fused);
+    assert(km && km->neulink_fused);
+
+    assert(eng.init_persistent_kv_pool(4096, 32, 4));
+    assert(eng.build_batched_exec_plan(/*bucket_idx=*/0, /*enable_dspark=*/true, /*use_carry_pool=*/true));
+
+    // Verify fused T=8 40L executes 40 attn + 40 moe + 2 tails with 0 external AllReduce calls
+    // and binds directly to sym_attn_partial_ / sym_moe_partial_.
+    std::atomic<int> fused_execs{ 0 };
+    std::atomic<int> sym_out_hits{ 0 };
+    eng.runtime().set_sim_executor([&](const mc_kernel_handle & k, uint32_t,
+                                       const std::vector<mc_io_tensor> &,
+                                       const std::vector<mc_io_tensor> & outs) {
+        if (k.neulink_fused) fused_execs.fetch_add(1, std::memory_order_relaxed);
+        for (const auto & o : outs) {
+            if (eng.runtime().is_shmem_ptr(o.ptr)) {
+                sym_out_hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        return true;
+    });
+
+    comm_group          comm(comm_options{ 1, comm_mode::NONE, 0 });
+    multichip_scheduler sched(sched_config{ 1, false, 0, false });
+    const std::vector<dsv41_batched_seq_item> items = { { 0, 0, 4, 0 } };
+    assert(eng.prepare_batched_step_state(items, 8, 4096, &sched, true));
+    assert(eng.run_batched_40l_all_ranks(items, 0, comm, sched, /*in_graph_comm=*/false, /*run_tails=*/true, /*use_carry_pool=*/true));
+    assert(fused_execs.load() == 80);   // 40 fused attn + 40 fused moe
+    assert(sym_out_hits.load() == 80);  // every attn writes sym_attn_partial_, every moe writes sym_moe_partial_
+    assert(comm.calls(0) == 0);
+    assert(eng.runtime().stats(0).ccl_axccl_calls == 0);
+
+    eng.release();
+    assert(::system(("rm -rf " + tmp_dir).c_str()) == 0);
+    std::printf("[PASS] test_p1_neulink_fused_manifest_patching_and_40l_exec\n");
+}
+
+static void test_slot_kv_state_cache_and_d2d_copy() {
+    for (int sg = 0; sg <= 1; ++sg) {
+        setenv("GGML_AXERA_DSV41_SUPERGRAPH", sg ? "1" : "0", 1);
+        dsv41_engine_config cfg{};
+        cfg.world       = 2;
+        cfg.prefer_axcl = false;
+        dsv41_rank_engine eng;
+        assert(eng.init(cfg));
+        assert(eng.init_persistent_kv_pool(/*context_len=*/4096, /*max_bucket=*/32, /*max_slots=*/4));
+        assert(eng.kv_context_len() == 4096);
+        assert(eng.kv_max_bucket() == 32);
+
+        const int src_rows[4] = { 65, 65, 65, 44 };
+        const size_t payload_b = dsv41_rank_engine::slot_kv_payload_bytes(DSV41_SWA_RING_SLOTS, src_rows);
+        assert(payload_b > 5 * 1024 * 1024);
+
+        std::vector<uint8_t> pattern(payload_b);
+        for (size_t i = 0; i < payload_b; ++i) {
+            pattern[i] = static_cast<uint8_t>((i * 131u + 17u + (size_t) sg * 53u) & 0xFFu);
+        }
+
+        const size_t mid = payload_b / 2 + 137;
+        assert(eng.load_slot_kv_chunk(0, DSV41_SWA_RING_SLOTS, src_rows, 0, pattern.data(), mid,
+                                      false, false, -1, nullptr));
+        assert(eng.load_slot_kv_chunk(0, DSV41_SWA_RING_SLOTS, src_rows, mid, pattern.data() + mid, payload_b - mid,
+                                      true, true, 127, nullptr));
+
+        std::vector<uint8_t> roundtrip(payload_b, 0u);
+        bool cv = false;
+        int  cc = -1;
+        assert(eng.dump_slot_kv_chunk(0, DSV41_SWA_RING_SLOTS, src_rows, 0, roundtrip.data(), payload_b, &cv, &cc));
+        assert(cv == true && cc == 127);
+        assert(roundtrip == pattern);
+
+        assert(eng.copy_slot_kv(0, 2, DSV41_SWA_RING_SLOTS, src_rows, nullptr));
+        std::vector<uint8_t> copied(payload_b, 0u);
+        bool cv2 = false;
+        int  cc2 = -1;
+        assert(eng.dump_slot_kv_chunk(2, DSV41_SWA_RING_SLOTS, src_rows, 0, copied.data(), payload_b, &cv2, &cc2));
+        assert(cv2 == true && cc2 == 127);
+        assert(copied == pattern);
+
+        const int zero_rows[4] = { 0, 0, 0, 0 };
+        const size_t part_b = dsv41_rank_engine::slot_kv_payload_bytes(DSV41_SWA_RING_SLOTS, zero_rows);
+        std::vector<uint8_t> part(part_b, 0u);
+        assert(eng.dump_slot_kv_chunk(2, DSV41_SWA_RING_SLOTS, zero_rows, 0, part.data(), part_b, &cv2, &cc2));
+        assert(std::memcmp(part.data(), pattern.data(), 40u * 256u * 528u) == 0);
+    }
+    unsetenv("GGML_AXERA_DSV41_SUPERGRAPH");
+    // Verify 32-slot pool allocation and C>8 adaptive draft gate
+    {
+        assert(dsv41_adaptive_draft_k(1, 5) == 5);
+        assert(dsv41_adaptive_draft_k(8, 5) == 0);
+        assert(dsv41_adaptive_draft_k(9, 5) == 0);
+        assert(dsv41_adaptive_draft_k(32, 5) == 0);
+        dsv41_engine_config cfg32{};
+        cfg32.world = 1;
+        cfg32.prefer_axcl = false;
+        dsv41_rank_engine eng32;
+        assert(eng32.init(cfg32));
+        assert(eng32.init_persistent_kv_pool(4096, 32, 32));
+        assert(eng32.kv_pool_all(0).total_slots == 32);
+        assert(eng32.kv_pool_all(0).layers[2].carry_pool.bytes == 32u * DSV41_CARRY_ROW_BYTES);
+    }
+    std::printf("[PASS] test_slot_kv_state_cache_and_d2d_copy (SG=0 & SG=1 bit-exact, C=32 verified)\n");
+}
+
+
+static void test_nvfp4_g16_fixed64_packers() {
+    auto fp8_e4m3_to_f = [](uint8_t b) -> float {
+        const uint32_t s = (b >> 7) & 1u;
+        const uint32_t e = (b >> 3) & 0xFu;
+        const uint32_t m = b & 0x7u;
+        if (e == 15 && m == 7) return 0.0f;
+        float v = (e == 0) ? std::ldexp(static_cast<float>(m), -9)
+                           : std::ldexp(1.0f + static_cast<float>(m) * 0.125f, static_cast<int>(e) - 7);
+        return s ? -v : v;
+    };
+    static constexpr float kE2M1[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    auto dequant_nvfp4_fixed64 = [&](const std::vector<uint8_t> & q, const std::vector<uint8_t> & sc, int rows, int cols) {
+        std::vector<float> out((size_t) rows * (size_t) cols);
+        const int g16 = cols / 16;
+        for (int r = 0; r < rows; ++r) {
+            for (int g = 0; g < g16; ++g) {
+                const float s = fp8_e4m3_to_f(sc[(size_t) r * g16 + g]) * 0.015625f;
+                for (int b = 0; b < 8; ++b) {
+                    const uint8_t byte = q[(size_t) r * (cols / 2) + g * 8 + b];
+                    out[(size_t) r * cols + g * 16 + b * 2]     = kE2M1[byte & 0x0Fu] * s;
+                    out[(size_t) r * cols + g * 16 + b * 2 + 1] = kE2M1[byte >> 4] * s;
+                }
+            }
+        }
+        return out;
+    };
+    auto cos_sim = [](const std::vector<float> & a, const std::vector<float> & b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += (double) a[i] * b[i];
+            na  += (double) a[i] * a[i];
+            nb  += (double) b[i] * b[i];
+        }
+        return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+    };
+
+    // (a) Lossless scale2 -> fixed 1/64 rescaling (e.g. scale2 = 0.00390625 = 1/256 -> factor = 0.25)
+    {
+        const int rows = 4, scols = 16;
+        std::vector<uint8_t> sin((size_t) rows * scols), sout((size_t) rows * scols);
+        for (size_t i = 0; i < sin.size(); ++i) sin[i] = static_cast<uint8_t>(0x38u + (i % 16));  // 1.0..3.75
+        const float s2 = 0.00390625f;  // 1/256 (exact power-of-2 shift -> 0 rounding error!)
+        dsv41_nvfp4_rescale_s2_to_fixed64(sin.data(), s2, sout.data(), rows, scols);
+        for (size_t i = 0; i < sin.size(); ++i) {
+            const float ref = fp8_e4m3_to_f(sin[i]) * s2;
+            const float got = fp8_e4m3_to_f(sout[i]) * 0.015625f;
+            assert(std::fabs(ref - got) <= 1e-7f);
+        }
+    }
+
+    // (b) BF16 -> NVFP4-G16 & MXFP8-G32 -> NVFP4-G16 & FP8-block128 -> NVFP4-G16 cosine >= 0.990
+    const int rows = 8, cols = 256;
+    std::vector<float> ref((size_t) rows * cols);
+    std::vector<uint16_t> bf16((size_t) rows * cols);
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float v = std::sin(static_cast<float>(i) * 0.37f) * 1.7f + std::cos(static_cast<float>(i) * 0.13f) * 0.6f;
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        bf16[i] = static_cast<uint16_t>(u >> 16);
+        uint32_t u2 = static_cast<uint32_t>(bf16[i]) << 16;
+        std::memcpy(&ref[i], &u2, sizeof(u2));
+    }
+    std::vector<uint8_t> q((size_t) rows * (cols / 2)), sc((size_t) rows * (cols / 16));
+    dsv41_pack_bf16_to_nvfp4_g16(bf16.data(), q.data(), sc.data(), rows, cols);
+    const double c_bf16 = cos_sim(ref, dequant_nvfp4_fixed64(q, sc, rows, cols));
+    assert(c_bf16 > 0.990);
+
+    std::vector<uint8_t> mx8_q((size_t) rows * cols), mx8_s((size_t) rows * (cols / 32));
+    dsv41_pack_bf16_to_mxfp8_g32(bf16.data(), mx8_q.data(), mx8_s.data(), rows, cols);
+    dsv41_mxfp8_g32_to_nvfp4_g16(mx8_q.data(), mx8_s.data(), q.data(), sc.data(), rows, cols);
+    const double c_mx8 = cos_sim(ref, dequant_nvfp4_fixed64(q, sc, rows, cols));
+    assert(c_mx8 > 0.990);
+
+    // Env resolution check
+    setenv("GGML_AXERA_DSV41_PRECISION", "nvfp4", 1);
+    assert(dsv41_resolve_precision_from_env() == dsv41_weight_precision::NVFP4);
+    unsetenv("GGML_AXERA_DSV41_PRECISION");
+
+    std::printf("[PASS] test_nvfp4_g16_fixed64_packers (bf16_cos=%.5f, mx8_cos=%.5f, rescale_s2 exact)\n", c_bf16, c_mx8);
+}
+
+}  // namespace
+
+int main() {
+    test_mc_runtime_basics();
+    test_ccl_ar_mode_0x80305b04_shm_fallback_and_teardown();
+    test_p1_neulink_fused_manifest_patching_and_40l_exec();
+    test_slot_kv_state_cache_and_d2d_copy();
+    test_nvfp4_g16_fixed64_packers();
+    return 0;
+}

@@ -530,7 +530,27 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
         if (o.lastlen2) {
             ((int32_t *) LASTLEN->vir)[1] = PG;
         }
-        ((int32_t *) CLOC->vir)[0] = (int32_t) (cell / PG);
+        // a multi-slot adapter's page range: the page table and the write cell name the slot's pages
+        if (o.pages != nullptr) {
+            const int npg = (int) std::min<int64_t>(NBLK, (cell + v + PG - 1) / PG);
+            GGML_ASSERT((int) o.pages->size() >= npg && (size_t) (cell / PG) < o.pages->size());
+            memcpy(INDICES->vir, o.pages->data(), (size_t) npg * sizeof(int32_t));
+            INDICES->flush(INDICES->vir, (size_t) npg * sizeof(int32_t));
+            indices_dirty              = true;
+            ((int32_t *) CLOC->vir)[0] = (*o.pages)[(size_t) (cell / PG)];
+        } else {
+            GGML_ASSERT(o.page_base * PG + cell + v <= kv_cells);
+            if (o.page_base > 0 || indices_dirty) {
+                auto *    idx = (int32_t *) INDICES->vir;
+                const int npg = o.page_base > 0 ? (int) std::min<int64_t>(NBLK, (cell + v + PG - 1) / PG) : NBLK;
+                for (int p = 0; p < npg; ++p) {
+                    idx[p] = (int32_t) (o.page_base + p);
+                }
+                INDICES->flush(INDICES->vir, (size_t) npg * sizeof(int32_t));
+                indices_dirty = (o.page_base > 0);  // restored to the single-sequence layout by the next page_base 0 prefill
+            }
+            ((int32_t *) CLOC->vir)[0] = (int32_t) (o.page_base + cell / PG);
+        }
         ((int32_t *) CLOC->vir)[1] = 0;
         *(int32_t *) VALID->vir    = v;
         for (const axera_cmm * b : { &INDPTR, &LASTLEN, &CLOC, &VALID }) {

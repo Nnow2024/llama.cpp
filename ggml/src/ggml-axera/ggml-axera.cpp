@@ -5,6 +5,9 @@
 #include "core/npu_sampling.h"
 #include "models/model.h"
 #include "core/argmax_state.h"
+#include "core/dflash_bridge.h"
+#include "models/deepseek_v4_1_flash/dsv41_plan.h"
+#include "models/deepseek_v4_1_flash/dsv41_mp.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -107,8 +110,12 @@ static const char * ggml_backend_axera_get_name(ggml_backend_t backend) {
 static bool axera_warmup = false;
 static void axera_set_warmup(bool value) { axera_warmup = value; }
 
+static bool axera_dummy = false;
+static void axera_set_dummy(bool value) { axera_dummy = value; }
+
 namespace axera {
 bool warmup_active() { return axera_warmup; }
+bool dummy_active() { return axera_dummy; }
 }
 
 // every llama.cpp context of a model (the target and a speculative draft context) shares one adapter, and therefore
@@ -116,6 +123,56 @@ bool warmup_active() { return axera_warmup; }
 // the other contexts report no backend state. Restores follow the blob's own count, so they do not consult this map.
 static std::mutex                                     axera_state_owner_mu;
 static std::map<const axera::model *, ggml_backend_t> axera_state_owner;
+static std::vector<std::weak_ptr<axera::model>>       axera_live_models;
+
+static void axera_register_model(const std::shared_ptr<axera::model> & m) {
+    if (!m) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(axera_state_owner_mu);
+    bool found = false;
+    for (auto it = axera_live_models.begin(); it != axera_live_models.end();) {
+        auto sp = it->lock();
+        if (!sp) {
+            it = axera_live_models.erase(it);
+        } else {
+            if (sp.get() == m.get()) {
+                found = true;
+            }
+            ++it;
+        }
+    }
+    if (!found) {
+        axera_live_models.push_back(m);
+    }
+}
+
+static std::vector<std::shared_ptr<axera::model>> axera_snapshot_models() {
+    std::vector<std::shared_ptr<axera::model>> out;
+    std::lock_guard<std::mutex> lock(axera_state_owner_mu);
+    for (auto it = axera_live_models.begin(); it != axera_live_models.end();) {
+        auto sp = it->lock();
+        if (!sp) {
+            it = axera_live_models.erase(it);
+        } else {
+            out.push_back(std::move(sp));
+            ++it;
+        }
+    }
+    return out;
+}
+
+static void ggml_backend_axera_notify_seq_rm(int32_t seq_id, int32_t p0, int32_t p1) {
+    for (const auto & m : axera_snapshot_models()) {
+        m->on_seq_rm(seq_id, p0, p1);
+    }
+}
+
+static void ggml_backend_axera_notify_seq_keep(int32_t seq_id) {
+    for (const auto & m : axera_snapshot_models()) {
+        m->on_seq_keep(seq_id);
+    }
+}
 
 static bool ggml_backend_axera_state_owner(ggml_backend_t backend, const axera::model * model) {
     std::lock_guard<std::mutex> lock(axera_state_owner_mu);
@@ -125,7 +182,7 @@ static bool ggml_backend_axera_state_owner(ggml_backend_t backend, const axera::
 
 static void ggml_backend_axera_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
+    if (ctx) {
         std::lock_guard<std::mutex> lock(axera_state_owner_mu);
         for (auto it = axera_state_owner.begin(); it != axera_state_owner.end();) {
             it = it->second == backend ? axera_state_owner.erase(it) : std::next(it);
@@ -143,6 +200,10 @@ static enum ggml_status ggml_backend_axera_graph_compute(ggml_backend_t backend,
     const auto                                   t0 = std::chrono::steady_clock::now();
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
+    }
+    if (!ctx->state_model) {
+        ctx->state_model = ctx->model->state_adapter(cgraph);
     }
     enum ggml_status st;
     {
@@ -200,7 +261,7 @@ static ggml_guid_t ggml_backend_axera_guid(void) {
     return &guid;
 }
 ggml_backend_t ggml_backend_axera_init(void) {
-    if (!axera_runtime_init()) {
+    if (!axera::axcl_multichip_env_active() && !axera_runtime_init()) {
         return nullptr;
     }
     return new ggml_backend{
@@ -229,6 +290,12 @@ static const char * ggml_backend_axera_device_get_description(ggml_backend_dev_t
 }
 
 static void ggml_backend_axera_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    if (axera::axcl_multichip_env_active()) {
+        // Multi-chip AXCL device memory is managed per-rank by mc_device_runtime (not single-chip CMM).
+        *free  = (size_t) 64ULL << 30;
+        *total = (size_t) 64ULL << 30;
+        return;
+    }
     axera_cmm_memory(free, total);
     GGML_UNUSED(dev);
 }
@@ -382,9 +449,18 @@ static const char * ggml_backend_axera_reg_get_name(ggml_backend_reg_t reg) {
 }
 
 static size_t ggml_backend_axera_reg_get_device_count(ggml_backend_reg_t reg) {
-    // This build exists to run models on the AX8860 NPU: a CPU run is never what was meant, so a missing or unusable
-    // kernel directory, or an NPU runtime that fails to start, is an error, never a silent CPU fallback. (A kernel file
-    // the manifest names but the directory lacks already aborts in the loader.)
+    // Multi-chip AXCL mode (GGML_AXERA_AOT_MANIFEST or GGML_AXERA_MC_WORLD > 1): bypass single-chip AX_SYS/AX_ENGINE.
+    if (axera::axcl_multichip_env_active()) {
+        if (!axera::kernels()) {
+            const char * aot = std::getenv("GGML_AXERA_AOT_MANIFEST");
+            const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
+            axera_config_error("axera: multi-chip AXCL manifest load failed (GGML_AXERA_AOT_MANIFEST=%s, "
+                               "GGML_AXERA_KERNEL_DIR=%s)\n",
+                               aot ? aot : "", dir ? dir : "");
+        }
+        return 1;
+    }
+    // Single-chip AX8860 path: unchanged.
     const char * dir = std::getenv("GGML_AXERA_KERNEL_DIR");
     if (!dir || !dir[0]) {
         axera_config_error("axera: GGML_AXERA_KERNEL_DIR is not set; set it to the package's kernels directory "
@@ -421,36 +497,85 @@ static bool ggml_backend_axera_pin_host_weights(void) {
     return axera_keep_pages();
 }
 
+// Resolve which leaf sub-model (e.g. target LLM vs DFlash draft) owns state for this backend context.
+static axera::model * ggml_backend_axera_resolve_state_model(const ggml_backend_axera_context * ctx) {
+    if (!ctx || !ctx->model) {
+        return nullptr;
+    }
+    return ctx->state_model ? ctx->state_model : ctx->model.get();
+}
+
 // llama.cpp's state API: an adapter with private CMM caches appends this opaque blob to a sequence state, so a
 // checkpoint / prompt-cache restore restores what the kernels read (KV pages, recurrent state, page restart point).
-static size_t ggml_backend_axera_state_size(ggml_backend_t backend, uint32_t flags) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    size_t size = 0;
-    if (ctx && ctx->model && (!(flags & axera::state_flags_partial_only) ||
-                              ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
-        size = ctx->model->state_size(flags);
-    }
-    return size;
-}
-
-static size_t ggml_backend_axera_state_write(ggml_backend_t backend, void * dst, size_t size, uint32_t flags) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (!ctx || !ctx->model || ((flags & axera::state_flags_partial_only) &&
-                                !ggml_backend_axera_state_owner(backend, ctx->model.get()))) {
+// Each leaf sub-model is owned by at most one backend so shared target/MTP contexts never duplicate a blob while
+// independent target + DFlash contexts each save and restore their own state cleanly.
+static size_t ggml_backend_axera_state_size(ggml_backend_t backend, int32_t seq_id, uint32_t flags) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
         return 0;
     }
-    return ctx->model->state_write(dst, size, flags);
+    return sm->state_seq_size(seq_id, flags);
 }
 
-static size_t ggml_backend_axera_state_read(ggml_backend_t backend, const void * src, size_t size, uint32_t flags) {
+static size_t ggml_backend_axera_state_write(ggml_backend_t backend, int32_t seq_id, void * dst, size_t size,
+                                             uint32_t flags) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (!sm || !ggml_backend_axera_state_owner(backend, sm)) {
+        return 0;
+    }
+    return sm->state_seq_write(seq_id, dst, size, flags);
+}
+
+static size_t ggml_backend_axera_state_read(ggml_backend_t backend, int32_t seq_id, const void * src, size_t size,
+                                            uint32_t flags) {
     auto * ctx = (ggml_backend_axera_context *) backend->context;
-    return ctx && ctx->model ? ctx->model->state_read(src, size, flags) : 0;
+    if (!ctx) {
+        return 0;
+    }
+    if (!ctx->model && axera::kernels()) {
+        ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
+    }
+    if (!ctx->model) {
+        return 0;
+    }
+    axera::model * sm = ctx->model->state_adapter_for_blob(src, size);
+    ctx->state_model  = sm;
+    return sm ? sm->state_seq_read(seq_id, src, size, flags) : 0;
+}
+
+static void ggml_backend_axera_memory_seq_rm(ggml_backend_t backend, int32_t seq_id, int32_t p0, int32_t p1) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_rm(seq_id, p0, p1);
+    }
+}
+
+static void ggml_backend_axera_memory_seq_cp(ggml_backend_t backend, int32_t seq_id_src, int32_t seq_id_dst,
+                                             int32_t p0, int32_t p1) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm) {
+        sm->memory_seq_cp(seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 static void ggml_backend_axera_state_flush(ggml_backend_t backend) {
-    auto * ctx = (ggml_backend_axera_context *) backend->context;
-    if (ctx && ctx->model) {
-        ctx->model->state_flush();
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm && ggml_backend_axera_state_owner(backend, sm)) {
+        sm->state_flush();
+    }
+}
+
+static void ggml_backend_axera_state_commit(ggml_backend_t backend, int64_t n_cells) {
+    auto *         ctx = (ggml_backend_axera_context *) backend->context;
+    axera::model * sm  = ggml_backend_axera_resolve_state_model(ctx);
+    if (sm && ggml_backend_axera_state_owner(backend, sm)) {
+        sm->state_commit(n_cells);
     }
 }
 
@@ -463,6 +588,8 @@ static int ggml_backend_axera_last_state_status(ggml_backend_t backend) {
 
 // llama.cpp tells each context's sequence count: the largest is kept (a padded prefill chunk needs one sequence)
 static std::atomic<uint32_t> g_axera_n_seq_max{ 0 };
+static std::atomic<uint32_t> g_axera_n_ctx_seq{ 0 };
+static thread_local std::vector<int32_t> g_axera_ubatch_sids;
 
 static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     uint32_t cur = g_axera_n_seq_max.load();
@@ -470,10 +597,58 @@ static void ggml_backend_axera_set_n_seq_max(uint32_t n) {
     }
 }
 
-// the adapter owns one private KV sequence and one recurrent-state bank: a context with several llama.cpp sequences
-// would make every graph fail in the model adapter. Report the limit so llama.cpp can reject it before the first token.
+static void ggml_backend_axera_set_n_ctx_seq(uint32_t n) {
+    g_axera_n_ctx_seq.store(n);
+}
+
+static void ggml_backend_axera_set_ubatch_seq_ids(const int32_t * ids, uint32_t n) {
+    g_axera_ubatch_sids.assign(ids, ids + n);
+}
+
 static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
+    if (axera::axcl_multichip_env_active()) {
+        if (const char * e = std::getenv("GGML_AXERA_MAX_SLOTS")) {
+            const int v = std::atoi(e);
+            if (v >= 1 && v <= 8) {
+                return (uint32_t) v;
+            }
+        }
+        return 8u;
+    }
+    const axera::manifest * m = axera::kernels();
+    if (m && m->has("decode.batch")) {
+        const auto & ins = m->kernels.at("decode.batch").in;
+        // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
+        // model's own GDN layer count from its prefill kernel
+        uint32_t gdn_layers = 30;
+        if (m->model == "qwen38_27b" && m->has("prefill")) {
+            for (const auto & d : m->kernels.at("prefill").in) {
+                if (d.name == "b0_attn_state_in" && !d.shape.empty() && d.shape[0] > 0) {
+                    gdn_layers = (uint32_t) d.shape[0];
+                    break;
+                }
+            }
+        }
+        for (const auto & d : ins) {
+            if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
+                return (uint32_t) (d.shape[0] / gdn_layers);
+            }
+        }
+        for (const auto & d : ins) {
+            if (d.name == "valid_kv_len" && !d.shape.empty() && d.shape[0] > 1) {
+                return (uint32_t) d.shape[0];
+            }
+            if (d.name == "indptr" && !d.shape.empty() && d.shape[0] > 2) {
+                return (uint32_t) (d.shape[0] - 1);
+            }
+        }
+    }
     return 1;
+}
+
+static bool ggml_backend_axera_supports_ragged_hybrid() {
+    const axera::manifest * m = axera::kernels();
+    return m && (m->has("mixed.step") || m->has("mixed.step.t128"));
 }
 
 static int argmax_configure_c(int enabled, const int32_t * ids, int32_t n) {
@@ -504,6 +679,23 @@ static int argmax_chain_take_c(int32_t * ids, float * logits, int max_n) {
     return axera::argmax_chain_take(ids, logits, max_n);
 }
 
+static int argmax_chain_direct_available_c(void) {
+    return axera::argmax_chain_direct_available() ? 1 : 0;
+}
+
+static int argmax_chain_run_direct_c(int32_t first_id, int32_t pos0, const float * h_in,
+                                     int n_chain, int32_t * out_ids) {
+    return axera::argmax_chain_run_direct(first_id, pos0, h_in, n_chain, out_ids) ? 1 : 0;
+}
+
+static int argmax_chain_max_n_c(void) {
+    return axera::argmax_chain_max();
+}
+
+static void argmax_set_batch_all_greedy_c(int all_greedy) {
+    axera::argmax_set_batch_all_greedy(all_greedy != 0);
+}
+
 static const ggml_axera_argmax g_axera_argmax = {
     /* .configure = */ argmax_configure_c,
     /* .reset     = */ argmax_reset_c,
@@ -512,10 +704,87 @@ static const ggml_axera_argmax g_axera_argmax = {
     /* .chain_set_n = */ argmax_chain_set_n_c,
     /* .chain_available = */ argmax_chain_available_c,
     /* .chain_take = */ argmax_chain_take_c,
+    /* .chain_direct_available = */ argmax_chain_direct_available_c,
+    /* .chain_run_direct = */ argmax_chain_run_direct_c,
+    /* .chain_max_n = */ argmax_chain_max_n_c,
+    /* .set_batch_all_greedy = */ argmax_set_batch_all_greedy_c,
+};
+
+static int dflash_active_c() {
+    if (axera::dflash_bridge_draft_registered()) {
+        return 1;
+    }
+    const axera::manifest * m = axera::kernels();
+    return (m && m->has("dflash.draft")) ? 1 : 0;
+}
+
+static void dflash_configure_c(const int32_t * target_layer_ids, uint32_t n_layers, int32_t block_size) {
+    axera::dflash_bridge_configure(target_layer_ids, n_layers, block_size);
+}
+
+static int dflash_zero_copy_taps_c() {
+    return axera::dflash_bridge_zero_copy_taps() ? 1 : 0;
+}
+
+static int dflash_commit_context_c(int32_t seq_id, int32_t row_beg, int32_t n_rows, const int32_t * pos) {
+    return axera::dflash_bridge_commit_context(row_beg, n_rows, pos, seq_id) ? 1 : 0;
+}
+
+static void dflash_seq_rm_c(int32_t seq_id, int32_t pos_from) {
+    axera::dflash_bridge_seq_rm(pos_from, seq_id);
+}
+
+static void dflash_set_greedy_draft_c(int enabled) {
+    axera::dflash_bridge_set_greedy_draft(enabled != 0);
+}
+
+static int dflash_take_draft_ids_c(int32_t * ids, int32_t max_n) {
+    return axera::dflash_bridge_take_draft_ids(ids, max_n);
+}
+
+static int32_t dflash_max_ctx_rows_c(void) {
+    return axera::dflash_bridge_max_ctx_rows();
+}
+
+static void dflash_set_skip_prefill_taps_c(int skip) {
+    axera::dflash_bridge_set_skip_prefill_taps(skip != 0);
+}
+
+static const ggml_axera_dflash g_axera_dflash = {
+    /* .active                = */ dflash_active_c,
+    /* .configure             = */ dflash_configure_c,
+    /* .zero_copy_taps        = */ dflash_zero_copy_taps_c,
+    /* .commit_context        = */ dflash_commit_context_c,
+    /* .seq_rm                = */ dflash_seq_rm_c,
+    /* .set_greedy_draft      = */ dflash_set_greedy_draft_c,
+    /* .take_draft_ids        = */ dflash_take_draft_ids_c,
+    /* .max_ctx_rows          = */ dflash_max_ctx_rows_c,
+    /* .set_skip_prefill_taps = */ dflash_set_skip_prefill_taps_c,
 };
 
 uint32_t axera_n_seq_max() {
     return g_axera_n_seq_max.load();
+}
+
+uint32_t axera_n_ctx_seq() {
+    return g_axera_n_ctx_seq.load();
+}
+
+const int32_t * axera_ubatch_seq_ids(int T) {
+    return (int) g_axera_ubatch_sids.size() == T ? g_axera_ubatch_sids.data() : nullptr;
+}
+
+// llama.cpp tells the backend each context's n_ctx once it has been padded to
+// the page size.  This adapter owns one KV sequence and one recurrent-state
+// bank, so the latest value is the one it must size for.
+static std::atomic<uint32_t> g_axera_n_ctx{ 0 };
+
+static void ggml_backend_axera_set_n_ctx(uint32_t n) {
+    g_axera_n_ctx.store(n);
+}
+
+uint32_t axera_n_ctx() {
+    return g_axera_n_ctx.load();
 }
 
 static int npu_configure_c(int enabled, int32_t top_k, float top_p, float min_p, float temp_sumexp, float temp_minp,
@@ -589,12 +858,21 @@ static bool ggml_backend_axera_host_visible_output() {
     return axera::argmax_published() > 0;
 }
 
+static bool ggml_backend_axera_sched_whole_graph(const struct ggml_cgraph * g);
+
 // llama.cpp built a graph it will compute next (a decode graph at the end of a prompt's call): let the adapter do its
 // one-time host setup now instead of inside the first token's compute
 static void ggml_backend_axera_prewarm_graph(ggml_backend_t backend, struct ggml_cgraph * g) {
+    if (!ggml_backend_axera_sched_whole_graph(g) || !axera::kernels()) {
+        return;
+    }
     auto * ctx = (ggml_backend_axera_context *) backend->context;
     if (!ctx->model) {
         ctx->model = axera::make_model(*axera::kernels());
+        axera_register_model(ctx->model);
+    }
+    if (!ctx->state_model) {
+        ctx->state_model = ctx->model->state_adapter(g);
     }
     ctx->model->prewarm(g);
 }
@@ -655,7 +933,13 @@ static bool ggml_backend_axera_mmproj_host_weights(void) {
 // rows as outputs does not. Ask for one output row so the last reserve plan has the prompt graph's topology.
 static int ggml_backend_axera_sched_reserve_outputs(void) {
     const axera::manifest * m = axera::kernels();
-    return m && m->model == "qwen35_moe_sgl" ? 1 : 0;
+    if (!m || m->model != "qwen35_moe_sgl") {
+        return 0;
+    }
+    if (const char * e = std::getenv("GGML_AXERA_RESERVE_OUTS")) {
+        return std::max(1, std::atoi(e));
+    }
+    return m->has("decode.verify") ? 32 : 1;
 }
 
 static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -671,8 +955,17 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_state_read") == 0) {
         return (void *) ggml_backend_axera_state_read;
     }
+    if (strcmp(name, "ggml_backend_memory_seq_rm") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_rm;
+    }
+    if (strcmp(name, "ggml_backend_memory_seq_cp") == 0) {
+        return (void *) ggml_backend_axera_memory_seq_cp;
+    }
     if (strcmp(name, "ggml_backend_state_flush") == 0) {
         return (void *) ggml_backend_axera_state_flush;
+    }
+    if (strcmp(name, "ggml_backend_state_commit") == 0) {
+        return (void *) ggml_backend_axera_state_commit;
     }
     if (strcmp(name, "ggml_backend_last_state_status") == 0) {
         return (void *) ggml_backend_axera_last_state_status;
@@ -689,14 +982,47 @@ static void * ggml_backend_axera_get_proc_address(ggml_backend_reg_t reg, const 
     if (strcmp(name, "ggml_backend_set_n_seq_max") == 0) {
         return (void *) ggml_backend_axera_set_n_seq_max;
     }
+    if (strcmp(name, "ggml_backend_set_n_ctx_seq") == 0) {
+        return (void *) ggml_backend_axera_set_n_ctx_seq;
+    }
+    if (strcmp(name, "ggml_backend_set_ubatch_seq_ids") == 0) {
+        return (void *) ggml_backend_axera_set_ubatch_seq_ids;
+    }
     if (strcmp(name, "ggml_backend_get_n_seq_max_limit") == 0) {
         return (void *) ggml_backend_axera_get_n_seq_max_limit;
+    }
+    if (strcmp(name, "ggml_backend_supports_ragged_hybrid") == 0) {
+        return (void *) ggml_backend_axera_supports_ragged_hybrid;
+    }
+    if (strcmp(name, "ggml_backend_set_n_ctx") == 0) {
+        return (void *) ggml_backend_axera_set_n_ctx;
+    }
+    if (strcmp(name, "ggml_backend_axera_notify_seq_rm") == 0) {
+        return (void *) ggml_backend_axera_notify_seq_rm;
+    }
+    if (strcmp(name, "ggml_backend_axera_notify_seq_keep") == 0) {
+        return (void *) ggml_backend_axera_notify_seq_keep;
+    }
+    if (strcmp(name, "ggml_backend_get_n_ctx") == 0) {
+        return (void *) axera_n_ctx;
     }
     if (strcmp(name, "ggml_backend_axera_argmax") == 0) {
         return (void *) &g_axera_argmax;
     }
+    if (strcmp(name, "ggml_backend_axera_dflash") == 0) {
+        return (void *) &g_axera_dflash;
+    }
+    if (strcmp(name, "ggml_backend_axera_dspark_draft") == 0) {
+        return const_cast<void *>(axera::dsv41_dspark_draft_c_api());
+    }
+    if (strcmp(name, "ggml_backend_axera_mp_worker_main") == 0) {
+        return (void *) axera::dsv41_mp_worker_main;
+    }
     if (strcmp(name, "ggml_backend_axera_set_warmup") == 0) {
         return (void *) axera_set_warmup;
+    }
+    if (strcmp(name, "ggml_backend_axera_set_dummy") == 0) {
+        return (void *) axera_set_dummy;
     }
     if (strcmp(name, "ggml_backend_axera_kv_buffer_type") == 0) {
         return (void *) ggml_backend_axera_kv_buffer_type;

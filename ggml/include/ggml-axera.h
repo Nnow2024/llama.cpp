@@ -68,7 +68,58 @@ typedef struct ggml_axera_argmax {
     void (*chain_set_n)(int n);
     int  (*chain_available)(void);
     int  (*chain_take)(int32_t * ids, float * logits, int max_n);
+    // direct draft chain: runs n_chain MTP steps on the adapter without a ctx_dft graph
+    int  (*chain_direct_available)(void);
+    int  (*chain_run_direct)(int32_t first_id, int32_t pos0, const float * h_in, int n_chain, int32_t * out_ids);
+    // qwen4exp: largest draft chain the target verify kernel can consume, i.e. ver4_rows - 1; 0 if unknown
+    int  (*chain_max_n)(void);
+    // multi-slot server hint: 1 iff every output row in the upcoming target batch uses a pure NPU-argmax greedy sampler
+    void (*set_batch_all_greedy)(int all_greedy);
 } ggml_axera_argmax;
+
+// Zero-copy Target <-> Draft DFlash speculative decoding bridge, fetched through the registry proc address
+// "ggml_backend_axera_dflash"; NULL when not supported.
+typedef struct ggml_axera_dflash {
+    // 1 when a DFlash draft kernel (role dflash.draft) is active in the loaded manifest.
+    int  (*active)(void);
+    // Register target extracted layer IDs (llama.cpp 1-based layer_inp indices) and block size B.
+    void (*configure)(const int32_t * target_layer_ids, uint32_t n_layers, int32_t block_size);
+    // 1 when Target -> Draft CMM zero-copy tap handoff is active (skips host FP32 copies + batch_inject graph).
+    int  (*zero_copy_taps)(void);
+    // Commit n_rows accepted Target positions from the just-executed batch [row_beg, row_beg + n_rows) into
+    // Draft context via NPU dflash.fc (+ dflash.ctx_prefill if > B). Returns 1 on success, 0 to fall back.
+    int  (*commit_context)(int32_t seq_id, int32_t row_beg, int32_t n_rows, const int32_t * pos);
+    // Synchronize Draft KV cache reset/truncation when a sequence is cleared or rewound.
+    void (*seq_rm)(int32_t seq_id, int32_t pos_from);
+    // Enable/disable greedy NPU draft-ID fast path (skips full draft_logits host copy + CPU sampling).
+    void (*set_greedy_draft)(int enabled);
+    // Take the B-1 greedy draft token IDs published by the immediately preceding dflash.draft NPU run.
+    int  (*take_draft_ids)(int32_t * ids, int32_t max_n);
+    // Configured DFlash Draft KV sliding-window capacity in rows (0 if unlimited).
+    int32_t (*max_ctx_rows)(void);
+    // Runtime flag (zero graph topology change) to skip non-tail prefill tap copies/projections.
+    void (*set_skip_prefill_taps)(int skip);
+} ggml_axera_dflash;
+
+// Native in-process DSpark 3L MTP + AVX2 Markov + P0 N-Gram drafter (DeepSeek-V4.1-Flash),
+// fetched through the registry proc address "ggml_backend_axera_dspark_draft"; NULL when unavailable.
+typedef struct ggml_axera_dspark_draft {
+    int  (*available)(void);
+    int  (*draft)(int32_t seq_id, const int32_t * prompt_tokens, int32_t n_prompt,
+                  int32_t anchor_token, int32_t anchor_pos, int32_t n_max,
+                  int32_t * out_drafts);
+    void (*on_accept)(int32_t seq_id, int32_t n_accepted);
+    void (*on_reset)(int32_t seq_id, int32_t pos_from);
+    void (*draft_batch)(int32_t n_seqs,
+                        const int32_t * seq_ids,
+                        const int32_t * const * prompt_tokens,
+                        const int32_t * n_prompts,
+                        const int32_t * anchor_tokens,
+                        const int32_t * anchor_pos,
+                        const int32_t * n_max_per_seq,
+                        int32_t * const * out_drafts,
+                        int32_t * out_n_drafts);
+} ggml_axera_dspark_draft;
 
 // One RGB HWC frame supplied by the host without a normalized F32 copy.  A vision kernel whose manifest input is
 // U8 `frames` [2, H, W, 3] consumes these directly; other adapters ignore them.

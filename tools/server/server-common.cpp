@@ -1754,20 +1754,30 @@ json oaicompat_chat_params_parse(
     // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
     if (body.contains("reasoning_effort")) {
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+        if (reasoning_effort == "none" || reasoning_effort == "off") {
             inputs.enable_thinking = false;
-            // Template kwargs are merged after the resolved flag, so stale "true" would override "none".
+            // Template kwargs are merged after the resolved flag, so stale "true" would override "none"/"off".
             inputs.chat_template_kwargs["enable_thinking"] = json(false).dump();
             inputs.chat_template_kwargs.erase("reasoning_effort");
         } else if (!reasoning_effort.empty()) {
-            // Qwen3.8 templates use xhigh/medium/low and reject OpenAI's high/minimal names.
-            // Map the standard levels only when the template declares this exact enum.
+            // Explicit non-off reasoning_effort enables thinking even if server default is --reasoning off.
+            inputs.enable_thinking = true;
+            inputs.chat_template_kwargs["enable_thinking"] = json(true).dump();
+            // Normalize model-specific reasoning_effort enums.
             const std::string tmpl_src = common_chat_templates_source(opt.tmpls.get());
             if (tmpl_src.find("Unexpected reasoning effort") != std::string::npos &&
                 tmpl_src.find("'xhigh'") != std::string::npos &&
                 tmpl_src.find("'low'") != std::string::npos) {
                 if (reasoning_effort == "high" || reasoning_effort == "xhigh") {
                     reasoning_effort = "xhigh";
+                } else if (reasoning_effort == "minimal") {
+                    reasoning_effort = "low";
+                }
+            } else if (tmpl_src.find("Invalid reasoning effort:") != std::string::npos &&
+                       tmpl_src.find("\"max\"") != std::string::npos) {
+                // DeepSeek-V4.1 chat_template.jinja accepts low/medium/high/max.
+                if (reasoning_effort == "xhigh") {
+                    reasoning_effort = "max";
                 } else if (reasoning_effort == "minimal") {
                     reasoning_effort = "low";
                 }

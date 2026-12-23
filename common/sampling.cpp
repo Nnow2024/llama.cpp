@@ -141,6 +141,8 @@ struct common_sampler {
     bool greedy_fast = false;
     // pure greedy chain and the combined lm_head wrote an NPU argmax: take its (id, logit), not the full row
     bool npu_argmax = false;
+    // parallel NEON exact top-K + sparse penalty fast path for non-greedy sampling with top_k <= 256
+    bool fast_topk = false;
     // (greedy_fast) the logit-bias sampler's biases, added in the argmax: one per token (the sum of its biases), in
     // token order, the tokens in the vocabulary
     std::vector<llama_logit_bias> fast_bias;
@@ -756,11 +758,12 @@ struct common_sampler * common_sampler_init(
         /* .grmr    = */ grmr,
         /* .rbudget = */ rbudget,
         /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .prev    = */ ring_buffer<llama_token>(std::max(32, std::max(params.n_prev, params.penalty_last_n > 0 ? std::min(params.penalty_last_n, 4096) : 0))),
         /* .cur     = */ {},
         /* .cur_p   = */ {},
         /* .greedy_fast = */ false,
         /* .npu_argmax  = */ false,
+        /* .fast_topk   = */ false,
         /* .fast_bias   = */ fast_bias,
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
@@ -845,6 +848,22 @@ struct common_sampler * common_sampler_init(
         result->npu_argmax = rows > 0;
         if (result->npu_argmax) {
             LOG_INF("%s: fused lm_head greedy sampling (R = %d)\n", __func__, rows);
+        }
+    }
+
+    static const bool fast_topk_env = [] {
+        const char * e = getenv("LLAMA_FAST_TOPK_SAMPLE");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    if (fast_topk_env && !result->greedy_fast && !result->npu_sampling && !params.backend_sampling &&
+        !grmr && !rbudget && params.n_probs == 0 && params.top_k > 0 && params.top_k <= 256 &&
+        params.penalty_last_n >= 0 && params.penalty_last_n <= 4096 &&
+        (size_t) params.min_keep <= (size_t) params.top_k) {
+        const npu_chain_plan plan = npu_plan_chain(chain, params);
+        if (plan.ok) {
+            result->fast_topk = true;
+            LOG_INF("%s: parallel NEON fast top-k sampling on (top_k = %d, penalty_last_n = %d)\n",
+                    __func__, params.top_k, params.penalty_last_n);
         }
     }
 
@@ -949,6 +968,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .greedy_fast = */ gsmpl->greedy_fast,
         /* .npu_argmax  = */ gsmpl->npu_argmax,
+        /* .fast_topk   = */ gsmpl->fast_topk,
         /* .fast_bias   = */ gsmpl->fast_bias,
         /* .rng     = */ gsmpl->rng,
         /* .npu     = */ gsmpl->npu,
@@ -982,6 +1002,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->greedy_fast = src->greedy_fast;
+    dst->fast_topk   = src->fast_topk;
     dst->fast_bias   = src->fast_bias;
     dst->rng        = src->rng;
     // keep dst's backend binding: a clone is CPU-only (it may sample on a draft head), but copying a saved clone
@@ -1044,6 +1065,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     }
 
     return gsmpl->chain;
+}
+
+bool common_sampler_is_npu_argmax_pure(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->npu_argmax && gsmpl->fast_bias.empty();
 }
 
 // the largest value of x[0 .. n) (NaN ignored)
@@ -1163,6 +1188,191 @@ struct argmax_pool {
             return -1;
         }
         return first_of(v, w0 * per, std::min(nv, w0 * per + per), m);
+    }
+};
+
+struct fast_topk_pool {
+    static constexpr int     NW        = 15;
+    static constexpr int     MAX_K     = 256;
+    static constexpr int     MAX_BATCH = 4;
+    std::mutex               mu;
+    std::condition_variable  cv;
+    std::vector<std::thread> th;
+    const float *            xs[MAX_BATCH] = {};
+    int                      batch_n       = 1;
+    const uint8_t *          pen_bits      = nullptr;
+    int                      n             = 0;
+    int                      k             = 0;
+    int64_t                  gen           = 0;
+    std::atomic<int>         left{ 0 };
+    llama_token_data         parts[NW + 1][MAX_K];
+    int                      counts[NW + 1];
+
+    fast_topk_pool() {
+        for (int w = 1; w <= NW; ++w) {
+            th.emplace_back([this, w] {
+                int64_t seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [&] { return gen != seen; });
+                    seen = gen;
+                    lk.unlock();
+                    counts[w] = run_slice(w);
+                    left.fetch_sub(1, std::memory_order_release);
+                }
+            });
+            th.back().detach();
+        }
+    }
+
+    static inline bool better(float lv, int id, float mv, int mid) {
+        return lv > mv || (lv == mv && id < mid);
+    }
+
+    static inline int row_of_worker(int w, int bn, int * sw_out, int * ns_out) {
+        constexpr int total_w = NW + 1;
+        const int base = total_w / bn;
+        const int rem  = total_w % bn;
+        if (w < rem * (base + 1)) {
+            *sw_out = w % (base + 1);
+            *ns_out = base + 1;
+            return w / (base + 1);
+        }
+        const int u = w - rem * (base + 1);
+        *sw_out = u % base;
+        *ns_out = base;
+        return rem + u / base;
+    }
+
+    int run_slice(int w) {
+        int sw = 0, ns = NW + 1;
+        const int row = batch_n == 1 ? (sw = w, ns = NW + 1, 0) : row_of_worker(w, batch_n, &sw, &ns);
+        const float * vx = xs[row];
+        const int per = (n + ns - 1) / ns;
+        const int b   = std::min(n, sw * per);
+        const int e   = std::min(n, b + per);
+        llama_token_data * top = parts[w];
+        const int K = k;
+        int cnt = 0;
+        int min_idx = 0;
+        float min_v = INFINITY;
+
+        auto push_cand = [&](int id, float lv) {
+            if (cnt < K) {
+                top[cnt++] = llama_token_data{ (llama_token) id, lv, 0.0f };
+                if (cnt == K) {
+                    min_idx = 0;
+                    min_v = top[0].logit;
+                    for (int t = 1; t < K; ++t) {
+                        if (better(min_v, top[min_idx].id, top[t].logit, top[t].id)) {
+                            min_v = top[t].logit;
+                            min_idx = t;
+                        }
+                    }
+                }
+            } else if (better(lv, id, min_v, top[min_idx].id)) {
+                top[min_idx] = llama_token_data{ (llama_token) id, lv, 0.0f };
+                min_idx = 0;
+                min_v = top[0].logit;
+                for (int t = 1; t < K; ++t) {
+                    if (better(min_v, top[min_idx].id, top[t].logit, top[t].id)) {
+                        min_v = top[t].logit;
+                        min_idx = t;
+                    }
+                }
+            }
+        };
+
+        int j = b;
+        while (j < e && cnt < K) {
+            if (!pen_bits || !(pen_bits[j >> 3] & (1u << (j & 7)))) {
+                push_cand(j, vx[j]);
+            }
+            ++j;
+        }
+#if defined(__ARM_NEON)
+        float32x4_t thr = vdupq_n_f32(min_v);
+        for (; j + 16 <= e; j += 16) {
+            const float32x4_t v0 = vld1q_f32(vx + j);
+            const float32x4_t v1 = vld1q_f32(vx + j + 4);
+            const float32x4_t v2 = vld1q_f32(vx + j + 8);
+            const float32x4_t v3 = vld1q_f32(vx + j + 12);
+            const float32x4_t mx = vmaxnmq_f32(vmaxnmq_f32(v0, v1), vmaxnmq_f32(v2, v3));
+            if (vmaxvq_u32(vcgeq_f32(mx, thr)) != 0) {
+                for (int lane = 0; lane < 16; ++lane) {
+                    const int id = j + lane;
+                    if (pen_bits && (pen_bits[id >> 3] & (1u << (id & 7)))) {
+                        continue;
+                    }
+                    const float lv = vx[id];
+                    if (better(lv, id, min_v, top[min_idx].id)) {
+                        push_cand(id, lv);
+                        thr = vdupq_n_f32(min_v);
+                    }
+                }
+            }
+        }
+        for (; j + 4 <= e; j += 4) {
+            const float32x4_t v4 = vld1q_f32(vx + j);
+            const uint32x4_t  m4 = vcgeq_f32(v4, thr);
+            if (vmaxvq_u32(m4) != 0) {
+                for (int lane = 0; lane < 4; ++lane) {
+                    const int id = j + lane;
+                    if (pen_bits && (pen_bits[id >> 3] & (1u << (id & 7)))) {
+                        continue;
+                    }
+                    const float lv = vx[id];
+                    if (better(lv, id, min_v, top[min_idx].id)) {
+                        push_cand(id, lv);
+                        thr = vdupq_n_f32(min_v);
+                    }
+                }
+            }
+        }
+#endif
+        for (; j < e; ++j) {
+            if (pen_bits && (pen_bits[j >> 3] & (1u << (j & 7)))) {
+                continue;
+            }
+            const float lv = vx[j];
+            if (better(lv, j, min_v, top[min_idx].id)) {
+                push_cand(j, lv);
+            }
+        }
+        return cnt;
+    }
+
+    void topk(const float * v, int nv, int K, const uint8_t * pbits, std::vector<llama_token_data> & out) {
+        topk_batch(1, &v, nv, K, pbits, &out);
+    }
+
+    void topk_batch(int bn, const float * const * vs, int nv, int K, const uint8_t * pbits,
+                    std::vector<llama_token_data> * outs) {
+        GGML_ASSERT(bn >= 1 && bn <= MAX_BATCH);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            batch_n = bn;
+            for (int r = 0; r < bn; ++r) {
+                xs[r] = vs[r];
+            }
+            pen_bits = pbits;
+            n        = nv;
+            k        = K;
+            left.store(NW, std::memory_order_relaxed);
+            ++gen;
+        }
+        cv.notify_all();
+        counts[0] = run_slice(0);
+        while (left.load(std::memory_order_acquire) > 0) {
+        }
+        for (int r = 0; r < bn; ++r) {
+            outs[r].clear();
+        }
+        for (int w = 0; w <= NW; ++w) {
+            int sw = 0, ns = 0;
+            const int r = bn == 1 ? 0 : row_of_worker(w, bn, &sw, &ns);
+            outs[r].insert(outs[r].end(), parts[w], parts[w] + counts[w]);
+        }
     }
 };
 
@@ -1311,6 +1521,81 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         return best;
     }
 
+    if (!have_full && gsmpl->fast_topk && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+        const float * logits  = llama_get_logits_ith(ctx, idx);
+        const int     n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        GGML_ASSERT(logits != nullptr);
+        const int K = std::min(gsmpl->params.top_k, n_vocab);
+        const bool pen_on = gsmpl->params.penalty_last_n > 0 &&
+                            (gsmpl->params.penalty_repeat != 1.0f ||
+                             gsmpl->params.penalty_freq != 0.0f ||
+                             gsmpl->params.penalty_present != 0.0f);
+
+        static fast_topk_pool & tpool = *new fast_topk_pool;
+        thread_local std::vector<uint8_t> pen_bits;
+        thread_local std::vector<llama_token_data> merged;
+        thread_local std::vector<std::pair<llama_token, int>> pen_list;
+
+        pen_list.clear();
+        if (pen_on && gsmpl->prev.size() > 0) {
+            const size_t bits_n = ((size_t) n_vocab + 7) >> 3;
+            if (pen_bits.size() < bits_n) {
+                pen_bits.assign(bits_n, 0);
+            }
+            const size_t n_win = std::min<size_t>(gsmpl->prev.size(), (size_t) gsmpl->params.penalty_last_n);
+            for (size_t i = 0; i < n_win; ++i) {
+                const llama_token tok = gsmpl->prev.rat(i);
+                if (tok < 0 || tok >= n_vocab) {
+                    continue;
+                }
+                const uint8_t mask = (uint8_t) (1u << (tok & 7));
+                if (pen_bits[(size_t) tok >> 3] & mask) {
+                    for (auto & kv : pen_list) {
+                        if (kv.first == tok) {
+                            ++kv.second;
+                            break;
+                        }
+                    }
+                } else {
+                    pen_bits[(size_t) tok >> 3] |= mask;
+                    pen_list.emplace_back(tok, 1);
+                }
+            }
+        }
+
+        tpool.topk(logits, n_vocab, K, pen_list.empty() ? nullptr : pen_bits.data(), merged);
+
+        if (!pen_list.empty()) {
+            const float rep  = gsmpl->params.penalty_repeat;
+            const float freq = gsmpl->params.penalty_freq;
+            const float pres = gsmpl->params.penalty_present;
+            for (const auto & kv : pen_list) {
+                const llama_token tok = kv.first;
+                pen_bits[(size_t) tok >> 3] &= (uint8_t) ~(1u << (tok & 7));
+                float lv = logits[tok];
+                if (lv <= 0.0f) {
+                    lv *= rep;
+                } else {
+                    lv /= rep;
+                }
+                lv -= (float) kv.second * freq + pres;
+                merged.push_back(llama_token_data{ tok, lv, 0.0f });
+            }
+        }
+
+        const int take = std::min<int>(K, (int) merged.size());
+        std::partial_sort(merged.begin(), merged.begin() + take, merged.end(),
+                          [](const llama_token_data & a, const llama_token_data & b) {
+                              return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+                          });
+        gsmpl->cur.assign(merged.begin(), merged.begin() + take);
+        cur_p = llama_token_data_array{ gsmpl->cur.data(), (size_t) take, -1, true };
+        npu_apply_chain_on(gsmpl, gsmpl->chain, &cur_p, 0.0f, -1);
+        GGML_ASSERT(cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+        return cur_p.data[cur_p.selected].id;
+    }
+
     if (!have_full) {
         gsmpl->set_logits(ctx, idx);
     }
@@ -1405,6 +1690,160 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     result.reserve(idxs.size());
 
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    // LLAMA_FAST_TOPK_BATCH=0: restore serial per-row top-k sampling for A/B comparison
+    static const bool fast_topk_batch = [] {
+        const char * e = getenv("LLAMA_FAST_TOPK_BATCH");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    if (fast_topk_batch && gsmpl->fast_topk && !gsmpl->npu_sampling && !gsmpl->greedy_fast &&
+        !gsmpl->grmr && !gsmpl->rbudget && idxs.size() >= 2) {
+        llama_synchronize(ctx);
+        bool can_batch = true;
+        for (size_t r = 0; r < idxs.size(); ++r) {
+            if (llama_get_sampled_token_ith(ctx, idxs[r]) != LLAMA_TOKEN_NULL ||
+                llama_get_sampled_logits_ith(ctx, idxs[r]) != nullptr ||
+                llama_get_sampled_probs_ith(ctx, idxs[r]) != nullptr) {
+                can_batch = false;
+                break;
+            }
+        }
+        if (can_batch) {
+            const int n_vocab = llama_vocab_n_tokens(vocab);
+            const int K       = std::min(gsmpl->params.top_k, n_vocab);
+            const bool pen_on = gsmpl->params.penalty_last_n > 0 &&
+                                (gsmpl->params.penalty_repeat != 1.0f ||
+                                 gsmpl->params.penalty_freq != 0.0f ||
+                                 gsmpl->params.penalty_present != 0.0f);
+            static fast_topk_pool & tpool = *new fast_topk_pool;
+            thread_local std::vector<uint8_t> pen_bits;
+            thread_local std::vector<int32_t> pen_cnt;
+            thread_local std::vector<llama_token> union_toks;
+            thread_local std::vector<llama_token_data> batch_outs[fast_topk_pool::MAX_BATCH];
+
+            if (pen_on) {
+                const size_t bits_n = ((size_t) n_vocab + 7) >> 3;
+                if (pen_bits.size() < bits_n) {
+                    pen_bits.assign(bits_n, 0);
+                }
+                if (pen_cnt.size() < (size_t) n_vocab) {
+                    pen_cnt.assign((size_t) n_vocab, 0);
+                }
+            }
+
+            const size_t total_rows = idxs.size();
+            bool stopped = false;
+            for (size_t r0 = 0; r0 < total_rows && !stopped; r0 += fast_topk_pool::MAX_BATCH) {
+                const int M = (int) std::min<size_t>((size_t) fast_topk_pool::MAX_BATCH, total_rows - r0);
+                const float * row_ptrs[fast_topk_pool::MAX_BATCH];
+                for (int j = 0; j < M; ++j) {
+                    row_ptrs[j] = llama_get_logits_ith(ctx, idxs[r0 + (size_t) j]);
+                    GGML_ASSERT(row_ptrs[j] != nullptr);
+                }
+
+                union_toks.clear();
+                {
+                    const auto tm = gsmpl->tm();
+                    if (pen_on) {
+                        const size_t n_win = std::min<size_t>(gsmpl->prev.size(), (size_t) gsmpl->params.penalty_last_n);
+                        for (size_t k = 0; k < n_win; ++k) {
+                            const llama_token tok = gsmpl->prev.rat(k);
+                            if (tok < 0 || tok >= n_vocab) {
+                                continue;
+                            }
+                            const uint8_t mask = (uint8_t) (1u << (tok & 7));
+                            if (!(pen_bits[(size_t) tok >> 3] & mask)) {
+                                pen_bits[(size_t) tok >> 3] |= mask;
+                                union_toks.push_back(tok);
+                            }
+                        }
+                        for (int j = 0; j < M - 1; ++j) {
+                            if (r0 + (size_t) j >= draft.size()) {
+                                break;
+                            }
+                            const llama_token tok = draft[r0 + (size_t) j];
+                            if (tok < 0 || tok >= n_vocab) {
+                                continue;
+                            }
+                            const uint8_t mask = (uint8_t) (1u << (tok & 7));
+                            if (!(pen_bits[(size_t) tok >> 3] & mask)) {
+                                pen_bits[(size_t) tok >> 3] |= mask;
+                                union_toks.push_back(tok);
+                            }
+                        }
+                    }
+
+                    tpool.topk_batch(M, row_ptrs, n_vocab, K,
+                                     union_toks.empty() ? nullptr : pen_bits.data(), batch_outs);
+
+                    for (const llama_token tok : union_toks) {
+                        pen_bits[(size_t) tok >> 3] &= (uint8_t) ~(1u << (tok & 7));
+                    }
+                }
+
+                const float rep  = gsmpl->params.penalty_repeat;
+                const float freq = gsmpl->params.penalty_freq;
+                const float pres = gsmpl->params.penalty_present;
+
+                for (int j = 0; j < M; ++j) {
+                    const size_t r = r0 + (size_t) j;
+                    llama_token id = LLAMA_TOKEN_NULL;
+                    {
+                        const auto tm = gsmpl->tm();
+                        const float * logits = row_ptrs[j];
+                        auto & merged = batch_outs[j];
+                        if (!union_toks.empty()) {
+                            const size_t n_win = std::min<size_t>(gsmpl->prev.size(), (size_t) gsmpl->params.penalty_last_n);
+                            for (size_t k = 0; k < n_win; ++k) {
+                                const llama_token tok = gsmpl->prev.rat(k);
+                                if (tok >= 0 && tok < n_vocab) {
+                                    ++pen_cnt[(size_t) tok];
+                                }
+                            }
+                            for (const llama_token tok : union_toks) {
+                                const int c = pen_cnt[(size_t) tok];
+                                float lv = logits[tok];
+                                if (c > 0) {
+                                    if (lv <= 0.0f) {
+                                        lv *= rep;
+                                    } else {
+                                        lv /= rep;
+                                    }
+                                    lv -= (float) c * freq + pres;
+                                }
+                                merged.push_back(llama_token_data{ tok, lv, 0.0f });
+                            }
+                            for (size_t k = 0; k < n_win; ++k) {
+                                const llama_token tok = gsmpl->prev.rat(k);
+                                if (tok >= 0 && tok < n_vocab) {
+                                    pen_cnt[(size_t) tok] = 0;
+                                }
+                            }
+                        }
+                        const int take = std::min<int>(K, (int) merged.size());
+                        std::partial_sort(merged.begin(), merged.begin() + take, merged.end(),
+                                          [](const llama_token_data & a, const llama_token_data & b) {
+                                              return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+                                          });
+                        gsmpl->cur.assign(merged.begin(), merged.begin() + take);
+                        gsmpl->cur_p = llama_token_data_array{ gsmpl->cur.data(), (size_t) take, -1, true };
+                        npu_apply_chain_on(gsmpl, gsmpl->chain, &gsmpl->cur_p, 0.0f, -1);
+                        GGML_ASSERT(gsmpl->cur_p.selected >= 0 && (size_t) gsmpl->cur_p.selected < gsmpl->cur_p.size);
+                        id = gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
+                    }
+
+                    common_sampler_accept(gsmpl, id, true);
+                    result.push_back(id);
+
+                    if (r < draft.size() && (draft[r] != id || (llama_vocab_is_eog(vocab, id) && r + 1 < draft.size()))) {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            return result;
+        }
+    }
 
     size_t i = 0;
     for (; i < draft.size(); i++) {
