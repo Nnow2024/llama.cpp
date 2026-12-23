@@ -1,6 +1,10 @@
 #include "mtmd-audio.h"
 
 #define _USE_MATH_DEFINES // for M_PI
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <future>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -173,14 +177,53 @@ static void dft_impl(const mtmd_audio_cache & cache, const float * in, int N, fl
     }
 }
 
+// Four radix-2 splits of Qwen3A's 400-point FFT leave 16 real DFTs.
+// Transpose the coefficients so independent frequencies can use SIMD while
+// each accumulator visits the same samples in the same order as dft_impl.
+struct qwen3a_dft25 {
+    float cosine[25][25];
+    float sine[25][25];
+
+    explicit qwen3a_dft25(const mtmd_audio_cache & cache) {
+        for (int n = 0; n < 25; ++n) {
+            for (int k = 0; k < 25; ++k) {
+                const int idx = (k * n * 16) % 400;
+                cosine[n][k] = cache.cos_vals[idx];
+                sine[n][k]   = cache.sin_vals[idx];
+            }
+        }
+    }
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__) && (defined(__x86_64__) || defined(__i386__))
+    // GCC x86 groups the reference real/imaginary products before adding
+    // (two roundings). AArch64 GCC instead contracts the reference DFT.
+    __attribute__((optimize("fp-contract=off")))
+#endif
+    void transform(const float * in, float * out) const {
+        float re[25] = {};
+        float im[25] = {};
+        for (int n = 0; n < 25; ++n) {
+            for (int k = 0; k < 25; ++k) {
+                re[k] +=  in[n] * cosine[n][k];
+                im[k] += -in[n] * sine[n][k];
+            }
+        }
+        for (int k = 0; k < 25; ++k) {
+            out[2 * k]     = re[k];
+            out[2 * k + 1] = im[k];
+        }
+    }
+};
+
 // Cooley-Tukey FFT/IFFT unified implementation
 // Template parameters:
 //   Inverse: false = FFT with exp(-2πi·k/N), no scaling
 //            true  = IFFT with exp(+2πi·k/N), scales by 0.5 at each level
 //   RealInput: true = input is real-valued (stride 1)
 //              false = input is complex-valued (interleaved real/imag, stride 2)
-template <bool Inverse, bool RealInput>
-static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * out) {
+template <bool Inverse, bool RealInput, bool Qwen3A = false>
+static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * out,
+                     const qwen3a_dft25 * leaf = nullptr) {
     GGML_ASSERT(N > 0);
     const int n_sin_cos_vals = cache.sin_vals.size();
 
@@ -197,7 +240,12 @@ static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * 
     const int half_N = N / 2;
     if (N - half_N * 2 == 1) {
         // Odd N: fall back to DFT
-        dft_impl<Inverse, RealInput>(cache, in, N, out);
+        if constexpr (Qwen3A) {
+            GGML_ASSERT(N == 25);
+            leaf->transform(in, out);
+        } else {
+            dft_impl<Inverse, RealInput>(cache, in, N, out);
+        }
         return;
     }
 
@@ -209,14 +257,14 @@ static void fft_impl(const mtmd_audio_cache & cache, float * in, int N, float * 
             even[i] = in[2 * i];
         }
         float * even_fft = out + 2 * N;
-        fft_impl<Inverse, true>(cache, even, half_N, even_fft);
+        fft_impl<Inverse, true, Qwen3A>(cache, even, half_N, even_fft, leaf);
 
         float * odd = even;
         for (int i = 0; i < half_N; ++i) {
             odd[i] = in[2 * i + 1];
         }
         float * odd_fft = even_fft + N;
-        fft_impl<Inverse, true>(cache, odd, half_N, odd_fft);
+        fft_impl<Inverse, true, Qwen3A>(cache, odd, half_N, odd_fft, leaf);
     } else {
         // Complex input: stride is 2, copy complex pairs
         float * even = in + N * 2;
@@ -667,14 +715,77 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
 // Matches the Python WhisperFeatureExtractor called with truncation=False:
 //   - reflection padding of n_fft/2 samples at each end (center=True)
 //   - Whisper-style log10 + (max-8)/4 normalization applied to full audio
-//   - output split into ≤30s (3000 mel frames) windows, each padded to a
-//     multiple of 200 frames (n_window * 2) for the cgraph batch view
+//   - up to 800 frames per window, padded to the longest convolution chunk
+//     in the recording (at most 100 frames)
 //
 
 void mtmd_audio_preprocessor_qwen3a::initialize() {
     cache.fill_sin_cos_table(hparams.audio_n_fft);
     cache.fill_hann_window(hparams.audio_window_len, true);
     cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
+}
+
+static bool qwen3a_audio_flag(const char * name) {
+    const char * value = std::getenv(name);
+    return value && std::strcmp(value, "1") == 0;
+}
+
+static void qwen3a_log_mel(const float * padded, int frames, const mtmd_audio_cache & cache,
+                           float floor_value, mtmd_audio_mel & mel) {
+    const qwen3a_dft25 leaf(cache);
+    // Keep the reference's four-float reduction groups and double accumulator.
+    // Only skip whole zero groups. Bin 200 is the separate scalar remainder.
+    struct span { int begin, end; };
+    std::array<span, 128> bands;
+    for (int j = 0; j < 128; ++j) {
+        const float * weights = cache.filters.data.data() + j * 201;
+        int lo = 0, hi = 200;
+        while (lo < hi && weights[lo] == 0) { ++lo; }
+        while (hi > lo && weights[hi - 1] == 0) { --hi; }
+        bands[j] = { (lo / 4) * 4, ((hi + 3) / 4) * 4 };
+    }
+
+    mel.n_mel = 128;
+    mel.n_len = frames;
+    mel.n_len_org = frames;
+    mel.data.resize(size_t(frames) * 128);
+
+    // At least one full hop is required by the dispatch guard. Keep short
+    // clips on the calling thread and cap parallelism at the original four.
+    const int threads = std::min(4, (frames + 31) / 32);
+    auto worker = [&](int id) {
+        // Contiguous, disjoint frame ranges avoid interleaved writes to each row.
+        float in[400 * 2];
+        float spec[400 * 8];
+        for (int i = id * frames / threads; i < (id + 1) * frames / threads; ++i) {
+            for (int k = 0; k < 400; ++k) {
+                in[k] = cache.hann_window[k] * padded[i * 160 + k];
+            }
+            fft_impl<false, true, true>(cache, in, 400, spec, &leaf);
+            for (int k = 0; k < 201; ++k) {
+                spec[k] = spec[2 * k] * spec[2 * k] + spec[2 * k + 1] * spec[2 * k + 1];
+            }
+            for (int j = 0; j < 128; ++j) {
+                const float * w = cache.filters.data.data() + j * 201;
+                double sum = 0.0;
+                for (int k = bands[j].begin; k < bands[j].end; k += 4) {
+                    sum += spec[k] * w[k] + spec[k + 1] * w[k + 1] +
+                           spec[k + 2] * w[k + 2] + spec[k + 3] * w[k + 3];
+                }
+                sum += spec[200] * w[200];
+                mel.data[j * mel.n_len + i] = log10(std::max(sum, (double) floor_value));
+            }
+        }
+    };
+    // Futures also wait during unwinding if a later launch fails.
+    std::array<std::future<void>, 3> jobs;
+    for (int i = 1; i < threads; ++i) {
+        jobs[i - 1] = std::async(worker, i);
+    }
+    worker(0);
+    for (int i = 1; i < threads; ++i) {
+        jobs[i - 1].get();
+    }
 }
 
 bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 samples,
@@ -687,6 +798,18 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
     GGML_ASSERT(!cache.sin_vals.empty());
     GGML_ASSERT(!cache.cos_vals.empty());
     GGML_ASSERT(!cache.filters.data.empty());
+
+    using clock = std::chrono::steady_clock;
+    const bool timing = qwen3a_audio_flag("MTMD_OMNI_AUDIO_TIMING");
+    const auto start = timing ? clock::now() : clock::time_point{};
+    // Zero filter taps may only be skipped for finite power spectra. Restrict
+    // this specialization to normalized PCM and the deployed Qwen3A geometry.
+    const bool fast = qwen3a_audio_flag("MTMD_OMNI_AUDIO_FAST") &&
+                      hparams.audio_n_fft == 400 && hparams.audio_window_len == 400 &&
+                      hparams.audio_hop_len == 160 && hparams.audio_sample_rate == 16000 &&
+                      hparams.n_mel_bins == 128 && n_samples >= 160 && n_samples <= INT32_MAX - 400 &&
+                      n_samples / 160 <= SIZE_MAX / sizeof(float) / 128 &&
+                      std::all_of(samples, samples + n_samples, [](float x) { return x >= -1 && x <= 1; });
 
     // Reflection-pad n_fft/2 samples at each end, matching WhisperFeatureExtractor center=True
     const int pad = hparams.audio_n_fft / 2; // = 200
@@ -714,16 +837,26 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
     params.use_natural_log  = false; // log10
 
     mtmd_audio_mel mel_full;
-    bool ok = log_mel_spectrogram(padded.data(), (int)padded.size(), 4, params, cache, mel_full);
-    if (!ok) {
+    const auto prepared = timing ? clock::now() : clock::time_point{};
+    // Whisper drops the last centered frame before computing the maximum.
+    // The fast path never computes it or copies the reflected buffer again.
+    if (fast) {
+        qwen3a_log_mel(padded.data(), int(n_samples / 160), cache, params.mel_floor, mel_full);
+    } else if (!log_mel_spectrogram(padded.data(), (int)padded.size(), 4, params, cache, mel_full)) {
+        return false;
+    }
+    const auto transformed = timing ? clock::now() : clock::time_point{};
+    const int64_t n_eff = mel_full.n_len - (fast ? 0 : 1);
+    if (n_eff < 1) {
         return false;
     }
 
     // Whisper-style normalization: clamp to (max - 8), scale to [-1, 1]
     {
         double mmax = -1e20;
-        for (float v : mel_full.data) {
-            if (v > mmax) mmax = v;
+        for (int64_t bin = 0; bin < mel_full.n_mel; ++bin) {
+            const float * row = mel_full.data.data() + bin * mel_full.n_len;
+            mmax = std::max(mmax, (double) *std::max_element(row, row + n_eff));
         }
         mmax -= 8.0;
         for (float & v : mel_full.data) {
@@ -731,13 +864,10 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
         }
     }
 
-    // The effective frame count: center-padded STFT gives ~n_samples/hop_length frames.
-    // We take min(mel_full.n_len, n_samples/hop + 1) to avoid including excess frames.
-    const int64_t n_eff = std::min(mel_full.n_len,
-                               (int64_t)(n_samples / hparams.audio_hop_len) + 1);
+    const auto normalized = timing ? clock::now() : clock::time_point{};
 
     // Split into inference windows matching n_window_infer=800 from model config.
-    // Each window is padded to the next multiple of chunk_size for the cgraph.
+    // The reference pads to the longest chunk in the recording, not the window.
     // The mtmd caller loops over output entries, so long audio is handled automatically.
     const int chunk_size  = 100; // conv sub-chunk size (n_window * 2, n_window=50)
     const int window_size = 800; // mel frames per forward pass (n_window_infer=800)
@@ -745,7 +875,7 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
     for (int64_t off = 0; off < n_eff; off += window_size) {
         const int64_t win_eff  = std::min((int64_t)window_size, n_eff - off);
         const int64_t n_chunks  = (win_eff + chunk_size - 1) / chunk_size;
-        const int64_t n_padded  = n_chunks * chunk_size;
+        const int64_t n_padded  = n_chunks * std::min<int64_t>(n_eff, chunk_size);
 
         mtmd_audio_mel out;
         out.n_mel     = mel_full.n_mel;
@@ -761,6 +891,13 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
             }
         }
         output.push_back(std::move(out));
+    }
+    if (timing) {
+        const auto done = clock::now();
+        auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        LOG_INF("qwen3a_audio fast=%d frames=%lld prepare_ms=%.3f logmel_ms=%.3f norm_ms=%.3f split_ms=%.3f total_ms=%.3f\n",
+                int(fast), (long long) n_eff, ms(prepared - start), ms(transformed - prepared),
+                ms(normalized - transformed), ms(done - normalized), ms(done - start));
     }
     return true;
 }

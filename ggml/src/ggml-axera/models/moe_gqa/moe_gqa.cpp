@@ -1,7 +1,7 @@
 // Axera NPU backend: the 48-layer GQA MoE models on NVFP4 group kernels (H 2048, 32 q / 4 kv heads of 128,
 // 128 experts top-8): Hy-MT2-30B-A3B (manifest hy_mt2) and Qwen3-VL-30B-A3B's language tower (q3vl30).
 //
-// The manifest has two merged kernels:
+// The manifest has two required merged kernels and optional Omni generation profiles:
 //   decode   all 48 layers statically expanded as weight groups g0_.. for one token, then the final RMSNorm
 //            and NVFP4 output head.  Hy-MT2: a dense layer 0 and groups of 12, 12, 12, 11 MoE layers;
 //            Qwen3-VL: eight groups of six.
@@ -24,6 +24,8 @@
 // seqstate owns page restart points and replay; there is no recurrent state.
 
 #include "../model.h"
+#include "omni-prefill.h"
+#include "omni-input.h"
 #include "../../core/seqstate.h"
 #include "../../core/quant.h"
 #include "../../ops/ops.h"
@@ -31,6 +33,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +41,16 @@
 #include <map>
 #include <string>
 #include <vector>
+
+#include "ggml-axera.h"
+
+static thread_local ggml_axera_omni_cb omni_callback = nullptr;
+static thread_local void * omni_user = nullptr;
+
+void ggml_backend_axera_set_omni_cb(ggml_axera_omni_cb callback, void * user) {
+    omni_callback = callback;
+    omni_user = user;
+}
 
 namespace axera {
 namespace {
@@ -155,6 +168,14 @@ class moe_gqa final : public model, public seq_model {
     int                     wp = WP_MAX;
     int                     wp_small = 0;
 
+    struct prefill_profile {
+        int width;
+        int heads;
+        std::vector<call> calls;
+    };
+    std::vector<prefill_profile> profiles;
+    bool last_only = false;
+
     std::vector<call>      pre, pre_small, dec, bdec;
     std::vector<axera_cmm> route_cmm;  // the kernels' top-k expert ids: 0 big, 1 small
 
@@ -167,6 +188,7 @@ class moe_gqa final : public model, public seq_model {
     std::vector<int64_t> slot_cell;
 
     std::vector<uint16_t>     xbuf;
+    std::vector<ggml_bf16_t>  input_rows;
     std::vector<int32_t>      pbuf;
     const ggml_bf16_t *       batch_rows = nullptr;
     bool                      inited = false;
@@ -199,7 +221,8 @@ class moe_gqa final : public model, public seq_model {
     void run_batch_decode(int n, const int * slots, const int64_t * slot_cells, const uint16_t * x, const int32_t * p4);
     ggml_status compute_multi_slot(ggml_cgraph * g, ggml_tensor * logits, const std::vector<ggml_bf16_t> & xb, int T,
                                    const ggml_tensor * k_idxs, const ggml_tensor * kqm);
-    void publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T);
+    const int32_t * output_rows(ggml_cgraph * g, int n_out, int T);
+    void publish_logits(ggml_cgraph * g, ggml_tensor * logits, const int32_t * rows);
     kv_state_format state_format() const;
     cmm_kv_pools    state_pools() const;
 
@@ -246,12 +269,52 @@ static const io_desc * find_io(const std::vector<io_desc> & v, const std::string
     return it == v.end() ? nullptr : &*it;
 }
 
+// Each compact graph runs serially in the large graph's buffers. Only the workspace
+// and the number of output positions may shrink. Weight banks and KV remain identical.
+static int checked_prefill_width(const kernel_desc & full, const kernel_desc & compact, int heads) {
+    const auto * x = find_io(compact.in, "x");
+    GGML_ASSERT(x && x->shape.size() == 2);
+    if (compact.role == "prefill_medium" || compact.role == "prefill_last") {
+        GGML_ASSERT(heads == 1 && x->shape[0] == (compact.role == "prefill_medium" ? 1536 : WP_MAX));
+    } else {
+        GGML_ASSERT(x->shape[0] == 1024 || x->shape[0] == PG);
+    }
+    const int width = (int) x->shape[0];
+    auto check = [&](const std::vector<io_desc> & base, const std::vector<io_desc> & small) {
+        GGML_ASSERT(base.size() == small.size());
+        for (const auto & d : base) {
+            const auto * other = find_io(small, d.name);
+            auto shape = d.shape;
+            auto bytes = d.bytes;
+            if (d.name == "x" || d.name == "position_ids" || d.name == "cos" || d.name == "sin" ||
+                d.name == "deepstack" || d.name == "output") {
+                const size_t axis = d.name == "deepstack" ? 1 : 0;
+                GGML_ASSERT(shape.size() > axis && shape[axis] == WP_MAX && bytes % WP_MAX == 0);
+                shape[axis] = width;
+                bytes = bytes / WP_MAX * width;
+            } else if (d.name == "head_rows" || d.name == "head_x" || d.name == "head_ids" || d.name == "head_logits") {
+                GGML_ASSERT(!shape.empty() && shape[0] == 256 && bytes % 256 == 0);
+                shape[0] = heads;
+                bytes = bytes / 256 * heads;
+            }
+            if (!other || other->dtype != d.dtype || other->shape != shape || other->bytes != bytes) {
+                GGML_ABORT("incompatible compact prefill tensor %s\n", d.name.c_str());
+            }
+        }
+    };
+    check(full.in, compact.in);
+    check(full.out, compact.out);
+    return width;
+}
+
 void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tensor * rope_node,
                    const ggml_tensor * inp_pos) {
     const kernel & pk = man.get("prefill");
     const kernel & dk = man.get("decode");
-    const kernel * pks = man.has("prefill_small") ? &man.get("prefill_small") : nullptr;
-    multi_slot = man.has("decode.batch") && axera_n_seq_max() > 1;
+    // Omni's single-head profiles share the full workspace. Other families use a separate small workspace.
+    const bool is_omni = man.model == "qwen3_omni_moe";
+    const kernel * pks = !is_omni && man.has("prefill_small") ? &man.get("prefill_small") : nullptr;
+    multi_slot = !is_omni && man.has("decode.batch") && axera_n_seq_max() > 1;
     const kernel * bk = nullptr;
     if (multi_slot) {
         bk = &man.get("decode.batch");
@@ -502,6 +565,21 @@ void moe_gqa::init(const std::map<std::string, ggml_tensor *> & t, const ggml_te
     bind_calls(pre, pk, true, io, route_big);
     if (pks) {
         bind_calls(pre_small, *pks, true, io_small, route_small);
+    }
+    profiles.clear();
+    if (is_omni) {
+        for (const char * role : { "prefill_tiny", "prefill_small", "prefill_medium", "prefill_last" }) {
+            if (!man.has(role)) continue;
+            GGML_ASSERT(!rope_table && kv_pools);
+            const kernel & k = man.get(role);
+            const auto * hr = find_io(k.desc->in, "head_rows");
+            GGML_ASSERT(hr && hr->shape.size() == 1 && (hr->shape[0] == 1 || hr->shape[0] == head_rows_n));
+            const int heads = (int) hr->shape[0];
+            const int width = checked_prefill_width(*pk.desc, *k.desc, heads);
+            GGML_ASSERT(profiles.empty() || profiles.back().width < width);
+            profiles.push_back({width, heads, {}});
+            bind_calls(profiles.back().calls, k, true, io, route_big);
+        }
     }
     bind_calls(dec, dk, false, io, route_big);
     if (bk) {
@@ -847,10 +925,26 @@ static void mrope_cache(float * cs, float * sn, const int32_t * p, float rope_ba
 void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const int32_t * p4, int64_t batch_cell0,
                                bool need_head, int pbase, const std::vector<int> * head_sel, bool small) {
     bmap & bufs = small ? io_small : io;
-    const int wr = small ? wp_small : wp;
-    std::vector<call> & calls = small ? pre_small : pre;
+    auto profile = omni::select_prefill(profiles, rows, last_only, head_rows_n);
+    const int wr = profile != profiles.end() ? profile->width : (small ? wp_small : wp);
+    const int heads = profile != profiles.end() ? profile->heads : head_rows_n;
+    auto & calls = profile != profiles.end() ? profile->calls : (small ? pre_small : pre);
+    if (std::getenv("GGML_AXERA_PREFILL_TRACE")) {
+        fprintf(stderr, "axera prefill: cell=%lld rows=%d width=%d calls=%zu heads=%d\n",
+                (long long) cell, rows, wr, calls.size(), heads);
+    }
     GGML_ASSERT(cell % PG == 0 && rows > 0 && rows <= wr && !calls.empty());
     active_io = &bufs;
+    // Measure host wall time around each synchronous submission, including the
+    // SDK. Emit once per request so log writes never separate two layer groups.
+    using clock = std::chrono::steady_clock;
+    static const bool timing = [] {
+        const char * e = std::getenv("GGML_AXERA_PREFILL_TIMING");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    const auto begin = timing ? clock::now() : clock::time_point{};
+    std::vector<double> group_ms(timing ? calls.size() : 0);
+    auto elapsed = [](clock::time_point t) { return std::chrono::duration<double, std::milli>(clock::now() - t).count(); };
     axera_cmm & xi = bufs.at("x");
     auto dsi = bufs.find("deepstack");
     // The padding rows past `rows` are never seen by a valid query (attention is causal) or read by the head.
@@ -858,6 +952,10 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     // to the same eight experts).
     uint16_t * xb = (uint16_t *) xi->vir;
     uint16_t * db = dsi != bufs.end() ? (uint16_t *) dsi->second->vir : nullptr;
+    // A short graph uses a packed prefix of each buffer. Flush all padded rows it reads,
+    // leaving the tail untouched until the next wide call completely rewrites it.
+    const size_t x_bytes  = (size_t) wr * H * sizeof(*xb);
+    const size_t ds_bytes = x_bytes * PLANES;
     axera_host_pool().run(wr, [&](int64_t r) {
         const int64_t s = r < rows ? r : r % rows;
         memcpy(xb + (size_t) r * H, x + (size_t) s * IN, (size_t) H * sizeof(uint16_t));
@@ -882,8 +980,9 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
         axera_host_pool().run(wr, [&](int64_t r) {
             mrope_cache(cs + (size_t) r * (HD / 2), sn + (size_t) r * (HD / 2), pp.data() + (size_t) r * 4, fam->rope_base);
         });
-        bufs.at("cos")->flush();
-        bufs.at("sin")->flush();
+        const size_t rope_bytes = (size_t) wr * (HD / 2) * sizeof(*cs);
+        bufs.at("cos")->flush(cs, rope_bytes);
+        bufs.at("sin")->flush(sn, rope_bytes);
     }
     // the attention takes indptr as the history page range; the page being written is cache_location
     const int page = (int) (cell / PG);
@@ -909,36 +1008,38 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
         *(uint16_t *) dsr->second->vir = 0x3f80;  // bf16 1.0
         dsr->second->flush();
     }
-    for (const char * n : { "x", "position_ids", "indptr", "indices", "last_page_len", "cache_location",
-                            "valid_tokens" }) {
+    xi->flush(xb, x_bytes);
+    bufs.at("position_ids")->flush(pos, (size_t) wr * sizeof(*pos));
+    for (const char * n : { "indptr", "indices", "last_page_len", "cache_location", "valid_tokens" }) {
         bufs.at(n)->flush();
     }
     if (db) {
-        dsi->second->flush();
+        dsi->second->flush(db, ds_bytes);
     }
 
+    // batch_cell0 is the cell of the caller's batch row 0.  A replayed page prefix is part of the kernel's
+    // rows but its logits are not wanted: the head takes the caller's last rows.
+    const int first = std::max(0, std::min(rows, (int) (batch_cell0 - cell)));
+    const int want  = rows - first;
+    GGML_ASSERT(want > 0 && want <= rows);
     int take = 0, hr0 = 0;
     axera_cmm & hx = bufs.at("head_x");
     memset(hx->vir, 0, hx->size);
     int32_t * hrb = (int32_t *) bufs.at("head_rows")->vir;
     if (head_sel) {
         take = (int) head_sel->size();
-        GGML_ASSERT(take <= head_rows_n);
-        for (int r = 0; r < head_rows_n; ++r) {
+        GGML_ASSERT(take <= heads);
+        for (int r = 0; r < heads; ++r) {
             hrb[r] = r < take ? (*head_sel)[(size_t) r] : (take > 0 ? (*head_sel)[0] : 0);
         }
     } else {
-        // batch_cell0 is the cell of the caller's batch row 0.  A replayed page prefix is part of the kernel's
-        // rows but its logits are not wanted: the head takes the caller's last rows.
-        const int first = std::max(0, std::min(rows, (int) (batch_cell0 - cell)));
-        const int want  = rows - first;
-        GGML_ASSERT(want > 0 && want <= rows);
-        take = std::min(head_rows_n, want);
+        take = std::min(heads, want);
         hr0  = rows - take;
-        for (int r = 0; r < head_rows_n; ++r) hrb[r] = r < take ? hr0 + r : hr0;
+        for (int r = 0; r < heads; ++r) hrb[r] = r < take ? hr0 + r : hr0;
     }
     bufs.at("head_rows")->flush();
 
+    const double pack_ms = timing ? elapsed(begin) : 0;
     auto head_run = bufs.find("head_run"), layer0_run = bufs.find("layer0_run"), body_run = bufs.find("body_run");
     for (int ci = 0; ci < (int) calls.size(); ++ci) {
         // Hy-MT2's graph runs layer 0 on the first call only, and its 12-layer body runs the last group's
@@ -955,11 +1056,24 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
             *(int32_t *) head_run->second->vir = need_head && ci + 1 == (int) calls.size() ? 1 : 0;
             head_run->second->flush();
         }
-        calls[ci].k->run(calls[ci].in, calls[ci].out, "prefill");
+        const auto t = timing ? clock::now() : clock::time_point{};
+        calls[ci].k->run(calls[ci].in, calls[ci].out, calls[ci].k->desc->role.c_str());
+        if (timing) group_ms[ci] = elapsed(t);
+        // Qwen3-Omni accepts the residual after block 23. The next group reuses
+        // these alternating buffers. Invalidate only the valid, non-replayed rows.
+        const auto & group = groups[(size_t) (body0 + ci)];
+        if (omni_callback && group.first + group.layers == 24 && IN == (1 + PLANES) * H &&
+            (std::strcmp(fam->model, "qwen3_omni_moe") == 0 || std::strcmp(fam->model, "babelfish") == 0)) {
+            axera_cmm & dst = bufs.at(ci % 2 == 0 ? "output" : "hidden2");
+            GGML_ASSERT((size_t) rows * H * sizeof(uint16_t) <= dst->size);
+            auto * data = static_cast<uint16_t *>(dst->vir) + (size_t) first * H;
+            dst->invalidate(data, (size_t) want * H * sizeof(uint16_t));
+            omni_callback(omni_user, cell + first - batch_cell0, want, data);
+        }
         // the deepstack planes belong to the first call's layers 1..3 only
         if (ci == 0 && db && calls.size() > 1) {
-            memset(dsi->second->vir, 0, dsi->second->size);
-            dsi->second->flush();
+            memset(db, 0, ds_bytes);
+            dsi->second->flush(db, ds_bytes);
         }
     }
 
@@ -969,6 +1083,16 @@ void moe_gqa::run_prefill_page(int64_t cell, int rows, const uint16_t * x, const
     if (need_head && take > 0) {
         axera_cmm & hl = bufs.at("head_logits");
         hl->invalidate(hl->vir, (size_t) take * VOCAB * sizeof(float));
+    }
+    if (timing) {
+        const double total_ms = elapsed(begin);
+        std::string groups_ms;
+        for (double v : group_ms) {
+            if (!groups_ms.empty()) groups_ms += ',';
+            groups_ms += std::to_string(v);
+        }
+        std::fprintf(stderr, "axera prefill timing: role=%s pack_ms=%.6f total_ms=%.6f groups_ms=%s\n",
+                     calls.front().k->desc->role.c_str(), pack_ms, total_ms, groups_ms.c_str());
     }
 }
 
@@ -1158,16 +1282,9 @@ void moe_gqa::seq_rows(int batch_row0, int n, uint16_t * dst) {
     }
 }
 
-void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T) {
-    GGML_ASSERT(logits && logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB);
-    const int n_out = (int) logits->ne[1];
-    if (n_out == 0) {
-        return;  // a warm-up or an image-only batch asks for no logits
-    }
-    if (n_out > head_n) {
-        GGML_ABORT("%s: %d requested logits rows but the page head computed %d (keep -ub <= %d)\n", tag.c_str(),
-                   n_out, head_n, head_rows_n);
-    }
+const int32_t * moe_gqa::output_rows(ggml_cgraph * g, int n_out, int T) {
+    GGML_ASSERT(n_out >= 0 && n_out <= T);
+    if (n_out == 0 || n_out == T) return nullptr;
     ggml_tensor * out_ids = nullptr;
     if (n_out < T) {
         out_ids = names.find("out_ids");
@@ -1185,13 +1302,26 @@ void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, int T) {
     if (n_out < T && !out_ids) {
         GGML_ABORT("%s: %d of %d output rows without row indices\n", tag.c_str(), n_out, T);
     }
+    return (const int32_t *) out_ids->data;
+}
+
+void moe_gqa::publish_logits(ggml_cgraph * g, ggml_tensor * logits, const int32_t * rows) {
+    GGML_ASSERT(logits && logits->type == GGML_TYPE_F32 && logits->ne[0] == VOCAB);
+    const int n_out = (int) logits->ne[1];
+    if (n_out == 0) {
+        return;  // a warm-up or an image-only batch asks for no logits
+    }
+    if (n_out > head_n) {
+        GGML_ABORT("%s: %d requested logits rows but the page head computed %d (keep -ub <= %d)\n", tag.c_str(),
+                   n_out, head_n, head_rows_n);
+    }
     const float * head_src = small_head ? small_logits.data() : (const float *) active_io->at("head_logits")->vir;
     // The scheduler may place result_output in the lazy host buffer instead of CMM; host memory needs no
     // cache maintenance, only a CMM output does.
     auto * dctx = ggml_backend_buffer_is_axera(logits->buffer)
                       ? (ggml_backend_axera_buffer_context *) logits->buffer->context : nullptr;
     for (int r = 0; r < n_out; ++r) {
-        const int row = out_ids ? ((const int32_t *) out_ids->data)[r] : r;
+        const int row = rows ? rows[r] : r;
         if (row < head_first || row >= head_first + head_n) {
             GGML_ABORT("%s: output row %d outside the head's %d..%d\n", tag.c_str(), row, head_first,
                        head_first + head_n - 1);
@@ -1408,7 +1538,12 @@ ggml_status moe_gqa::compute(ggml_cgraph * g) {
     }
     // Qwen3-VL's token input is a [H, T] view of the [H + 3 * H, T] embedding: the deepstack planes follow
     // the token row (zero for text tokens).  The row is read IN floats wide.
-    ggml_tensor * x0 = llm_input(g, norm0, false);
+    // The named attention norm includes multiplication by the learned scale.
+    auto * rms = norm0;
+    while (rms && rms->op != GGML_OP_RMS_NORM) rms = rms->src[0];
+    ggml_tensor * x0 = rms ? rms->src[0] : nullptr;
+    const bool candidate = x0 && x0->ne[1] > 1 && man.model == "qwen3_omni_moe";
+    if (!candidate) x0 = llm_input(g, norm0, false);
     const int T = (int) x0->ne[1];
     const ggml_tensor * w0 = t.at("blk.0.attn_norm.weight");
     if (bound != w0->data) {
@@ -1422,11 +1557,21 @@ ggml_status moe_gqa::compute(ggml_cgraph * g) {
     const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
     GGML_ASSERT(k_idxs && k_idxs->type == GGML_TYPE_I64 && k_idxs->ne[0] == T && kqm);
     llm_positions(inp_pos, T, pbuf);
-    std::vector<ggml_bf16_t> xb((size_t) T * IN);
-    axera_host_pool().run(T, [&](int64_t r) {
-        ggml_fp32_to_bf16_row((const float *) ((const char *) x0->data + (size_t) r * x0->nb[1]),
-                              xb.data() + (size_t) r * IN, IN);
-    });
+    const size_t count = (size_t) T * IN;
+    if (input_rows.size() < count) input_rows.resize(count);
+    auto & xb = input_rows;
+    const bool gathered = candidate && IN == (PLANES+1)*H &&
+            omni::gather_input<H, PLANES>(x0, T, xb.data(), axera_host_pool());
+    if (!gathered) {
+        if (candidate) x0 = llm_input(g, norm0, false);
+        axera_host_pool().run(T, [&](int64_t r) {
+            ggml_fp32_to_bf16_row((const float *) ((const char *) x0->data + (size_t) r * x0->nb[1]),
+                                  xb.data() + (size_t) r * IN, IN);
+        });
+    }
+    if (candidate && std::getenv("GGML_AXERA_PREFILL_TRACE")) {
+        std::fprintf(stderr, "axera omni input: rows=%d gather=%d\n", T, int(gathered));
+    }
     batch_rows      = xb.data();
     last_seq_status = 0;
     if (multi_slot) {
@@ -1436,13 +1581,16 @@ ggml_status moe_gqa::compute(ggml_cgraph * g) {
     if (!llm_one_sequence(kv, T, fam->model)) {
         return GGML_STATUS_FAILED;
     }
+    const int n_out = (int) logits->ne[1];
+    const int32_t * rows = output_rows(g, n_out, T);
+    last_only = omni::last_position(n_out, T, rows);
     const int64_t    c0  = kv.cell_of(0);
     const seq_status sst = seq->feed(c0, T, (const uint16_t *) xb.data(), pbuf.data());
     if (sst != SEQ_OK) {
         last_seq_status = (int) llm_seq_log(sst, c0, *seq, fam->model);
         return GGML_STATUS_FAILED;
     }
-    publish_logits(g, logits, T);
+    publish_logits(g, logits, rows);
     return GGML_STATUS_SUCCESS;
 }
 

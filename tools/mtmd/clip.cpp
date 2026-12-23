@@ -1885,6 +1885,14 @@ struct clip_model_loader {
                 case PROJECTOR_TYPE_QWEN3VL:
                 case PROJECTOR_TYPE_LING3VL:
                     {
+                        // The joint Omni projector uses the HF direct bicubic resize on the patch grid.
+                        if (model.proj_type == PROJECTOR_TYPE_QWEN3VL && has_audio) {
+                            std::string audio_type;
+                            get_string(KEY_AUDIO_PROJ_TYPE, audio_type, false);
+                            if (clip_projector_type_from_string(audio_type) == PROJECTOR_TYPE_QWEN3A) {
+                                hparams.image_resize_pad = PAD_NONE;
+                            }
+                        }
                         hparams.n_merge = 2; // default value for Qwen 2 and 2.5
                         hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
@@ -4745,10 +4753,7 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
             } break;
         case PROJECTOR_TYPE_QWEN3A:
             {
-                // chunk_size=100 frames --> 3x stride-2 conv2d --> 13 tokens per chunk
-                const int chunk_size       = 100;
-                const int tokens_per_chunk = 13;
-                n_patches = (img->nx() / chunk_size) * tokens_per_chunk;
+                n_patches = img->qwen3a_tokens();
             } break;
         case PROJECTOR_TYPE_GLMA:
             {
@@ -6852,6 +6857,10 @@ int clip_model_n_temporal_merge(const struct clip_ctx * ctx) {
 //
 // API used internally with mtmd
 //
+
+int clip_n_deepstack_layers(const struct clip_ctx * ctx) {
+    return ctx->model.n_deepstack_layers;
+}
 
 projector_type clip_get_projector_type(const struct clip_ctx * ctx) {
     return ctx->proj_type();

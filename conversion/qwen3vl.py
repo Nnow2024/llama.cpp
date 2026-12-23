@@ -185,8 +185,8 @@ class Qwen3OmniMmprojModel(Qwen3VLVisionModel, Qwen25AudioModel):
         if name.startswith("model.visual."):
             name = name.replace("model.visual.", "visual.", 1)
 
-        if name.startswith("thinker.audio_tower."):
-            name = name.replace("thinker.audio_tower.", "audio_tower.", 1)
+        if name.startswith(("thinker.visual.", "thinker.audio_tower.")):
+            name = name.removeprefix("thinker.")
 
         if "visual." not in name and "audio_tower." not in name:
             return None
@@ -198,7 +198,6 @@ class Qwen3OmniMmprojModel(Qwen3VLVisionModel, Qwen25AudioModel):
             if not self.has_vision_encoder:
                 raise ValueError(f"Model does not have vision encoder, but found tensor {name}")
             # need to transform vision tensor naming, so that modify_tensors() logic can be used correctly
-            name = name.replace("thinker.visual.", "model.visual.")
             if ".merger_list." in name:
                 name = name.replace(".merger_list.", ".deepstack_merger_list.")
                 name = name.replace(".ln_q", ".norm")
@@ -216,6 +215,7 @@ class Qwen3OmniMmprojModel(Qwen3VLVisionModel, Qwen25AudioModel):
                 # transform conv2d bias [n_embd] --> [1, 1, n_embd]
                 data_torch = data_torch.unsqueeze(-1).unsqueeze(-1)
             yield from Qwen25AudioModel.modify_tensors(self, data_torch, name, bid)
+
 
 
 @ModelBase.register("Qwen3ASRForConditionalGeneration")
@@ -322,7 +322,7 @@ class Qwen3VLMoeTextModel(Qwen3MoeModel):
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
-        vision_config = self.hparams.get("vision_config", {})
+        vision_config = self.hparams.get("thinker_config", self.hparams).get("vision_config", {})
         deepstack_layer_num = len(vision_config.get("deepstack_visual_indexes", []))
         self.gguf_writer.add_num_deepstack_layers(deepstack_layer_num)
 
@@ -381,11 +381,6 @@ class Qwen3OmniMoeTextModel(Qwen3VLMoeTextModel):
                     self.gguf_writer.add_bos_token_id(int(token_id))
                     self.gguf_writer.add_eos_token_id(int(token_id))
                     break
-
-    def set_gguf_parameters(self):
-        super().set_gguf_parameters()
-        self.gguf_writer.add_num_deepstack_layers(0)
-
 
 @ModelBase.register("Qwen3ASRForConditionalGeneration")
 @ModelBase.example("Qwen/Qwen3-ASR-0.6B-hf")

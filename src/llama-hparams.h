@@ -41,6 +41,7 @@ enum llama_rope_section_order {
     LLAMA_ROPE_SECTION_ORDER_UNSPECIFIED = -1,
     LLAMA_ROPE_SECTION_ORDER_TYXZ        = 0, // default, slot i feeds section i
     LLAMA_ROPE_SECTION_ORDER_ZYXT        = 1, // MiniCPM-V 4.7: time last
+    LLAMA_ROPE_SECTION_ORDER_TYXT        = 2, // internal Omni input mapping, never serialized
 };
 
 // forward declaration; full definition in llama-graph.h

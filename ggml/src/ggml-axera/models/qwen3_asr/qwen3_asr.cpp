@@ -192,8 +192,8 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
         GGML_ABORT("axera qwen3_asr: a conv_out bias: the kernel has none\n");
     }
     const ggml_tensor * inp = t.at("inp_raw");
-    const int64_t       NF = inp->ne[0], MEL = inp->ne[1], CH = 100, nch = NF / CH;
-    GGML_ASSERT(inp->type == GGML_TYPE_F32 && ggml_is_contiguous(inp) && NF % CH == 0 && MEL == 128);
+    const int64_t       NF = inp->ne[0], MEL = inp->ne[1], CH = 100, nch = (NF + CH - 1) / CH;
+    GGML_ASSERT(inp->type == GGML_TYPE_F32 && ggml_is_contiguous(inp) && NF > 0 && MEL == 128);
     const kernel & k = man.get("audio.enc");
     const int64_t  n = (int64_t) (k.in_bytes("mel") / (CH * MEL * sizeof(ggml_bf16_t)));  // the kernel's chunks
     if (nch > n) {
@@ -222,20 +222,38 @@ ggml_status qwen3_asr::compute(ggml_cgraph * g) {
         });
         X->flush(X->vir, k.in_bytes("mel"));
     }
-    // the key mask: the padding chunks' rows hidden
+    ggml_tensor * out = g->nodes[g->n_nodes - 1];
+    const int64_t valid = out->ne[1];
     axera_cmm &   M = buffer("kmask", k.in_bytes("kmask"));
     const int64_t P = (int64_t) (k.in_bytes("kmask") / sizeof(ggml_bf16_t));
+    GGML_ASSERT(valid > (nch - 1) * 13 && valid <= nch * 13 && valid <= P);
     for (int64_t r = 0; r < P; ++r) {
-        ((ggml_bf16_t *) M->vir)[r] = ggml_fp32_to_bf16(r < nch * 13 ? 0.0f : -3e38f);
+        ((ggml_bf16_t *) M->vir)[r] = ggml_fp32_to_bf16(r < valid ? 0.0f : -3e38f);
     }
     M->flush();
-    ggml_tensor * out = g->nodes[g->n_nodes - 1];
-    GGML_ASSERT(out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && out->ne[1] == nch * 13 &&
+    GGML_ASSERT(out->type == GGML_TYPE_F32 && ggml_is_contiguous(out) && ggml_nbytes(out) <= k.out_bytes("out") &&
                 k.out_bytes("out") % (out->ne[0] * sizeof(float)) == 0);
     axera_cmm & O = buffer("out", k.out_bytes("out"));
     io_map      io{ { "mel", cm_io(X) }, { "kmask", cm_io(M) }, { "out", cm_io(O) } };
     for (auto & [name, c] : w) {
         io[name] = cm_io(c);
+    }
+    if (k.find_input("conv_mask") >= 0) {
+        // HF pads windows to the longest one in the batch. Only a single short window
+        // needs masking after Conv1 and Conv2, before the next neighborhood gather.
+        constexpr int rows1 = 19 * 50, rows2 = 9 * 25;
+        GGML_ASSERT(k.in_bytes("conv_mask") == (rows1 + rows2) * sizeof(ggml_bf16_t));
+        auto & mask = buffer("conv_mask", k.in_bytes("conv_mask"));
+        auto * data = static_cast<ggml_bf16_t *>(mask->vir);
+        const int width = (int) std::min(NF, CH);
+        for (int i = 0; i < rows1; ++i) {
+            data[i] = ggml_fp32_to_bf16(i % 50 < (width + 1) / 2 ? 1.0f : 0.0f);
+        }
+        for (int i = 0; i < rows2; ++i) {
+            data[rows1 + i] = ggml_fp32_to_bf16(i % 25 < (width + 3) / 4 ? 1.0f : 0.0f);
+        }
+        mask->flush();
+        io["conv_mask"] = cm_io(mask);
     }
     run(k, io, "audio encoder (npu)");
     const size_t rb = ggml_nbytes(out);

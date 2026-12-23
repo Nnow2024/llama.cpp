@@ -750,6 +750,13 @@ static inline const std::vector<int> & clip_suffix_rows(clip_suffix_type type) {
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
 struct clip_image_f32 {
+    int audio_valid_frames = 0;
+
+    int qwen3a_tokens() const {
+        const int frames = audio_valid_frames > 0 ? audio_valid_frames : nx_;
+        return (frames / 100) * 13 + (frames % 100 + 7) / 8;
+    }
+
     // marks the global view in e.g., DeepSeek-OCR Models
     bool add_viewsep = false;
     // appends a learned newline (or EOI) token after the image
@@ -816,6 +823,27 @@ struct clip_image_f32 {
         const auto & u8_buf = img.get_ro_buf();
         for (size_t i = 0; i < img.n_elements(); ++i) {
             buf[i] = (float) u8_buf[i] / 255.0f;
+        }
+    }
+
+    // Preserve both conversion and normalization rounding for every byte value.
+    void from_u8_normalized(const clip_image_u8 & img, const float mean[3], const float stddev[3]) {
+        if (img.is_placeholder()) {
+            set_size(img.get_size(), true, false);
+            return;
+        }
+        float lut[3][256];
+        for (int c = 0; c < 3; ++c) {
+            for (int v = 0; v < 256; ++v) {
+                lut[c][v] = (float(v) / 255.0f - mean[c]) / stddev[c];
+            }
+        }
+        const auto & src = img.get_ro_buf();
+        set_size(img.get_size(), false, false);
+        for (size_t i = 0; i < buf.size(); i += 3) {
+            buf[i]     = lut[0][src[i]];
+            buf[i + 1] = lut[1][src[i + 1]];
+            buf[i + 2] = lut[2][src[i + 2]];
         }
     }
 
@@ -1206,4 +1234,5 @@ static void print_tensor_data(ggml_tensor * t, uint8_t * data, int64_t n) {
 //
 
 projector_type clip_get_projector_type(const struct clip_ctx * ctx);
+int clip_n_deepstack_layers(const struct clip_ctx * ctx);
 void clip_set_debug_output_embeddings(struct clip_ctx * ctx, bool debug);

@@ -852,16 +852,19 @@ struct mtmd_context {
         if (ctx_v && ctx_a) {
             int n_embd_v = clip_n_mmproj_embd(ctx_v);
             int n_embd_a = clip_n_mmproj_embd(ctx_a);
-            if (n_embd_v != n_embd_a) {
+            const bool omni_planes = proj_type_v() == PROJECTOR_TYPE_QWEN3VL &&
+                                     proj_type_a() == PROJECTOR_TYPE_QWEN3A &&
+                                     clip_n_deepstack_layers(ctx_v) == 3 &&
+                                     n_embd_v == 4 * n_embd_a &&
+                                     (!text_model || llama_model_n_embd(text_model) == n_embd_a);
+            if (n_embd_v != n_embd_a && !omni_planes) {
                 throw std::runtime_error(string_format(
                     "mismatch between vision and audio mmproj (n_embd_v = %d, n_embd_a = %d)\n",
                     n_embd_v, n_embd_a));
             }
         }
 
-        // since we already validate n_embd of vision and audio mmproj,
-        // we can safely assume that they are the same
-        int n_embd_clip = clip_n_mmproj_embd(ctx_v ? ctx_v : (ctx_a ? ctx_a : ctx_gen_a));
+        const int n_embd_clip = n_embd_out();
         if (n_embd_text > 0 && n_embd_text != n_embd_clip) {
             throw std::runtime_error(string_format(
                 "mismatch between text model (n_embd = %d) and mmproj (n_embd = %d)\n"
@@ -1987,6 +1990,10 @@ struct mtmd_tokenizer {
                     {(int)mel_spec.n_len, (int)mel_spec.n_mel},
                     is_placeholder, /* is_audio */ true);
                 mel_f32.cpy_buf(mel_spec.data);
+                if (ctx->proj_type_a() == PROJECTOR_TYPE_QWEN3A) {
+                    GGML_ASSERT(mel_spec.n_len_org > 0 && mel_spec.n_len_org <= mel_spec.n_len);
+                    mel_f32.audio_valid_frames = (int) mel_spec.n_len_org;
+                }
 
                 size_t n_tokens = clip_n_output_tokens(ctx->ctx_a, &mel_f32);
 
@@ -2318,14 +2325,22 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
             LOG_ERR("%s: audio tokens batch is placeholder\n", __func__);
             return 1;
         }
-        int n_mmproj_embd = ctx->n_embd_out();
-        out_embd.resize((size_t)chunk->tokens_audio->n_tokens * n_mmproj_embd);
-        bool ok = clip_image_batch_encode(
-            ctx->ctx_a,
-            ctx->n_threads,
-            &chunk->tokens_audio->batch_f32,
-            out_embd);
-        return ok ? 0 : 1;
+        const size_t rows = chunk->tokens_audio->n_tokens;
+        const size_t width = clip_n_mmproj_embd(ctx->ctx_a);
+        const size_t stride = ctx->n_embd_out();
+        std::vector<float> audio;
+        auto & encoded = width == stride ? out_embd : audio;
+        encoded.resize(rows * width);
+        if (!clip_image_batch_encode(ctx->ctx_a, ctx->n_threads, &chunk->tokens_audio->batch_f32, encoded)) {
+            return 1;
+        }
+        if (width != stride) {
+            out_embd.assign(rows * stride, 0.0f);
+            for (size_t row = 0; row < rows; ++row) {
+                std::copy_n(audio.data() + row * width, width, out_embd.data() + row * stride);
+            }
+        }
+        return 0;
     }
 
     LOG_ERR("%s: unknown chunk type %d\n", __func__, (int)chunk->type);
@@ -2965,6 +2980,10 @@ void mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable) {
 
 void mtmd_bitmap_set_pool_spatial(mtmd_bitmap * bitmap, int pool_spatial) {
     bitmap->pool_spatial = pool_spatial > 1 ? pool_spatial : 1;
+}
+
+bool mtmd_bitmap_cache_enabled(const mtmd_context * ctx) {
+    return ctx && ctx->img_bitmap_cache.limit_entries != 0;
 }
 
 mtmd_bitmap * mtmd_bitmap_cache_get(const mtmd_context * ctx, const char * id) {

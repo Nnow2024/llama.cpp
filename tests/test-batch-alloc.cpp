@@ -455,6 +455,22 @@ static void test_mixed(testing & t) {
         t.assert_true("accepted when allowed", ba_mixed.init(bb.b, vocab, false));
     });
 
+    t.test("full_prompt_lifetime", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, 10);
+        bb.add_tok(3, 0, 0, false);
+        bb.add(1, {0}, true);
+        llama_batch_allocr ba(1, true);
+        t.assert_true(ba.init(bb.b, vocab, false));
+        auto first = ba.split_simple(2);
+        t.assert_true(first.embd == ba.get_batch().embd);
+        bb.b.embd[0] = 42.0f;
+        t.assert_true(ba.init(bb.b, vocab, false));
+        auto second = ba.split_simple(2);
+        t.assert_equal(100.0f, first.embd[2]);
+        t.assert_equal(42.0f, second.embd[2]);
+        t.assert_equal(0.0f, second.embd[0]);
+    });
+
     t.test("layout_and_split", [&](testing & t) {
         batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 10);
         bb.add_tok(3, 0, 0, false);

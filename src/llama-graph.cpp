@@ -179,6 +179,15 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
 
+        if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXT) {
+            // HF starts with T and overwrites only H and W. IMRoPE reads slot 3 for the
+            // uncovered pairs 61 and 62. Mirror T in that slot for text and media alike.
+            GGML_ASSERT(n_pos_per_embd == 4 && pos->type == GGML_TYPE_I32);
+            const size_t bytes = n_tokens * sizeof(llama_pos);
+            ggml_backend_tensor_set(pos, ubatch->pos, 0, 3 * bytes);
+            ggml_backend_tensor_set(pos, ubatch->pos, 3 * bytes, bytes);
+            return;
+        }
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
@@ -2809,7 +2818,13 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 }
 
 ggml_tensor * llm_graph_context::build_inp_pos() const {
-    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(), hparams.rope_section_order);
+    // The converted Omni Thinker uses the VL-MoE architecture with the 1M RoPE base.
+    const auto & s = hparams.rope_sections;
+    const bool omni = arch == LLM_ARCH_QWEN3VLMOE && hparams.rope_freq_base_train == 1000000.0f &&
+                      hparams.rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ &&
+                      s[0] == 24 && s[1] == 20 && s[2] == 20 && s[3] == 0;
+    auto inp = std::make_unique<llm_graph_input_pos>(hparams.n_pos_per_embd(),
+            omni ? LLAMA_ROPE_SECTION_ORDER_TYXT : hparams.rope_section_order);
 
     auto & cur = inp->pos;
 
